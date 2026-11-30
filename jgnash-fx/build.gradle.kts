@@ -1,5 +1,7 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
 import org.gradle.api.attributes.Attribute
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 description = "jGnash"
 
@@ -108,10 +110,10 @@ tasks.startScripts {
 }
 
 tasks.distZip {
-    destinationDirectory.set(file(rootDir))
-
-    // this "should" work according to Gradle Doc but mangles the content of the zip file
-    //archiveFileName.set("jgnash-${archiveVersion.get()}-bin.${archiveExtension.get()}")
+    val distributionDirectory = providers.gradleProperty("jgnash.distDir")
+        .map { rootProject.file(it) }
+        .orElse(rootDir)
+    destinationDirectory.fileProvider(distributionDirectory)
 
     // build the mt940 plugin prior to creating the zip file without creating a circular loop
     dependsOn(":mt940:jar")
@@ -128,11 +130,11 @@ tasks.distZip {
         include("scripts/*")
     }
 
+    // Gradle uses the ZIP's original basename for its top-level directory.
+    val releaseZip = destinationDirectory.file("jgnash-${archiveVersion.get()}-bin.zip")
+    outputs.file(releaseZip).withPropertyName("releaseZip")
     doLast {
-        // delete the old renamed build
-        file("${destinationDirectory.get()}/jgnash-${archiveVersion.get()}-bin.${archiveExtension.get()}").delete()
-
-        file("${destinationDirectory.get()}/${archiveFileName.get()}").renameTo(file("${destinationDirectory.get()}/jgnash-${archiveVersion.get()}-bin.${archiveExtension.get()}"))
+        Files.move(archiveFile.get().asFile.toPath(), releaseZip.get().asFile.toPath(), REPLACE_EXISTING)
     }
 }
 

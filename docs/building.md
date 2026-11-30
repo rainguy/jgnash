@@ -46,6 +46,19 @@ The historical Java 11 environment under `docs/baselines/legacy-java11` exists
 only to reproduce the pre-modernization baseline. It is not the toolchain for
 current development builds.
 
+## Reproducible archives
+
+Run `python3 gradle/check-reproducible-build.py` on Linux or macOS, or
+`python gradle/check-reproducible-build.py` on Windows, with Java 21 available.
+The check runs two clean builds with Gradle's build cache disabled and compares
+SHA-256 hashes of the module JARs and unsigned distribution ZIP and TAR. It
+writes the verification ZIPs to temporary directories. The regular `distZip`
+command writes the release ZIP to the repository root.
+
+CI runs the comparison independently on each target. Compare builds of the same
+revision with the same target and toolchain. Signing and notarization happen
+after building the unsigned archives.
+
 ## Dependency repositories
 
 Both the application and the included `build-logic` build resolve library

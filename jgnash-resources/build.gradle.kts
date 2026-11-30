@@ -1,5 +1,3 @@
-import java.util.*
-
 plugins {
     id("jgnash.java-conventions")
 }
@@ -7,19 +5,12 @@ plugins {
 description = "jGnash Resources"
 
 val moduleName = "jgnash.resources"
-val osName = System.getProperty("os.name")
-val javaVersion = System.getProperty("java.version")
-val timeStamp = Date()
 
-tasks.withType<ProcessResources> {
-    filesMatching("**/constants.properties") {
-        expand(hashMapOf("version" to version, "javaVersion" to javaVersion,
-                "timeStamp" to timeStamp, "osName" to osName))
-    }
-
-    filesMatching("**/notice.html") {
-        expand(hashMapOf("version" to version, "javaVersion" to javaVersion,
-                "timeStamp" to timeStamp, "osName" to osName))
+tasks.processResources {
+    val applicationVersion = project.version.toString()
+    inputs.property("applicationVersion", applicationVersion)
+    filesMatching(listOf("jgnash/resource/constants.properties", "jgnash/resource/html/en/notice.html")) {
+        expand("version" to applicationVersion)
     }
 }
 

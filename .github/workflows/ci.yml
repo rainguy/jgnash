@@ -84,6 +84,9 @@ jobs:
         shell: pwsh
         run: .\gradlew.bat -p build-logic resolveAllDependencies --warning-mode=fail --no-daemon --stacktrace
 
+      - name: Verify reproducible archives
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} gradle/check-reproducible-build.py
+
       - name: Upload verification reports on failure
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -104,6 +104,9 @@ data-format suite (`DataFormatFixtureCatalogTest`) on every platform. The Window
 job also runs Cargo with the committed lockfile. When the migration suite gets a
 separate CI job, require that job before merging as well.
 
+Submit roadmap updates through a pull request too, so GitHub evaluates the
+required checks on the merge candidate.
+
 ## Fresh-cache CI
 
 The weekly Monday CI run and Dependabot pull requests use an isolated Gradle user

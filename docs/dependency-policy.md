@@ -86,6 +86,10 @@ three Gradle, two GitHub Actions, and one Cargo version-update pull request at a
 time. Wrapper proposals stay on the Gradle 8.14 line, and the catalog's shared
 JavaFX version keeps all platform classifiers aligned.
 
+Fork owners enable version updates from **Insights → Dependency graph →
+Dependabot**. Dependabot branches run CI through their pull requests, which
+avoids a second run for each bot push.
+
 Maintainers review and merge dependency updates manually, including major changes
 to persistence, serialization, cryptography, Netty, JavaFX, PDFBox, and POI. For
 each Gradle update, follow the lock and checksum procedure above before merging.

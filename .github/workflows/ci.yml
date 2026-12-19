@@ -4,6 +4,8 @@ on:
   push:
     branches-ignore:
       - 'dependabot/**'
+    tags:
+      - '**'
   pull_request:
   schedule:
     - cron: '23 7 * * 1'

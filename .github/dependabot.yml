@@ -1,0 +1,50 @@
+version: 2
+updates:
+  - package-ecosystem: gradle
+    # The root version catalog is shared with the included build-logic build.
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 3
+    groups:
+      javafx:
+        patterns:
+          - "org.openjfx:*"
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Keep the Gradle 8.14 bridge and JavaFX 21 toolchain compatibility pins.
+      - dependency-name: gradle-wrapper
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "org.openjfx:*"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "org.testfx:openjfx-monocle"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    groups:
+      gradle-actions:
+        patterns:
+          - "gradle/actions"
+          - "gradle/actions/*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: "/rust-launcher"
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 1

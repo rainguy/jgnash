@@ -77,13 +77,36 @@ classifier artifacts and their checksums. Review both when changing JavaFX.
    Require the complete hosted matrix, including fresh-cache verification.
    Use `gradlew.bat` with the same arguments on Windows.
 
+## Dependabot updates
+
+Dependabot checks the shared Gradle catalog and wrapper, GitHub Actions, and the
+Rust launcher's Cargo manifest and lockfile on Tuesdays. Related OpenJFX and
+Gradle Actions patch/minor updates may share a pull request. The limits are
+three Gradle, two GitHub Actions, and one Cargo version-update pull request at a
+time. Wrapper proposals stay on the Gradle 8.14 line, and the catalog's shared
+JavaFX version keeps all platform classifiers aligned.
+
+Maintainers review and merge dependency updates manually, including major changes
+to persistence, serialization, cryptography, Netty, JavaFX, PDFBox, and POI. For
+each Gradle update, follow the lock and checksum procedure above before merging.
+Dependabot can propose version changes without all of the required lock and
+verification changes. For a wrapper update, verify the distribution SHA-256
+against the upstream Gradle release. Keep Actions pinned to full commit SHAs and
+check that each SHA matches the release in its version comment.
+
+Dependency pull requests must pass Gradle wrapper validation and all four hosted
+platform checks before merging. The normal `check` task runs the current legacy
+data-format suite (`DataFormatFixtureCatalogTest`) on every platform. The Windows
+job also runs Cargo with the committed lockfile. When the migration suite gets a
+separate CI job, require that job before merging as well.
+
 ## Fresh-cache CI
 
-The weekly Monday CI run uses an isolated Gradle user home and disables
-`setup-gradle` cache restoration and saving on all four platforms. It resolves
-all configurations, runs the clean test gate, and verifies standalone build logic
-using committed locks and checksums. CI never generates replacement lock or
-verification state. Failure reports include dependency-verification reports.
+The weekly Monday CI run and Dependabot pull requests use an isolated Gradle user
+home and disable `setup-gradle` cache restoration and saving on all four platforms.
+They resolve all configurations, run the clean test gate, and verify standalone
+build logic using committed locks and checksums. CI never generates replacement
+lock or verification state. Failure reports include dependency-verification reports.
 
 The same path can be exercised immediately from Actions using **Run workflow →
 Start with a fresh Gradle dependency cache**, or:

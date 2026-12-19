@@ -64,7 +64,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
         with:
-          cache-disabled: ${{ github.event_name == 'schedule' || inputs.fresh_dependencies == true }}
+          cache-disabled: ${{ github.event_name == 'schedule' || inputs.fresh_dependencies == true || github.event.pull_request.user.login == 'dependabot[bot]' }}
 
       - name: Run verification
         if: runner.os != 'Windows'
@@ -83,6 +83,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .\gradlew.bat -p build-logic resolveAllDependencies --warning-mode=fail --no-daemon --stacktrace
+
+      - name: Build the Rust launcher
+        if: runner.os == 'Windows'
+        run: cargo build --locked --manifest-path rust-launcher/Cargo.toml
 
       - name: Verify reproducible archives
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} gradle/check-reproducible-build.py

@@ -21,7 +21,7 @@ The plan deliberately separates build recovery, dependency upgrades, persistence
 
 ## Execution tracking
 
-This document is also the authoritative execution ledger. A work item is marked complete only after its acceptance criteria have been implemented and validated. The implementation commit is recorded here; the plan annotation normally follows in a separate tracking commit so that the implementation hash is stable and known. Work items not listed in this table remain pending.
+This document is the authoritative execution ledger. Record each completed work item's implementation commit, acceptance evidence, and completion date, along with its verified point release or its CI/documentation-only exemption. An item that requires a release can be recorded as **Accepted, release pending** after acceptance checks pass and until its binary-backed release is published and verified. Earlier completion entries retain their historical status. Work items absent from the ledger are pending.
 
 | Work item | Status | Implementation commit | Completed | Notes |
 |---|---|---|---|---|
@@ -53,9 +53,9 @@ Current milestone: `M2 - Modern CI and dependency hygiene`
 - `M0 - Baseline and safety net` is complete; all five `BASE` work items have accepted implementation commits.
 - `M1 - Build restored on Java 21` is complete; BUILD-01 through BUILD-04 have accepted implementation and validation evidence.
 - `CI-01` and `CI-02` establish the cross-platform hosted safety net for the remaining M2 work.
-- `DEP-02`, `BUILD-05` through `BUILD-07`, and `CI-04` are complete. M2 remains active. The next dependency-ready item is `CI-05`, dependency and static security checks.
+- `DEP-02`, `BUILD-05` through `BUILD-07`, and `CI-04` are complete. M2 remains active. The next work item is `SEC-02`, credential leakage remediation, followed by `CI-05`, `CI-03`, and `CI-06`.
 
-## 2. Current repository baseline
+## 2. Historical repository baseline
 
 The following observations were verified from the repository on 2026-08-07.
 
@@ -228,7 +228,7 @@ These observations do not by themselves prove exploitation. They do justify trea
 
 ## 5. Proposed target baseline
 
-These targets should be confirmed in ADRs before implementation. They are intentionally conservative bridge targets.
+Accepted ADRs define the Java 21, Gradle bridge, and packaging baselines. Record any later change to those decisions in a superseding ADR.
 
 ### 5.1 First supported modernization baseline
 
@@ -252,21 +252,23 @@ These targets should be confirmed in ADRs before implementation. They are intent
 
 ## 6. Delivery structure
 
-Create these milestones, in order:
+Each milestone closes when its required work items are complete and the exit evidence is recorded in the ledger. The dependency table controls work-item prerequisites. An item required by an earlier milestone can be completed ahead of the milestone that would otherwise group it.
 
-1. `M0 - Baseline and safety net`
-2. `M1 - Build restored on Java 21`
-3. `M2 - Modern CI and dependency hygiene`
-4. `M3 - Security-critical packaging and credential fixes`
-5. `M4 - Maintained non-persistence dependencies`
-6. `M5 - Persistence migration tooling`
-7. `M6 - Jakarta Persistence and maintained databases`
-8. `M7 - Service boundaries and testability`
-9. `M8 - JavaFX quality and accessibility`
-10. `M9 - Modern release candidate`
-11. `M10 - Post-modernization cleanup`
+| Milestone | Required items and exit evidence |
+|---|---|
+| `M0` Baseline and safety net | `BASE-01` through `BASE-05`. Preserve the archived legacy build and reviewed data fixtures. |
+| `M1` Build restored on Java 21 | `BUILD-01` through `BUILD-04`. Verify the Java 21 toolchain, bytecode target, and clean build. |
+| `M2` Modern CI and dependency hygiene | `BUILD-05` through `BUILD-07`, `CI-01` through `CI-06`, `DEP-02`, and the early `SEC-02` fix. Verify the required hosted matrix, reproducible archives, separately runnable test lanes, and published security and coverage reports. |
+| `M3` Security-critical packaging and credential fixes | `PKG-01`, `SEC-01`, and `SEC-04`, with `SEC-02` already complete. Verify offline startup on all supported targets and document the remote-mode disposition for the packaged-runtime preview. |
+| `M4` Maintained non-persistence dependencies | `DEP-01` and `DEP-03` through `DEP-08`, including any prerequisites from the test and migration work. Record the domain-specific acceptance evidence for each upgrade. |
+| `M5` Persistence migration tooling | `DATA-01` through `DATA-05`, `DATA-10`, `TEST-05`, and `TEST-08`. Demonstrate read-only inspection, verified backup and restore, conversion, and end-to-end verification on an existing supported destination engine. |
+| `M6` Jakarta Persistence and maintained databases | `DATA-06` through `DATA-09`. Run the migration suite against every candidate engine and verify explicit schema upgrades and the support policy for each legacy format. |
+| `M7` Service boundaries and testability | `ARCH-01` through `ARCH-04`, `ARCH-07`, `ARCH-08`, and `TEST-07`. Verify the legacy and versioned plugin contracts and document module boundaries. |
+| `M8` JavaFX quality and accessibility | `TEST-06` and `UI-01` through `UI-04`. Verify the packaged UI flows and accessibility checklist. |
+| `M9` Modern release candidate | `PKG-02` through `PKG-04`, `SEC-05`, `SEC-06`, `DOC-01`, `DOC-02`, `DOC-04`, and `DOC-05`. Meet the stable release gates in §21 and rehearse publishing and recovery. Complete `SEC-03` if the selected remote-mode design still needs application-level message encryption. |
+| `M10` Post-modernization cleanup | Track remaining compiler/API checks, JPMS reassessment, quality work, and other follow-ups by work-item ID. Close when each remaining item is completed or explicitly deferred with a rationale. |
 
-Each issue should use an ID from the work packages below, for example `BUILD-01`, `SEC-04`, or `DATA-07`.
+Each issue uses its work-item ID and follows the point release policy in §21, including items completed ahead of their milestone.
 
 ## 7. Phase 0: baseline and governance
 
@@ -550,6 +552,7 @@ Status: **Complete** — implementation commit [`0df7d686b`](https://github.com/
   - clean dependency cache;
   - all fixtures;
   - extended security/dependency analysis.
+- Acceptance criteria: the new suites run independently, every existing test is accounted for, and legacy fixture checks stay in the required PR jobs during the split. Compare discovery counts before and after and document any differences.
 
 ### CI-04: Add dependency update automation
 
@@ -568,7 +571,7 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
 
 ### CI-05: Add dependency and static security checks
 
-- Enable GitHub dependency review on pull requests.
+- Submit resolved Gradle dependencies to GitHub and enable dependency review on pull requests. Verify that a known Gradle dependency change appears in a PR review.
 - Add a JVM dependency vulnerability scanner with a documented suppression policy.
 - Add CodeQL or an equivalent maintained Java analysis workflow.
 - Add secret scanning and push protection where repository settings permit.
@@ -577,6 +580,7 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
   - blocking when exploitable in the shipped application;
   - time-bounded exceptions when not reachable or when no compatible fix exists.
 - Every suppression must include owner, rationale, evidence, and expiry date.
+- Verify that the JVM and Java analysis reports are produced in hosted CI and that the release SBOM accounts for the components in the shipped distribution.
 
 ### CI-06: Add coverage reporting
 
@@ -641,23 +645,11 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
 - Record the seed for every failure.
 - Keep generated ranges realistic and bounded.
 
-### TEST-05: Add migration golden tests
+### TEST-05: Characterize legacy storage with golden fixtures
 
-- For every valid fixture:
-  1. copy the fixture to a temporary directory;
-  2. calculate and retain the original checksum;
-  3. run read-only inspection;
-  4. create and verify a backup;
-  5. migrate;
-  6. open using the new engine;
-  7. compare the expected summary;
-  8. export to the interchange format;
-  9. reopen the exported data;
-  10. verify invariant totals again.
-- For corrupt fixtures:
-  - fail without modifying the original;
-  - show an actionable message;
-  - retain diagnostic logs without financial data.
+- Exercise the reviewed `BASE-04` fixtures with the existing readers. Use temporary copies and compare the results with the reviewed accounting summaries and invariants.
+- Cover successful reads and expected failures on incomplete or corrupt fixtures. Check source hashes before and after and keep financial data out of diagnostics.
+- Record the fixture coverage and results before changing a database engine or ORM. `TEST-08` exercises the migration tools against the same expectations.
 
 ### TEST-06: Establish a practical JavaFX test pyramid
 
@@ -675,8 +667,8 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
 
 ### TEST-07: Test plugin compatibility
 
-- Build test plugins against the documented plugin API.
-- Load plugins from packaged application images.
+- Establish the compatibility harness against the existing legacy contract documented in ADR 0007, including version `2.25` behavior.
+- Load legacy test plugins from packaged application images.
 - Cover:
   - valid plugin activation;
   - incompatible API version;
@@ -684,6 +676,13 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
   - malformed manifest;
   - plugin exception isolation;
   - duplicate plugin identifiers.
+
+### TEST-08: Verify end-to-end migration with golden fixtures
+
+- Exercise read-only inspection, verified backup, conversion, destination reopen, post-migration verification, interchange round trip, and restore using the reviewed `TEST-05` expectations.
+- Establish the suite on a currently supported destination engine. Rerun it against each candidate engine and schema before merging an upgrade.
+- Compare source and backup hashes and verify accounting totals, references, and attachments. Cover corrupt input, conversion failure, and cancellation while preserving the source and verified backup.
+- Verify actionable diagnostics without exposing financial data or credentials.
 
 ## 11. Phase 4: security-critical work
 
@@ -941,6 +940,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### DATA-07: Stage the Hibernate/Jakarta migration
 
+- Require the engine-upgrade entry checks in §20. Before merging, run `TEST-08` with the candidate destination engine and schema and rehearse restore.
 - Suggested sequence:
   1. update Hibernate 5.4 to the final compatible 5.x bridge line;
   2. remove use of the obsolete `hibernate-entitymanager` artifact where supported;
@@ -958,6 +958,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### DATA-08: Upgrade HSQLDB independently
 
+- Apply the same §20 entry checks and `TEST-08` candidate acceptance as for other engine upgrades.
 - Upgrade HSQLDB in a separate work item from H2 and Hibernate where possible.
 - Test embedded and remote modes independently.
 - Verify shutdown/flush semantics and companion-file handling.
@@ -990,6 +991,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### PKG-01: Produce platform-specific application images
 
+- Build the first unsigned images using the existing JavaFX 21 pin. Use these images to validate `DEP-08` and provide the starting point for the `SEC-01` offline startup gate.
 - Use `jpackage` for Windows, macOS, and Linux.
 - Bundle:
   - Java runtime;
@@ -1025,17 +1027,9 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### PKG-04: Automate tagged releases
 
-- A release workflow should:
-  1. validate the tag/version relationship;
-  2. run the full clean test matrix;
-  3. build each platform artifact on its native runner;
-  4. generate SBOMs;
-  5. sign/notarize;
-  6. generate SHA-256 checksum manifests;
-  7. create provenance/attestations;
-  8. upload artifacts to a draft release;
-  9. require human approval before publication.
-- Never rebuild an already published version from a different commit.
+- Build candidates in CI from the exact release commit before creating a tag. Run the full clean test matrix, build each platform artifact on its native runner, generate SBOMs, sign/notarize, and emit checksums and provenance for the final assets.
+- Record the source commit and artifacts. Tag the verified commit, validate the tag and version, and publish those same artifacts through the draft release and human approval workflow. Download the published assets and verify their checksums.
+- Keep signing credentials and publication permissions in the protected release environment.
 
 ### PKG-05: Define application data locations
 
@@ -1130,6 +1124,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### ARCH-07: Version the plugin contract
 
+- Use the `TEST-07` legacy harness as the compatibility baseline. Extend it to verify the new contract and the agreed legacy compatibility policy on packaged images before acceptance.
 - Replace the hard-coded plugin manifest version convention with a documented API compatibility value.
 - Define lifecycle, threading, error isolation, and resource ownership.
 - Provide a small plugin SDK/test harness.
@@ -1330,21 +1325,23 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | CI-03 | Test suite separation | L | Medium | BUILD-03 |
 | CI-04 | Dependency automation | S | Medium | BUILD-04, CI-01 |
 | CI-05 | Security/dependency analysis | M | Medium | CI-01 |
-| CI-06 | Coverage reporting | M | Low | BUILD-03 |
+| CI-06 | Coverage reporting | M | Low | CI-03 |
 | TEST-01 | Inject controllable time | L | Medium | BUILD-02 |
 | TEST-02 | Remove sleep/random flakes | M | Medium | BUILD-01 |
 | TEST-03 | Engine contract modernization | L | High | BASE-04, CI-03 |
 | TEST-04 | Accounting property tests | L | High | TEST-03 |
-| TEST-05 | Migration golden suite | XL | Critical | BASE-04, DATA-01 |
+| TEST-05 | Legacy storage characterization | M | Critical | BASE-04 |
 | TEST-06 | JavaFX test pyramid | XL | Medium | DEP-02, DEP-08 |
-| TEST-07 | Plugin compatibility tests | L | Medium | ARCH-07 |
-| SEC-01 | Remove runtime JavaFX download | L | Critical | PKG-01 |
+| TEST-07 | Legacy plugin compatibility harness | L | Medium | PKG-01 |
+| TEST-08 | End-to-end migration golden suite | XL | Critical | TEST-05, DATA-05, DATA-10 |
+| SEC-01 | Remove runtime JavaFX download | L | Critical | PKG-01, CI-05, SEC-04 |
 | SEC-02 | Remove credential leakage | M | Critical | BUILD-01 |
 | SEC-03 | Versioned authenticated encryption | XL | Critical | BASE-04, SEC-04 decision |
-| SEC-04 | Secure/restrict remote mode | XL | Critical | BASE-02 |
+| SEC-04 | Secure/restrict remote mode | XL | Critical | BASE-02, SEC-02 |
 | SEC-05 | Proxy credential storage | M | High | ARCH-01 |
 | SEC-06 | Deserialization/plugin hardening | L | Critical | DEP-06, ARCH-07 |
 | SEC-07 | Security policy | S | Low | BASE-01 |
+| DEP-01 | Dependency upgrade lanes | S | Low | BUILD-04 |
 | DEP-02 | Test dependency upgrades | M | Medium | BUILD-04 |
 | DEP-03 | Utility dependency upgrades | M | Medium | TEST-03 |
 | DEP-04 | Logging normalization | M | High | SEC-02 |
@@ -1357,10 +1354,10 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | DATA-03 | Verified backup mechanism | L | Critical | DATA-02 |
 | DATA-04 | Migration CLI | XL | Critical | DATA-01, DATA-03 |
 | DATA-05 | Isolated legacy H2 reader | XL | Critical | DATA-04 |
-| DATA-06 | Explicit schema migrations | XL | Critical | TEST-05 |
+| DATA-06 | Explicit schema migrations | XL | Critical | TEST-08 |
 | DATA-07 | Hibernate/Jakarta migration | XL | Critical | DATA-06 |
-| DATA-08 | HSQLDB upgrade | L | High | TEST-05, DATA-06 |
-| DATA-09 | Storage format policy | M | High | DATA-05, DATA-08 |
+| DATA-08 | HSQLDB upgrade | L | High | DATA-06 |
+| DATA-09 | Storage format policy | M | High | DATA-07, DATA-08 |
 | DATA-10 | Migration verification/report | L | Critical | DATA-04, TEST-05 |
 | PKG-01 | Platform-specific jpackage images | XL | High | BUILD-02, BUILD-03 |
 | PKG-02 | Retire Rust launcher | M | Medium | PKG-01, SEC-01 |
@@ -1371,7 +1368,7 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | ARCH-02 | Reduce global engine access | XL | High | ARCH-01 |
 | ARCH-03 | DataStore provider registry | L | High | TEST-03 |
 | ARCH-04 | Module API cleanup | L | Medium | BUILD-03 |
-| ARCH-05 | JPMS decision/implementation | XL | High | PKG-01, ARCH-04 |
+| ARCH-05 | Reassess deferred JPMS decision | XL | High | PKG-01, ARCH-04, ARCH-07 |
 | ARCH-06 | Shared modern HTTP client | L | Medium | ARCH-01 |
 | ARCH-07 | Versioned plugin contract | XL | High | ARCH-01, TEST-07 |
 | ARCH-08 | Concurrency ownership | XL | High | TEST-02, ARCH-01 |
@@ -1390,26 +1387,28 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | DOC-04 | Release/recovery runbooks | M | High | PKG-04, DATA-10 |
 | DOC-05 | Manual refresh | XL | Medium | UI-04, PKG-01 |
 
-## 20. Recommended first pull requests
+## 20. Implementation order and migration entry checks
 
-Use this order to create momentum without risking user data:
+1. Complete `SEC-02` first. Then finish M2 in the order `CI-05`, `CI-03`, and `CI-06`.
+2. Build unsigned native images in `PKG-01` and implement the selected `SEC-04` disposition for the packaged-runtime preview. Verify offline startup and remove executable downloads in `SEC-01`. Capture the existing plugin behavior with `TEST-07` using the packaged images.
+3. Complete `TEST-05` before changes that could affect legacy storage behavior. Finish the dependency work in prerequisite order using §19.
+4. Complete the interchange format, inspection, backup/restore, conversion, legacy reader, and verifier work in `DATA-01` through `DATA-05` and `DATA-10`. Demonstrate `TEST-08` on the current supported destination engine before changing the schema or starting an ORM or database major upgrade. Run `TEST-08` again on the candidate to accept each upgrade.
 
-1. Documentation-only: add support policy, ADR template, PR checklist, and `SECURITY.md`.
-2. Baseline-only: capture legacy Java 11 test/dependency results.
-3. Build-only: update Gradle to the latest 7.6 patch and eliminate Gradle 7 deprecations.
-4. Build-only: update Gradle to the selected 8.14 patch.
-5. Build-only: add Java 21 toolchains and explicit `--release 21`.
-6. Build-only: remove JCenter/Maven Local defaults and introduce a version catalog.
-7. CI-only: add pull-request matrix CI and modern wrapper validation.
-8. Test-only: remove obvious `Thread.sleep` and wall-clock flakes.
-9. Security-only: remove password-bearing URL logs and stop mutating `System.getProperties()`.
-10. Packaging spike: create unsigned platform-specific `jpackage` images without changing the published distribution.
-11. Test-data work: add the first synthetic fixtures and expected summaries.
-12. Security/package change: make packaged JavaFX the default and remove first-run downloads.
+Follow the dependency table for remaining work. Keep toolchain, packaging, remote access, serialization, and database changes independently reviewable.
 
-Do not begin the Hibernate/H2 major migration until at least items 1-11 are complete and green.
+## 21. Point releases and release milestones
 
-## 21. Release sequence
+### 21.1 Point release policy
+
+- Publish one new jGnash 3.x patch version for each newly completed work item. The exemption is limited to work whose changes are entirely CI, documentation, or both. Classify the item by the delivered change. Any other change in the same item requires a point release.
+- For a release, increment the patch version and update the convention plugin, its functional-test expectations, and `changelog.adoc`. Name the work item in the release notes.
+- Run the clean Java 21 gate and hosted four-platform matrix with wrapper validation on the release commit. Build and verify the distribution before tagging that commit. Publish the verified binaries and their SHA-256 checksums, then download them from GitHub and check the published hashes.
+- Publish `jgnash-<version>-bin.zip` and its `.sha256` while the legacy ZIP is the supported distribution. Add native preview assets as they become available. At the packaged-runtime cutover after `PKG-01` and `SEC-01` acceptance, publish the supported per-platform binaries with checksums and the release SBOM. The cutover release notes list the binaries users should download.
+- Record the published release link in the ledger and mark the item complete after the download check. For an exempt item, record the reason and acceptance evidence when marking it complete. The policy applies to items newly completed under this plan.
+
+### 21.2 Release milestones
+
+The previews and candidates below describe readiness. A point release that meets a milestone carries that designation.
 
 ### Release A: build-recovery preview
 
@@ -1425,7 +1424,7 @@ Do not begin the Hibernate/H2 major migration until at least items 1-11 are comp
 - Platform-specific application images.
 - No runtime downloads.
 - Existing persistence versions unchanged.
-- Remote mode explicitly retains its existing support warning or is temporarily loopback-only.
+- `SEC-04` has implemented and documented the reviewed remote-mode disposition for this preview.
 
 ### Release C: migration preview
 
@@ -1438,7 +1437,7 @@ Do not begin the Hibernate/H2 major migration until at least items 1-11 are comp
 
 - Jakarta Persistence and maintained ORM/database engine.
 - Explicit schema migrations.
-- Complete golden fixture validation.
+- Complete `TEST-08` validation on candidate engines, including backup and restore rehearsal.
 - Old formats remain migration-readable according to policy.
 
 ### Release E: modernized stable release
@@ -1657,14 +1656,12 @@ Track metrics per milestone, not as individual performance targets:
 
 ## 29. Open decisions requiring maintainer approval
 
-- Is Java 21 the desired first baseline, or must Java 17 remain supported?
 - Should Java 25 be a tested compatibility lane immediately or only after the first stable modernization release?
 - Which existing data formats must remain read/write versus migration-only?
 - Is compressed XML acceptable as the canonical migration interchange format?
 - Should remote multi-user mode be temporarily disabled, loopback-only, or fully redesigned now?
 - Which platforms and architectures will receive signed installers?
-- Is the current external plugin ecosystem active enough to require binary compatibility?
-- Is JPMS valuable enough to justify the reflection/plugin complexity?
+- What compatibility range should the future versioned plugin API support? Preserve the legacy contract as defined in ADR 0007 in the meantime.
 - Should the manual PDF remain version-controlled or become a generated release artifact?
 - What is the support window for the legacy-reader/migration utility?
 - Which organization/account will own signing keys, vulnerability reports, and release approvals?

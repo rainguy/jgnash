@@ -19,7 +19,6 @@ package jgnash.engine.jpa;
 
 import java.util.Objects;
 import java.util.Properties;
-import java.util.logging.Logger;
 
 import jgnash.engine.DataStoreType;
 import jgnash.util.FileUtils;
@@ -41,15 +40,15 @@ class JpaConfiguration {
     static final String JAVAX_PERSISTENCE_JDBC_URL = "javax.persistence.jdbc.url";
 
     private static final String JAVAX_PERSISTENCE_JDBC_DRIVER = "javax.persistence.jdbc.driver";
-    private static final String JAVAX_PERSISTENCE_JDBC_USER = "javax.persistence.jdbc.user";
-    private static final String JAVAX_PERSISTENCE_JDBC_PASSWORD = "javax.persistence.jdbc.password";
+    static final String JAVAX_PERSISTENCE_JDBC_USER = "javax.persistence.jdbc.user";
+    static final String JAVAX_PERSISTENCE_JDBC_PASSWORD = "javax.persistence.jdbc.password";
     private static final String HIBERNATE_DIALECT = "hibernate.dialect";
     private static final String HIBERNATE_HBM2DDL_AUTO = "hibernate.hbm2ddl.auto";
 
     private static final String UNKNOWN_DATABASE_TYPE = "Unknown database type";
 
     private static Properties getBaseProperties(final DataStoreType database) {
-        Properties properties = System.getProperties();
+        final Properties properties = new Properties();
 
         properties.setProperty(HIBERNATE_HBM2DDL_AUTO, "update");
 
@@ -85,12 +84,6 @@ class JpaConfiguration {
 
                 urlBuilder.append(FileUtils.stripFileExtension(fileName));
 
-                urlBuilder.append(";USER=").append(DEFAULT_USER);
-
-                if (password.length > 0) {
-                    urlBuilder.append(";PASSWORD=").append(password);
-                }
-
                 // use the old 1.3 page storage format instead of the MVStore based on file extension.  This allows
                 // for correct handling of old files without forcing an upgrade
                 if (fileName.endsWith(JpaH2DataStore.H2_FILE_EXT)) {
@@ -103,17 +96,12 @@ class JpaConfiguration {
                     urlBuilder.append(";ACCESS_MODE_DATA=r");
                 }
 
-                urlBuilder.append(";TRACE_LEVEL_SYSTEM_OUT=1"); // make sure errors are logged to the console
+                // Report failures through sanitized diagnostics instead of the driver's SQL trace.
+                urlBuilder.append(";TRACE_LEVEL_SYSTEM_OUT=0;TRACE_LEVEL_FILE=0");
                 break;
             case HSQL_DATABASE:
                 urlBuilder.append("jdbc:hsqldb:file:");
                 urlBuilder.append(FileUtils.stripFileExtension(fileName));
-
-                urlBuilder.append(";user=").append(DEFAULT_USER);
-
-                if (password.length > 0) {
-                    urlBuilder.append(";password=").append(password);
-                }
 
                 if (readOnly) {
                     urlBuilder.append(";readonly=true");
@@ -167,21 +155,10 @@ class JpaConfiguration {
 
                 urlBuilder.append(host).append(":").append(port).append("/");
                 urlBuilder.append(FileUtils.stripFileExtension(fileName));
-
-                urlBuilder.append(";USER=").append(DEFAULT_USER);
-                urlBuilder.append(";PASSWORD=").append(password);
                 break;
             case HSQL_DATABASE:
                 urlBuilder.append("jdbc:hsqldb:hsql://");
                 urlBuilder.append(host).append(":").append(port).append("/jgnash"); // needs a public alias
-
-                urlBuilder.append(";user=").append(DEFAULT_USER);
-
-                if (password.length > 0) {
-                    urlBuilder.append(";password=").append(password);
-                }
-
-                Logger.getLogger(JpaConfiguration.class.getName()).info(urlBuilder.toString());
                 break;
             default:
                 throw new RuntimeException(UNKNOWN_DATABASE_TYPE);

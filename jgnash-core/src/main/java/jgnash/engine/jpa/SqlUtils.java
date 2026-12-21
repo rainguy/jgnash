@@ -37,6 +37,7 @@ import java.util.logging.Logger;
 
 import jgnash.engine.DataStoreType;
 import jgnash.engine.EngineFactory;
+import jgnash.util.DiagnosticRedactor;
 import jgnash.util.FileUtils;
 
 /**
@@ -73,9 +74,8 @@ public class SqlUtils {
                 Objects.requireNonNull(dataStoreType);
 
                 final Properties properties = JpaConfiguration.getLocalProperties(dataStoreType, fileName, password, false);
-                final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
 
-                try (final Connection connection = DriverManager.getConnection(url)) {
+                try (final Connection connection = openConnection(properties)) {
 
                     try (final PreparedStatement statement = connection.prepareStatement("SET PASSWORD ?")) {
                         statement.setString(1, new String(newPassword));
@@ -83,7 +83,7 @@ public class SqlUtils {
                         result = true;
                     }
                 } catch (final SQLException e) {
-                    logger.log(Level.SEVERE, e.getMessage(), e);
+                    logger.log(Level.SEVERE, "Could not change the database password", DiagnosticRedactor.databaseFailure(e));
                 }
             }
         } catch (final IOException e) {
@@ -108,9 +108,8 @@ public class SqlUtils {
                 final DataStoreType dataStoreType = EngineFactory.getDataStoreByType(fileName);
                 final Properties properties = JpaConfiguration.getLocalProperties(dataStoreType, fileName, password,
                         false);
-                final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
 
-                try (final Connection connection = DriverManager.getConnection(url)) {
+                try (final Connection connection = openConnection(properties)) {
                     try (final Statement statement = connection.createStatement()) {
 
                         boolean configTableExists = false;
@@ -140,7 +139,7 @@ public class SqlUtils {
                         statement.execute(SHUTDOWN);
                     }
                 } catch (final SQLException e) {
-                    logger.log(Level.SEVERE, e.getMessage(), e);
+                    logger.log(Level.SEVERE, "Could not read the database file version", DiagnosticRedactor.databaseFailure(e));
                 }
             } else {
                 logger.severe("File was locked");
@@ -168,9 +167,8 @@ public class SqlUtils {
                 final DataStoreType dataStoreType = EngineFactory.getDataStoreByType(fileName);
                 final Properties properties = JpaConfiguration.getLocalProperties(dataStoreType, fileName,
                         EngineFactory.EMPTY_PASSWORD, true);
-                final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
 
-                try (final Connection connection = DriverManager.getConnection(url)) {
+                try (final Connection connection = openConnection(properties)) {
                     final DatabaseMetaData metaData = connection.getMetaData();
 
                     try (final ResultSet resultSet = metaData.getColumns(null, null, "%", "%")) {
@@ -185,7 +183,7 @@ public class SqlUtils {
                         statement.execute(SHUTDOWN);
                     }
                 } catch (final SQLException e) {
-                    logger.log(Level.SEVERE, e.getMessage(), e);
+                    logger.log(Level.SEVERE, "Could not inspect database columns", DiagnosticRedactor.databaseFailure(e));
                 }
             } else {
                 logger.severe("File was locked");
@@ -204,9 +202,8 @@ public class SqlUtils {
                 final DataStoreType dataStoreType = EngineFactory.getDataStoreByType(fileName);
                 final Properties properties = JpaConfiguration.getLocalProperties(dataStoreType, fileName, password,
                         false);
-                final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
 
-                try (final Connection connection = DriverManager.getConnection(url)) {
+                try (final Connection connection = openConnection(properties)) {
 
                     final DatabaseMetaData metaData = connection.getMetaData();
 
@@ -230,7 +227,7 @@ public class SqlUtils {
                         statement.execute(SHUTDOWN);
                     }
                 } catch (final SQLException e) {
-                    logger.log(Level.SEVERE, e.getMessage(), e);
+                    logger.log(Level.SEVERE, "Could not drop obsolete database columns", DiagnosticRedactor.databaseFailure(e));
                 }
             } else {
                 logger.severe("File was locked");
@@ -240,16 +237,20 @@ public class SqlUtils {
         }
     }
 
+    static Connection openConnection(final Properties properties) throws SQLException {
+        return DriverManager.getConnection(
+                properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL),
+                properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_USER),
+                properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_PASSWORD));
+    }
+
     /**
-     * Returns true if the url is valid, throws an exception otherwise.
-     *
-     * @param url url to validate
-     * @return {@code true} if valid
+     * Checks that the configured database accepts the connection.
      */
-    static boolean isConnectionValid(final String url) {
+    static boolean isConnectionValid(final Properties properties) {
         boolean result = false;
 
-        try (final Connection ignored = DriverManager.getConnection(url)) {
+        try (final Connection ignored = openConnection(properties)) {
             logger.fine("Connection is valid");
             result = true;
         } catch (final SQLException e) {
@@ -257,7 +258,7 @@ public class SqlUtils {
                 logger.severe("Unknown database");
             }
         } catch (final Exception e) {
-            logger.log(Level.SEVERE, e.toString(), e);
+            logger.log(Level.SEVERE, "Could not check the database connection", DiagnosticRedactor.databaseFailure(e));
         }
 
         return result;
@@ -280,17 +281,15 @@ public class SqlUtils {
         // Don't try if the lock file does not exist
         if (Files.exists(Paths.get(lockFile))) {
             final Properties properties = JpaConfiguration.getLocalProperties(dataStoreType, fileName, password, false);
-            final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
 
             // Send shutdown to close the database
-            try (final Connection connection = DriverManager.getConnection(url, JpaConfiguration.DEFAULT_USER,
-                    new String(password))) {
+            try (final Connection connection = openConnection(properties)) {
                 // must issue a shutdown for correct file closure
                 try (final Statement statement = connection.createStatement()) {
                     statement.execute(SHUTDOWN);
                 }
             } catch (final SQLException e) {
-                logger.log(Level.SEVERE, e.getMessage(), e);
+                logger.log(Level.SEVERE, "Could not shut down the database", DiagnosticRedactor.databaseFailure(e));
             }
 
             logger.info("SQL SHUTDOWN was issued");

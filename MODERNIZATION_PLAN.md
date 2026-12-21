@@ -46,6 +46,7 @@ This document is the authoritative execution ledger. Record each completed work 
 | `DEP-06` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated XStream and xstream-hibernate to 1.4.21. The data-format catalog and complete suite pass without fixture changes; explicit permission and malicious-input acceptance remain open. |
 | `DEP-07` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated Netty to stable 4.1.137.Final and passed distributed-lock, encrypted-lock, and file-transfer tests. Backpressure and the later remote-security suite remain open. |
 | `DEP-08` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated JavaFX to the 21.0.12 line and aligned TestFX/Monocle compatibility dependencies. Automated JavaFX tests and the Linux distribution pass; the Windows/macOS native matrix, packaged smoke tests, and visual/accessibility review remain open. |
+| `SEC-02` | Complete | [`4fbf96c0d`](https://github.com/rainguy/jgnash/commit/4fbf96c0d) | 2026-12-21 | Scoped JPA settings to each connection, separated credentials from JDBC URLs, and sanitized log, system information, and exception output. Four focused canary tests and all 20 legacy fixture tests passed. The clean Java 21 gate discovered 380 tests with two expected network skips. [Release commit CI](https://github.com/rainguy/jgnash/actions/runs/50802660421) passed on all four platforms with wrapper validation. [3.7.3](https://github.com/rainguy/jgnash/releases/tag/3.7.3) was downloaded from GitHub and its published ZIP checksum verified. |
 | `SEC-07` | Complete | [`4c4707d56`](https://github.com/rainguy/jgnash/commit/4c4707d56) | 2026-08-07 | Added private reporting routes, response targets, disclosure rules, and the current remote-mode warning. |
 
 Current milestone: `M2 - Modern CI and dependency hygiene`
@@ -53,7 +54,7 @@ Current milestone: `M2 - Modern CI and dependency hygiene`
 - `M0 - Baseline and safety net` is complete; all five `BASE` work items have accepted implementation commits.
 - `M1 - Build restored on Java 21` is complete; BUILD-01 through BUILD-04 have accepted implementation and validation evidence.
 - `CI-01` and `CI-02` establish the cross-platform hosted safety net for the remaining M2 work.
-- `DEP-02`, `BUILD-05` through `BUILD-07`, and `CI-04` are complete. M2 remains active. The next work item is `SEC-02`, credential leakage remediation, followed by `CI-05`, `CI-03`, and `CI-06`.
+- `DEP-02`, `BUILD-05` through `BUILD-07`, `CI-04`, and `SEC-02` are complete. M2 remains active. The next work item is `CI-05`, dependency and static security checks, followed by `CI-03` and `CI-06`.
 
 ## 2. Historical repository baseline
 
@@ -699,6 +700,8 @@ Status: **Complete**. The fork is opted in to Dependabot version updates. The re
   - packaged contents are covered by release checksums/SBOM.
 
 ### SEC-02: Stop leaking credentials through configuration and logs
+
+Status: **Complete**. See the execution ledger for the acceptance evidence and verified 3.7.3 release.
 
 - Replace `System.getProperties()` use in JPA configuration with a new dedicated `Properties` instance.
 - Do not put credentials in JDBC URLs when a driver property is available.
@@ -1389,7 +1392,7 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 
 ## 20. Implementation order and migration entry checks
 
-1. Complete `SEC-02` first. Then finish M2 in the order `CI-05`, `CI-03`, and `CI-06`.
+1. Finish M2 in the order `CI-05`, `CI-03`, and `CI-06`. The early `SEC-02` fix shipped in 3.7.3.
 2. Build unsigned native images in `PKG-01` and implement the selected `SEC-04` disposition for the packaged-runtime preview. Verify offline startup and remove executable downloads in `SEC-01`. Capture the existing plugin behavior with `TEST-07` using the packaged images.
 3. Complete `TEST-05` before changes that could affect legacy storage behavior. Finish the dependency work in prerequisite order using §19.
 4. Complete the interchange format, inspection, backup/restore, conversion, legacy reader, and verifier work in `DATA-01` through `DATA-05` and `DATA-10`. Demonstrate `TEST-08` on the current supported destination engine before changing the schema or starting an ORM or database major upgrade. Run `TEST-08` again on the candidate to accept each upgrade.

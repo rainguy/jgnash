@@ -33,6 +33,7 @@ import jgnash.uifx.util.JavaFXUtils;
 import jgnash.uifx.util.StageUtils;
 import jgnash.uifx.views.main.MainView;
 import jgnash.uifx.views.main.OpenDatabaseController;
+import jgnash.util.LogUtil;
 import jgnash.util.Nullable;
 import jgnash.resource.util.ResourceUtils;
 
@@ -149,8 +150,7 @@ public class StaticUIMethods {
 
         @Override
         public void uncaughtException(final Thread t, final Throwable throwable) {
-            Logger.getLogger(ExceptionHandler.class.getName())
-                    .log(Level.SEVERE, throwable.getLocalizedMessage(), throwable);
+            LogUtil.logSevere(ExceptionHandler.class, throwable);
 
             displayException(throwable);
         }

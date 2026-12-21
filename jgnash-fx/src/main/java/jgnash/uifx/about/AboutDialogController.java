@@ -45,6 +45,7 @@ import jgnash.uifx.util.FXMLUtils;
 import jgnash.uifx.util.FXMLUtils.Pair;
 import jgnash.uifx.util.JavaFXUtils;
 import jgnash.uifx.util.TableViewManager;
+import jgnash.util.DiagnosticRedactor;
 import jgnash.util.NotNull;
 
 /**
@@ -106,8 +107,9 @@ public class AboutDialogController {
 
         final Properties properties = System.getProperties();
 
-        propertiesList.addAll(properties.stringPropertyNames().stream().map(prop ->
-                new SystemProperty(prop, properties.getProperty(prop))).collect(Collectors.toList()));
+        propertiesList.addAll(properties.stringPropertyNames().stream()
+                .map(key -> new SystemProperty(key, DiagnosticRedactor.propertyValue(key, properties.getProperty(key))))
+                .collect(Collectors.toList()));
 
         FXCollections.sort(propertiesList);
 

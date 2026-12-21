@@ -60,7 +60,8 @@ public class LogUtil {
      * @param throwable Throwable to log
      */
     public static void logSevere(final Class<?> clazz, final Throwable throwable) {
-        Logger.getLogger(clazz.getName()).log(Level.SEVERE, throwable.getLocalizedMessage(), throwable);
+        final Throwable diagnostic = DiagnosticRedactor.exception(throwable);
+        Logger.getLogger(clazz.getName()).log(Level.SEVERE, diagnostic.getLocalizedMessage(), diagnostic);
     }
 
     /**
@@ -70,6 +71,6 @@ public class LogUtil {
      * @param message error message
      */
     public static void logSevere(final Class<?> clazz, final String message) {
-        Logger.getLogger(clazz.getName()).log(Level.SEVERE, message);
+        Logger.getLogger(clazz.getName()).log(Level.SEVERE, DiagnosticRedactor.text(message));
     }
 }

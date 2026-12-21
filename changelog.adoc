@@ -18,6 +18,9 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Release 3.7.3
+* 12/21/2026 Kept database credentials out of JDBC URLs, global system properties, and diagnostic output (SEC-02).
+
 == Release 3.7.2
 * 08/08/2026 Fixed an autocomplete initialization race that could prevent the JavaFX interface from starting.
 * 08/08/2026 Fixed HSQLDB file handles remaining open after a failed password attempt.

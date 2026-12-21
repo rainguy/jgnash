@@ -50,6 +50,7 @@ import jgnash.engine.message.LocalServerListener;
 import jgnash.engine.message.MessageBusServer;
 import jgnash.util.DefaultDaemonThreadFactory;
 import jgnash.util.FileMagic;
+import jgnash.util.DiagnosticRedactor;
 import jgnash.util.FileUtils;
 import jgnash.util.LogUtil;
 
@@ -260,7 +261,7 @@ public class JpaNetworkServer {
             server.start();
 
         } catch (final SQLException e) {
-            logger.log(Level.SEVERE, e.getMessage(), e);
+            logger.log(Level.SEVERE, "Could not start the database server", DiagnosticRedactor.databaseFailure(e));
         }
 
         // Start the message server and engine, this should block until closed
@@ -307,14 +308,11 @@ public class JpaNetworkServer {
         final Properties properties = JpaConfiguration.getClientProperties(dataStoreType, fileName, EngineFactory.LOCALHOST, port,
                 password);
 
-        logger.log(Level.INFO, "Local connection url is: {0}",
-                properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL));
-
         Engine engine = null;
 
         try {
             // An exception will be thrown if the password is not correct, or the database did not have a password
-            if (SqlUtils.isConnectionValid(properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL))) {
+            if (SqlUtils.isConnectionValid(properties)) {
 
                 /* specifies the unit name and properties.  Unit name can be used to specify a different persistence
                    unit defined in persistence.xml */
@@ -333,7 +331,7 @@ public class JpaNetworkServer {
                         SERVER_ENGINE); // treat as a remote engine
             }
         } catch (final Exception e) {
-            logger.log(Level.SEVERE, e.toString(), e);
+            logger.log(Level.SEVERE, "Could not open the server database", DiagnosticRedactor.databaseFailure(e));
         }
 
         return engine;

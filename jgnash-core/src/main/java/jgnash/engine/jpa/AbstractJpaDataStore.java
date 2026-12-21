@@ -22,10 +22,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Properties;
@@ -45,6 +45,7 @@ import jgnash.engine.attachment.DistributedAttachmentManager;
 import jgnash.engine.attachment.LocalAttachmentManager;
 import jgnash.engine.concurrent.DistributedLockManager;
 import jgnash.engine.concurrent.LocalLockManager;
+import jgnash.util.DiagnosticRedactor;
 import jgnash.util.FileUtils;
 
 import org.apache.commons.collections4.ListUtils;
@@ -89,18 +90,24 @@ abstract class AbstractJpaDataStore implements DataStore {
     public void closeEngine() {
         logger.info("Closing");
 
-        if (em != null && factory != null) {
-            em.close();
-            factory.close();
-        } else {
-            logger.severe("The EntityManger was already null!");
-        }
+        try {
+            if (em != null && factory != null) {
+                em.close();
+                factory.close();
+            } else {
+                logger.severe("The EntityManger was already null!");
+            }
 
-        if (local) {
-            waitForLockFileRelease(fileName, password);
-        } else {
-            distributedLockManager.disconnectFromServer();
-            distributedAttachmentManager.disconnectFromServer();
+            if (local) {
+                waitForLockFileRelease(fileName, password);
+            } else {
+                distributedLockManager.disconnectFromServer();
+                distributedAttachmentManager.disconnectFromServer();
+            }
+        } finally {
+            if (password != null) {
+                Arrays.fill(password, '\0');
+            }
         }
     }
 
@@ -112,7 +119,7 @@ abstract class AbstractJpaDataStore implements DataStore {
         Engine engine = null;
 
         try {
-            if (SqlUtils.isConnectionValid(properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL))) {
+            if (SqlUtils.isConnectionValid(properties)) {
                 factory = Persistence.createEntityManagerFactory(JpaConfiguration.UNIT_NAME, properties);
 
                 em = factory.createEntityManager();
@@ -147,7 +154,7 @@ abstract class AbstractJpaDataStore implements DataStore {
                 }
             }
         } catch (final Exception e) {
-            logger.log(Level.SEVERE, e.toString(), e);
+            logger.log(Level.SEVERE, "Could not open the remote database", DiagnosticRedactor.databaseFailure(e));
         }
 
         return engine;
@@ -155,7 +162,7 @@ abstract class AbstractJpaDataStore implements DataStore {
 
     @Override
     public Engine getLocalEngine(final String fileName, final String engineName, final char[] password) {
-        Properties properties = JpaConfiguration.getLocalProperties(getType(), fileName, password, false);
+        final Properties properties = JpaConfiguration.getLocalProperties(getType(), fileName, password, false);
 
         Engine engine = null;
 
@@ -191,7 +198,7 @@ abstract class AbstractJpaDataStore implements DataStore {
 
                     local = true;
                 } catch (final Exception e) {
-                    logger.log(Level.SEVERE, e.getMessage(), e);
+                    logger.log(Level.SEVERE, "Could not open the local database", DiagnosticRedactor.databaseFailure(e));
                 }
             }
         } catch (final IOException e) {
@@ -252,7 +259,7 @@ abstract class AbstractJpaDataStore implements DataStore {
                     entityManager.getTransaction().commit();
                 }
             } catch (final Exception e) {
-                logger.log(Level.SEVERE, e.getMessage(), e);
+                logger.log(Level.SEVERE, "Could not save the database", DiagnosticRedactor.databaseFailure(e));
             } finally {
                 if (entityManager != null) {
                     entityManager.close();
@@ -293,9 +300,7 @@ abstract class AbstractJpaDataStore implements DataStore {
         final Properties properties = JpaConfiguration.getLocalProperties(getType(), fileName,
                 EngineFactory.EMPTY_PASSWORD, false);
 
-        final String url = properties.getProperty(JpaConfiguration.JAVAX_PERSISTENCE_JDBC_URL);
-
-        try (final Connection connection = DriverManager.getConnection(url)) {
+        try (final Connection connection = SqlUtils.openConnection(properties)) {
 
             // absolutely required for a correct shutdown
             try (final PreparedStatement statement = connection.prepareStatement(SHUTDOWN)) {
@@ -304,7 +309,7 @@ abstract class AbstractJpaDataStore implements DataStore {
 
             result = true;
         } catch (final SQLException e) {
-            logger.log(Level.SEVERE, e.getMessage(), e);
+            logger.log(Level.SEVERE, "Could not initialize the database", DiagnosticRedactor.databaseFailure(e));
         }
 
         waitForLockFileRelease(fileName, EngineFactory.EMPTY_PASSWORD);

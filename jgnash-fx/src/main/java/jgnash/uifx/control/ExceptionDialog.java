@@ -40,6 +40,7 @@ import jgnash.uifx.resource.font.MaterialDesignLabel;
 import jgnash.uifx.skin.ThemeManager;
 import jgnash.uifx.util.FXMLUtils;
 import jgnash.uifx.util.InjectFXML;
+import jgnash.util.DiagnosticRedactor;
 
 /**
  * Exception dialog.
@@ -72,7 +73,7 @@ public class ExceptionDialog {
     public ExceptionDialog(final Throwable throwable) {
         final ResourceBundle resources = ResourceUtils.getBundle();
 
-        this.throwable = throwable;
+        this.throwable = DiagnosticRedactor.exception(throwable);
 
         dialog = FXMLUtils.loadFXML(this, "ExceptionDialog.fxml", resources);
         dialog.setTitle(resources.getString("Title.UncaughtException"));

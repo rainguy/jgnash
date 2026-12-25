@@ -39,8 +39,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           response=$(gh api --include "repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE_SHA...$HEAD_SHA")
-          if awk 'BEGIN { IGNORECASE=1; result=1 }
-                  /^x-github-dependency-graph-snapshot-warnings:[[:space:]]*[^[:space:]]/ { result=0 }
+          if awk 'BEGIN { result=1 }
+                  tolower($0) ~ /^x-github-dependency-graph-snapshot-warnings:[[:space:]]*[^[:space:]]/ { result=0 }
                   END { exit result }' <<< "$response"; then
             echo '::error::Dependency review could not compare complete snapshots.'
             exit 1

@@ -68,7 +68,7 @@ jobs:
         run: |
           python3 .github/security/validate-osv-exceptions.py .github/security/osv-scanner.toml
           mkdir -p security-reports
-          mapfile -d '' lockfiles < <(git ls-files -z -- '*gradle.lockfile')
+          mapfile -d '' lockfiles < <(git ls-files -z -- gradle.lockfile ':(glob)**/gradle.lockfile')
           args=()
           for lockfile in "${lockfiles[@]}"; do
             args+=(--lockfile "$lockfile")

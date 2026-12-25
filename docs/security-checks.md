@@ -1,0 +1,66 @@
+# Security checks
+
+## Pull request dependency review
+
+The **Gradle dependency snapshot** workflow resolves the locked, verified Gradle
+graphs on Java 21. It builds the PR head with a read-only token. The **Publish
+Gradle dependency snapshot** workflow uses a separate job with write access to
+submit the JSON to GitHub's dependency graph. It derives the destination commit
+and ref from GitHub's run and pull request metadata. This job works for fork and
+Dependabot pull requests and runs without a source checkout or Gradle cache.
+
+**Dependency review** waits for the submitted snapshots and blocks new high or
+critical advisories in runtime dependencies and dependencies of unknown scope.
+Inspect the full review, including findings below the automatic threshold. Use
+the committed locks and verification metadata when preparing a dependency PR
+so both snapshots reflect the dependencies Gradle can actually resolve.
+
+The dependency graph and Actions must be enabled on the repository. The
+**Gradle dependency snapshot** workflow can be run on `master` to refresh the
+base snapshot. Repository settings also enable secret scanning and push
+protection. Fork maintainers can check these settings under **Settings →
+Advanced Security**.
+
+## JVM advisories and Java analysis
+
+**Security checks** runs OSV-Scanner over the committed Gradle lockfiles and
+uploads `jvm-osv.json` as **jvm-dependency-advisories**. It reports existing
+findings alongside new ones. A scanner execution error fails the job. CodeQL
+builds the Java and Kotlin sources and submits analysis results to **Security →
+Code scanning**. Both checks run on pull requests, default-branch pushes, and
+the weekly schedule. A security reviewer checks the OSV, dependency review, and
+CodeQL results before approving a dependency change or a release.
+
+Block a change or release when a finding is exploitable in the shipped
+application. Keep the associated analysis private as described in
+[the security policy](../SECURITY.md). When the affected code is unreachable or
+a compatible fix is unavailable, document the rationale, evidence, and
+mitigation in a time-bounded exception. Keep confirmed exploitable findings
+blocking until the fix or mitigation is verified.
+
+For OSV, record an exception for a specific advisory in
+[`.github/security/osv-scanner.toml`](../.github/security/osv-scanner.toml). Each
+entry uses `[[IgnoredVulns]]` with an advisory `id`, an unquoted ISO date
+`ignoreUntil`, and a `reason` in the form
+`Owner: maintainer | Rationale: specific reason | Evidence: review reference`.
+CI rejects broad overrides, incomplete exceptions, and expired exceptions.
+For GitHub-native alerts, record the same fields in the alert or restricted
+review record and reopen it by the expiry date. Assign the named owner to
+recheck the fix and remove the exception.
+
+## Release inventory
+
+Run **Security checks** manually on the candidate commit to obtain
+**legacy-release-with-sbom**. The job builds the Windows launcher from the
+locked Cargo graph, packages it with the Gradle distribution, and inventories
+that ZIP. Tagged 3.x releases run the same job. Publish the matching ZIP,
+`.zip.sha256`, and `.cdx.json` together. The SBOM metadata contains the ZIP
+SHA-256. Each bundled JAR is matched by byte hash to its Gradle artifact.
+The SBOM also lists the rebuilt launcher, its resolved Windows runtime crates,
+and the files bundled alongside these components. JavaFX binaries downloaded
+by the legacy launcher and the host's Java runtime are outside this ZIP.
+
+References for [Gradle dependency submission](https://github.com/gradle/actions/blob/v6/docs/dependency-submission.md),
+[GitHub dependency review](https://github.com/actions/dependency-review-action),
+[CodeQL advanced setup](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/configure-code-scanning/configuring-advanced-setup-for-code-scanning),
+and [OSV-Scanner](https://google.github.io/osv-scanner/usage/scan-source).

@@ -1,5 +1,8 @@
 # Dependency locking and verification
 
+See [security checks](security-checks.md) for dependency review, JVM advisory
+reports, and the release SBOM.
+
 The shared `gradle/dependency-policy.gradle.kts` script enables locking for all
 project configurations, including configurations created later by plugins.
 Strict mode requires committed lock state for every configuration that is

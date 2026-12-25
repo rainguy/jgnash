@@ -1,0 +1,168 @@
+name: Security checks
+
+on:
+  push:
+    branches: [master]
+    tags: ['3.*']
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, unknown
+          retry-on-snapshot-warnings: true
+          retry-on-snapshot-warnings-timeout: 600
+          show-patched-versions: true
+
+      - name: Require complete dependency snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          response=$(gh api --include "repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE_SHA...$HEAD_SHA")
+          if awk 'BEGIN { result=1 }
+                  tolower($0) ~ /^x-github-dependency-graph-snapshot-warnings:[[:space:]]*[^[:space:]]/ { result=0 }
+                  END { exit result }' <<< "$response"; then
+            echo '::error::Dependency review could not compare complete snapshots.'
+            exit 1
+          fi
+
+  jvm-advisories:
+    name: JVM dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install OSV-Scanner
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64 \
+            --output "$RUNNER_TEMP/osv-scanner"
+          printf '%s  %s\n' 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f \
+            "$RUNNER_TEMP/osv-scanner" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+
+      - name: Check locked JVM packages
+        run: |
+          python3 .github/security/validate-osv-exceptions.py .github/security/osv-scanner.toml
+          mkdir -p security-reports
+          mapfile -d '' lockfiles < <(git ls-files -z -- gradle.lockfile ':(glob)**/gradle.lockfile')
+          args=()
+          for lockfile in "${lockfiles[@]}"; do
+            args+=(--lockfile "$lockfile")
+          done
+          scan_status=0
+          "$RUNNER_TEMP/osv-scanner" scan source "${args[@]}" --config .github/security/osv-scanner.toml \
+            --all-packages --format json --output-file security-reports/jvm-osv.json || scan_status=$?
+          case "$scan_status" in
+            0) ;;
+            1) echo '::warning::OSV reported dependency advisories. Review the JVM advisory report.' ;;
+            *) exit "$scan_status" ;;
+          esac
+          jq -e 'any(.results[].packages[]; .package.ecosystem == "Maven")' security-reports/jvm-osv.json >/dev/null
+
+      - name: Upload JVM advisory report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: jvm-dependency-advisories
+          path: security-reports/jvm-osv.json
+          if-no-files-found: warn
+
+  codeql:
+    name: CodeQL Java
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
+        with:
+          validate-wrappers: true
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: java-kotlin
+          build-mode: manual
+
+      - name: Compile Java and Kotlin for CodeQL
+        run: ./gradlew classes --rerun-tasks --no-build-cache --warning-mode=fail --no-daemon --stacktrace
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:java-kotlin
+          upload-database: false
+
+  release-sbom:
+    name: Legacy release ZIP and SBOM
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
+        with:
+          validate-wrappers: true
+
+      - name: Build the locked Windows launcher
+        shell: bash
+        run: |
+          target=x86_64-pc-windows-msvc
+          cargo build --locked --release --target "$target" --manifest-path rust-launcher/Cargo.toml
+          cp "rust-launcher/target/$target/release/jGnash.exe" rust-launcher/target/release/jGnash.exe
+          cargo metadata --locked --format-version 1 --filter-platform "$target" \
+            --manifest-path rust-launcher/Cargo.toml > cargo-metadata.json
+
+      - name: Build the release ZIP and account for its components
+        shell: pwsh
+        run: |
+          .\gradlew.bat :jgnash-fx:releaseInventory -I .github/security/release-inventory.init.gradle '-Pjgnash.distDir=release-artifacts' --warning-mode=fail --no-daemon --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/security/release-sbom.py release-artifacts build/release-inventory.json cargo-metadata.json rust-launcher/target/release/jGnash.exe
+
+      - name: Upload the ZIP, checksum, and CycloneDX SBOM
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: legacy-release-with-sbom
+          path: release-artifacts/
+          if-no-files-found: error

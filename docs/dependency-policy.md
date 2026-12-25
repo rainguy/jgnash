@@ -91,8 +91,11 @@ time. Wrapper proposals stay on the Gradle 8.14 line, and the catalog's shared
 JavaFX version keeps all platform classifiers aligned.
 
 Fork owners enable version updates from **Insights → Dependency graph →
-Dependabot**. Dependabot branches run CI through their pull requests, which
-avoids a second run for each bot push.
+Dependabot**. Feature branches, including Dependabot branches, are checked
+through pull requests. Pushes to `master`, tag pushes, nightly runs, and manual
+full-check dispatches run the full matrix. Nightly runs automatically use a
+fresh dependency cache, and manual full-check dispatches do so when
+`fresh_dependencies` is explicitly selected.
 
 Maintainers review and merge dependency updates manually, including major changes
 to persistence, serialization, cryptography, Netty, JavaFX, PDFBox, and POI. For

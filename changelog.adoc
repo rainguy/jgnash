@@ -18,6 +18,9 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Release 3.7.4
+* 12/25/2026 Split tests into fast, integration, migration, UI, and compatibility lanes with complete clean checks and scheduled full-matrix CI (CI-03).
+
 == Release 3.7.3
 * 12/21/2026 Kept database credentials out of JDBC URLs, global system properties, and diagnostic output (SEC-02).
 

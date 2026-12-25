@@ -24,6 +24,31 @@ dependencies {
     testImplementation(libs.pdfbox.tools)
 }
 
+jgnashTestLanes {
+    integrationTest(
+        "ApiTest",
+        "jgnash.VersionTest",
+        "jgnash.convert.importat.ofx.OfxExportText",
+        "jgnash.engine.BinaryXStreamEngineTest",
+        "jgnash.engine.DistributedLockTest",
+        "jgnash.engine.EncryptedDistributedLockTest",
+        "jgnash.engine.FileTransferTest",
+        "jgnash.engine.InvestmentHistoryExchangeTest",
+        "jgnash.engine.InvestmentPerformanceTest",
+        "jgnash.engine.InvestmentTransactionTest",
+        "jgnash.engine.JpaH2EngineTest",
+        "jgnash.engine.JpaH2MvEngineTest",
+        "jgnash.engine.JpaHsqlEngineTest",
+        "jgnash.engine.TransactionTest",
+        "jgnash.engine.XMLEngineTest",
+        "jgnash.engine.net.security.IEXParserTest",
+        "jgnash.engine.net.security.YahooEventParserTest",
+        "jgnash.report.poi.BudgetResultsExportTest"
+    )
+    migrationTest("jgnash.engine.fixture.DataFormatFixtureCatalogTest")
+    compatibilityTest("jgnash.engine.jpa.JpaCredentialDiagnosticsTest")
+}
+
 tasks.register<JavaExec>("generateDataFormatFixtures") {
     group = "verification"
     description = "Regenerates the synthetic persistence fixture payloads"

@@ -1,4 +1,5 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
+import org.gradle.api.tasks.testing.Test
 import org.gradle.api.attributes.Attribute
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -101,7 +102,11 @@ tasks.processResources {
     }
 }
 
-tasks.test {
+jgnashTestLanes {
+    uiTest("jgnash.uifx.control.autocomplete.AutoCompleteModelTest")
+}
+
+tasks.withType<Test>().configureEach {
     systemProperty("jgnash.test.javafx.version", libs.versions.javafx.get())
 }
 

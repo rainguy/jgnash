@@ -7,8 +7,14 @@ on:
   pull_request:
     branches: [master]
   schedule:
-    - cron: '41 6 * * 1'
+    # Nightly dependency advisory and Java analysis, alongside the CI matrix.
+    - cron: '41 6 * * *'
   workflow_dispatch:
+    inputs:
+      extended_security:
+        description: Run extended nightly CodeQL security analysis
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -98,6 +104,10 @@ jobs:
     permissions:
       contents: read
       security-events: write
+    env:
+      # Nightly runs use the extended query suite and a fresh Gradle cache; the
+      # manual dispatch input exercises the same mode on demand.
+      EXTENDED_SECURITY: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended_security == true) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -111,18 +121,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
         with:
           validate-wrappers: true
+          cache-disabled: ${{ env.EXTENDED_SECURITY == 'true' }}
 
-      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      - name: Initialize CodeQL (default suite)
+        if: env.EXTENDED_SECURITY != 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: java-kotlin
           build-mode: manual
+
+      - name: Initialize CodeQL (extended security suite)
+        if: env.EXTENDED_SECURITY == 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          queries: security-extended
 
       - name: Compile Java and Kotlin for CodeQL
         run: ./gradlew classes --rerun-tasks --no-build-cache --warning-mode=fail --no-daemon --stacktrace
 
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          category: /language:java-kotlin
+          category: ${{ env.EXTENDED_SECURITY == 'true' && '/language:java-kotlin:security-extended' || '/language:java-kotlin' }}
           upload-database: false
 
   release-sbom:

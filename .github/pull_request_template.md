@@ -46,7 +46,8 @@ Never attach real financial files to a pull request.
 - [ ] `./gradlew integrationTest` when available/relevant
 - [ ] `./gradlew migrationTest` when available/relevant
 - [ ] `./gradlew uiTest` when available/relevant
-- [ ] `./gradlew check --warning-mode fail` when supported by the current milestone
+- [ ] `./gradlew compatibilityTest` when available/relevant
+- [ ] `./gradlew check --warning-mode fail` (complete lane gate) when supported by the current milestone
 - [ ] Platform/package checks listed below
 
 Commands and results:

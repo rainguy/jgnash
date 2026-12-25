@@ -32,9 +32,65 @@ On Linux or macOS:
 
 ```shell
 ./gradlew verifyJava21Toolchain
-./gradlew clean test --warning-mode fail
+./gradlew test --warning-mode fail
+./gradlew clean check --warning-mode fail
 ./gradlew :jgnash-fx:distZip --warning-mode fail
 ```
+
+`test` is the fast unit-test lane. The complete local gate is
+`./gradlew clean check --warning-mode fail`, which runs every lane below plus
+the lane-selection check and validates dependency locks and verification for the
+configurations it resolves. The separate `resolveAllDependencies` gate below
+resolves every resolvable configuration in both builds.
+
+## Test lanes
+
+Tests are partitioned into independently runnable JUnit Platform lanes. Each
+test class belongs to exactly one lane, and `check` runs all lanes and verifies
+that slow-lane class selections match compiled test classes:
+
+| Task | Purpose | Typical use |
+|---|---|---|
+| `./gradlew test` | Fast unit, parser, utility, report, recurring, and build-logic tests | Fast feedback on every platform |
+| `./gradlew integrationTest` | Persistence engine, database, network, lock, and transfer tests | Persistence/network changes |
+| `./gradlew migrationTest` | Legacy fixture catalog and reviewed migration summaries | Any persistence or format change |
+| `./gradlew uiTest` | Headless JavaFX tests | JavaFX changes on supported platforms |
+| `./gradlew compatibilityTest` | Selected runtime/database compatibility checks | Database/credential compatibility changes |
+
+Run one lane in one module with its project path, for example
+`./gradlew :jgnash-tests:migrationTest --tests '*DataFormatFixtureCatalogTest'`.
+Reports are separate per lane under `build/test-results/<lane>` and
+`build/reports/tests/<lane>` (with the default `test` lane using `test` as its
+name). The included `build-logic` tests run as part of the root `test` lane.
+`verifyTestLaneSelection` runs as part of `check` and before every directly
+invoked test lane, including `test`, so stale or unknown lane assignments fail
+instead of silently turning a lane into NO-SOURCE. Lane assignments are declared
+with the `jgnashTestLanes` DSL in the module build script.
+
+The complete developer gate is:
+
+```shell
+./gradlew resolveAllDependencies build-logic:resolveAllDependencies --warning-mode fail
+./gradlew clean check --warning-mode fail
+./gradlew -p build-logic resolveAllDependencies --warning-mode fail
+```
+
+On Windows use `gradlew.bat` with the same tasks. The two existing Yahoo network
+tests remain disabled and reported as skipped in `integrationTest`. The
+recorded discovery baseline and lane counts are in
+[docs/baselines/ci-03-2026-12-25/README.md](baselines/ci-03-2026-12-25/README.md).
+
+In CI, pull requests run fast tests on all four targets, the complete clean
+gate (including integration and migration) on Linux, and the headless JavaFX
+smoke lane on Windows. Pushes to `master`, release tags, nightly runs, and
+manual full-check dispatches run `clean check` with every lane and fixture on
+all four platforms. Nightly runs automatically use a fresh dependency cache;
+manual full-check dispatches use a fresh cache only when `fresh_dependencies` is
+explicitly selected. The security workflow's OSV and CodeQL analysis runs
+nightly alongside the CI matrix with its own schedule, so the two need not share
+the same cron time. The macOS JavaFX test keeps its existing
+`@DisabledOnOs(OS.MAC)` skip, so the UI lane is not a required pull-request lane
+on macOS; it still runs in the full macOS gate.
 
 On Windows, use `gradlew.bat` with the same task names and options.
 

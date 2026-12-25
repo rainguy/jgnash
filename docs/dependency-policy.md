@@ -9,9 +9,10 @@ Strict mode requires committed lock state for every configuration that is
 resolved. Each application project and the included `build-logic` build has its
 own `gradle.lockfile`. Empty configurations are recorded as well.
 
-`resolveAllDependencies` resolves every resolvable project configuration. CI
-runs it in both builds so a configuration that ordinary tests do not use still
-gets checked. The build-logic project produces JVM plugins only and disables
+A standard `clean check` validates dependency locks and verification for the
+configurations it resolves. The separate `resolveAllDependencies` gate resolves
+every resolvable project configuration. CI runs it in both builds so a
+configuration that ordinary tests do not use still gets checked. The build-logic project produces JVM plugins only and disables
 resolution of Kotlin's unused `kotlinNativeBundleConfiguration`; no native
 compiler distribution is needed to build these plugins.
 
@@ -102,24 +103,39 @@ against the upstream Gradle release. Keep Actions pinned to full commit SHAs and
 check that each SHA matches the release in its version comment.
 
 Dependency pull requests must pass Gradle wrapper validation and all four hosted
-platform checks before merging. The normal `check` task runs the current legacy
-data-format suite (`DataFormatFixtureCatalogTest`) on every platform. The Windows
-job also runs Cargo with the committed lockfile. When the migration suite gets a
-separate CI job, require that job before merging as well.
+platform checks before merging. The normal `check` task runs all test lanes,
+including the legacy data-format suite (`DataFormatFixtureCatalogTest`) in
+`migrationTest`. Pull-request CI runs the complete `check` gate on Linux, fast
+`test` on all four platforms, the headless `uiTest` lane on Linux and Windows,
+and the locked Rust/Cargo build on Windows. Keep the Linux integration and
+migration lanes required; they remain in the required `Test (ubuntu-latest)`
+job. Pushes to `master` and release tags run the complete `check` gate on all
+four platforms, as do nightly and manual full-check dispatches.
 
 Submit roadmap updates through a pull request too, so GitHub evaluates the
 required checks on the merge candidate.
 
 ## Fresh-cache CI
 
-The weekly Monday CI run and Dependabot pull requests use an isolated Gradle user
-home and disable `setup-gradle` cache restoration and saving on all four platforms.
-They resolve all configurations, run the clean test gate, and verify standalone
-build logic using committed locks and checksums. CI never generates replacement
-lock or verification state. Failure reports include dependency-verification reports.
+The nightly CI schedule automatically uses an isolated Gradle user home and
+disables `setup-gradle` cache restoration and saving on all four platforms.
+Manual full-check dispatches use that fresh cache only when `fresh_dependencies`
+is explicitly selected, and Dependabot pull requests also run fresh. Nightly
+runs, manual full-check dispatches, pushes to `master`, and release tags run the
+complete `check` gate with every test lane and fixture on all four platforms.
+They run the separate `resolveAllDependencies` gate for every resolvable
+configuration, run the clean test gate, and verify standalone build logic using
+committed locks and checksums. CI never generates replacement
+lock or verification state. Failure reports include every lane's test results and
+dependency-verification reports. The security workflow runs OSV and CodeQL
+analysis nightly alongside the CI matrix; the workflows have separate schedules
+and need not run at the same cron time. Scheduled and manually extended CodeQL
+runs use the `security-extended` query suite with a distinct Code Scanning
+category and disable the Gradle cache.
 
-The same path can be exercised immediately from Actions using **Run workflow →
-Start with a fresh Gradle dependency cache**, or:
+The same fresh-cache path can be exercised immediately for a manual full check
+from Actions using **Run workflow → Start with a fresh Gradle dependency cache**,
+or:
 
 ```shell
 gh workflow run ci.yml --ref master -f fresh_dependencies=true

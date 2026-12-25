@@ -27,9 +27,18 @@ Advanced Security**.
 uploads `jvm-osv.json` as **jvm-dependency-advisories**. It reports existing
 findings alongside new ones. A scanner execution error fails the job. CodeQL
 builds the Java and Kotlin sources and submits analysis results to **Security →
-Code scanning**. Both checks run on pull requests, default-branch pushes, and
-the weekly schedule. A security reviewer checks the OSV, dependency review, and
-CodeQL results before approving a dependency change or a release.
+Code scanning**. Both checks run on pull requests, default-branch pushes, 3.x
+release-tag pushes, and the nightly schedule alongside the CI matrix; the two
+workflows have separate schedules and need not run at the same cron time.
+Ordinary events use CodeQL's default query suite and the existing
+`/language:java-kotlin` Code Scanning category. Scheduled runs use the supported
+`queries: security-extended` selection and a distinct
+`/language:java-kotlin:security-extended` category, so default runs do not
+overwrite extended-only results. Run **Security checks** manually with **Run
+extended nightly CodeQL security analysis** enabled (`extended_security=true`)
+to exercise that nightly mode on demand. Scheduled and manually extended CodeQL
+runs disable the Gradle cache. A security reviewer checks the OSV, dependency
+review, and CodeQL results before approving a dependency change or a release.
 
 Block a change or release when a finding is exploitable in the shipped
 application. Keep the associated analysis private as described in
@@ -63,4 +72,5 @@ by the legacy launcher and the host's Java runtime are outside this ZIP.
 References for [Gradle dependency submission](https://github.com/gradle/actions/blob/v6/docs/dependency-submission.md),
 [GitHub dependency review](https://github.com/actions/dependency-review-action),
 [CodeQL advanced setup](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/configure-code-scanning/configuring-advanced-setup-for-code-scanning),
+[CodeQL workflow configuration options](https://docs.github.com/en/code-security/reference/code-scanning/workflow-configuration-options),
 and [OSV-Scanner](https://google.github.io/osv-scanner/usage/scan-source).

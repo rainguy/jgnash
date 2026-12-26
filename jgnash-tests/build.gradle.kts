@@ -22,6 +22,12 @@ dependencies {
     testImplementation(libs.commons.math)
     testImplementation(libs.pdfbox)
     testImplementation(libs.pdfbox.tools)
+
+    // PDFBox pulls Bouncy Castle 1.84, which has open advisories; keep the
+    // Bouncy Castle modules on the patched 1.85 line.
+    constraints {
+        testImplementation(libs.bouncycastle.bcpkix)
+    }
 }
 
 jgnashTestLanes {

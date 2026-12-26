@@ -22,7 +22,7 @@ picocli = "4.7.7"
 apache-poi = "5.5.1"
 
 # Persistence and serialization compatibility pins; upgrade only with migration fixtures.
-h2 = "1.4.200"
+h2 = "2.2.220"
 hsqldb = "2.7.1"
 xstream = "1.4.21"
 hibernate = "5.4.28.Final"

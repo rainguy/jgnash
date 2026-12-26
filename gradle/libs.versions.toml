@@ -11,7 +11,7 @@ assertj = "3.27.7"
 monocle = "21.0.2"
 
 junit = "5.14.4"
-awaitility = "4.3.0"
+awaitility = "4.4.1"
 
 commons-lang = "3.20.0"
 commons-math = "3.6.1"

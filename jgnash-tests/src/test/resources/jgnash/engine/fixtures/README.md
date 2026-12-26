@@ -73,7 +73,7 @@ Run the independent report and regression test with:
 
 ```shell
 ./gradlew :jgnash-tests:printDataFormatFixtureSummaries --no-daemon
-./gradlew :jgnash-tests:test \
+./gradlew :jgnash-tests:migrationTest \
   --tests jgnash.engine.fixture.DataFormatFixtureCatalogTest \
   --warning-mode fail --no-daemon
 ```

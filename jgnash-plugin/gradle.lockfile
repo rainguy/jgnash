@@ -2,7 +2,7 @@
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
 org.apiguardian:apiguardian-api:1.1.2=testCompileClasspath
-org.awaitility:awaitility:4.3.0=testCompileClasspath,testRuntimeClasspath
+org.awaitility:awaitility:4.4.1=testCompileClasspath,testRuntimeClasspath
 org.hamcrest:hamcrest:2.1=testCompileClasspath,testRuntimeClasspath
 org.jacoco:org.jacoco.agent:0.8.13=jacocoAgent,jacocoAnt
 org.jacoco:org.jacoco.ant:0.8.13=jacocoAnt

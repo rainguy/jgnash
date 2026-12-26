@@ -6,6 +6,19 @@ Prepared: 2026-08-07
 
 Scope: the complete jGnash repository, including Java modules, JavaFX application, persistence formats, plugins, tests, CI, packaging, documentation, and the Rust launcher
 
+## Start here
+
+**Current milestone:** [M2, modern CI and dependency hygiene](#6-delivery-structure). **Next work item:** [CI-06, coverage reporting](#ci-06-add-coverage-reporting). It is the only open M2 requirement. Complete it before advancing M2 in the ledger.
+
+| State reviewed on 2026-12-26 | Evidence |
+|---|---|
+| **Build and safety net are in place.** M0 and M1 are complete. Java 21, Gradle 8.14.3, strict dependency locks and checksums, and reproducible archives are in use. | [Build guide](docs/building.md) · [Dependency policy](docs/dependency-policy.md) |
+| **Latest release is 3.7.4.** The legacy ZIP, checksum, and SBOM are published. This release shipped five test lanes. The recorded Java 21 gate discovered 382 test invocations, including two expected network skips. The earlier credential-handling fix shipped in 3.7.3. | [3.7.4 release](https://github.com/rainguy/jgnash/releases/tag/3.7.4) · [Test baseline](docs/baselines/ci-03-2026-12-25/README.md) · [3.7.3 release](https://github.com/rainguy/jgnash/releases/tag/3.7.3) |
+| **The reviewed `master` commit `8a0d74afb` is green.** Scheduled CI passed on Ubuntu x64, Windows x64, macOS Intel, and macOS Apple Silicon, with wrapper validation. Scheduled security checks also passed. | [CI run](https://github.com/rainguy/jgnash/actions/runs/51960162691) · [Security run](https://github.com/rainguy/jgnash/actions/runs/51955969662) |
+| **Packaging and migration are ahead.** The next release milestone is an offline packaged-runtime preview. The legacy fixture catalog already exercises all five storage families, with further reader and migration checks tracked separately. | [Implementation order](#20-implementation-order-and-migration-entry-checks) · [Fixture catalog](jgnash-tests/src/test/resources/jgnash/engine/fixtures/README.md) |
+
+To pick up work, open [the implementation order](#20-implementation-order-and-migration-entry-checks), check the item's [prerequisites](#19-work-item-index-and-prerequisites), and read its acceptance criteria. Use the [validation commands](#26-local-validation-commands) and [point release policy](#211-point-release-policy) before recording acceptance in the [execution ledger](#execution-tracking).
+
 ## 1. Purpose
 
 This document is the reusable implementation plan for modernizing jGnash. It is intended to be usable as:
@@ -42,21 +55,16 @@ This document is the authoritative execution ledger. Record each completed work 
 | `CI-03` | Complete | [`3283a7098`](https://github.com/rainguy/jgnash/commit/3283a70984a3474ee522aa407271b715d8f3c99d) | 2026-12-25 | Split tests into fast, integration, migration, UI, and compatibility lanes while preserving every existing test. Implementation and documentation merged in [PR #15](https://github.com/rainguy/jgnash/pull/15). [Pull request matrix](https://github.com/rainguy/jgnash/actions/runs/51857819022) and [pull request security checks](https://github.com/rainguy/jgnash/actions/runs/51857819024) passed, including the 20 legacy fixture tests in required Linux pull request coverage. The exact-commit Java 21 clean gate discovered 382 invocations with all 380 prior identities and both expected Yahoo network skips preserved plus two focused TestKit cases, and Javadocs, distribution, strict dependency resolution, and locked runtime dependency reporting passed. [Fresh-cache full matrix](https://github.com/rainguy/jgnash/actions/runs/51859180555) passed all four platforms and wrapper validation on the exact commit. [Extended security and Windows ZIP/SBOM run](https://github.com/rainguy/jgnash/actions/runs/51859180636) passed. [Release 3.7.4](https://github.com/rainguy/jgnash/releases/tag/3.7.4) published the legacy ZIP, matching SHA-256, and CycloneDX 1.6 SBOM, and a fresh download of all three assets matched the candidate byte for byte. Validated SHA-256 `9180c5d32fc98753e694722fcedf3b3f2077b4b0e31deec505cfe2bb8916db54`, schema, all 80 ZIP files including 70 JARs, and six inventoried Windows Rust runtime crates. [Discovery evidence](docs/baselines/ci-03-2026-12-25/README.md) |
 | `CI-04` | Complete | [`ab6b98ab7`](https://github.com/rainguy/jgnash/commit/ab6b98ab7), [`df34f23f9`](https://github.com/rainguy/jgnash/commit/df34f23f9), [`10d0c7b72`](https://github.com/rainguy/jgnash/commit/10d0c7b72) | 2026-12-18 | Dependabot checks Gradle libraries, the wrapper, Actions, and Cargo weekly. Its first runs opened six proposals at the configured limits, detected the Gradle wrapper patch, and grouped all seven JavaFX modules under one catalog version. Strict Gradle locking blocked the catalog-only proposals. The local Java 21 gate discovered 376 tests with two expected network skips, including 20 passing legacy fixture tests. All four hosted platforms and wrapper validation passed, including a locked Rust build on Windows. The active `master` ruleset requires those five checks. [Hosted run](https://github.com/rainguy/jgnash/actions/runs/50427704657) · [Required checks](https://github.com/rainguy/jgnash/rules/29957811) |
 | `CI-05` | Complete | [`bc346e57f`](https://github.com/rainguy/jgnash/commit/bc346e57f) | 2026-12-25 | CI/documentation-only exemption. Hosted publication accepted the [default-branch](https://github.com/rainguy/jgnash/actions/runs/51787070936) and [pull request](https://github.com/rainguy/jgnash/actions/runs/51787129837) Gradle snapshots. [Verification PR #13](https://github.com/rainguy/jgnash/pull/13) showed Awaitility 4.3.0 removed and 4.4.0 added. Dependency review is [required on master](https://github.com/rainguy/jgnash/rules/29957811), and secret scanning and push protection are enabled. [Hosted security checks](https://github.com/rainguy/jgnash/actions/runs/51783852066) produced the CodeQL and OSV reports and a CycloneDX 1.6 SBOM. Verified the downloaded ZIP checksum and all 80 ZIP files, including 70 JARs, plus six inventoried Rust runtime crates. The local Java 21 gate discovered 380 tests with two expected network skips. The [four-platform matrix and wrapper validation](https://github.com/rainguy/jgnash/actions/runs/51783851952) passed. [Security check policy](docs/security-checks.md) |
+| `DEP-01` | Partially implemented | [`58a5110eb`](https://github.com/rainguy/jgnash/commit/58a5110eb), [`ab6b98ab7`](https://github.com/rainguy/jgnash/commit/ab6b98ab7) | — | The dependency policy already covers lock and checksum updates, PR checks, and separate review for high-risk changes. The four upgrade lanes and their required evidence still need to be documented. [Dependency policy](docs/dependency-policy.md) |
 | `DEP-02` | Complete | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec), [`2afe86e00`](https://github.com/rainguy/jgnash/commit/2afe86e00) | 2026-11-12 | Completed the Java 21-compatible test-library lane with an explicit JUnit BOM in both builds and replacement of junit-extensions with built-in `@TempDir`. The clean Java 21 gate preserves all 367 discovered tests, with two expected local network skips; the expanded TestKit test verifies resolved versions and two isolated parameterized invocations. [Dependency trees and per-suite discovery evidence](docs/baselines/dep-02-2026-11-12/README.md) are archived; [run 43351870768](https://github.com/rainguy/jgnash/actions/runs/43351870768) passes on Ubuntu x64, Windows x64, macOS Intel, macOS Apple Silicon, and wrapper validation. |
 | `DEP-03` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated Picocli, Nashorn, and Apache Commons Lang, CSV, Collections, and Text. Compilation and the complete suite pass; focused CSV behavior fixtures and dependency-removal review remain open. |
 | `DEP-05` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated POI to 5.5.1 and PDFBox on the compatible 2.0 line to 2.0.37. Existing spreadsheet semantic and PDF raster tests pass; representative office-application validation and the separate PDFBox 3 migration remain open. |
 | `DEP-06` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated XStream and xstream-hibernate to 1.4.21. The data-format catalog and complete suite pass without fixture changes; explicit permission and malicious-input acceptance remain open. |
 | `DEP-07` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated Netty to stable 4.1.137.Final and passed distributed-lock, encrypted-lock, and file-transfer tests. Backpressure and the later remote-security suite remain open. |
-| `DEP-08` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated JavaFX to the 21.0.12 line and aligned TestFX/Monocle compatibility dependencies. Automated JavaFX tests and the Linux distribution pass; the Windows/macOS native matrix, packaged smoke tests, and visual/accessibility review remain open. |
+| `DEP-08` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated JavaFX to 21.0.12 and aligned TestFX/Monocle. The hosted build matrix is green, and JavaFX tests run headless where supported. Packaged native startup and smoke tests on all four targets, plus visual/accessibility review, remain open. [Test lanes](docs/building.md#test-lanes) |
 | `SEC-02` | Complete | [`4fbf96c0d`](https://github.com/rainguy/jgnash/commit/4fbf96c0d) | 2026-12-21 | Scoped JPA settings to each connection, separated credentials from JDBC URLs, and sanitized log, system information, and exception output. Four focused canary tests and all 20 legacy fixture tests passed. The clean Java 21 gate discovered 380 tests with two expected network skips. [Release commit CI](https://github.com/rainguy/jgnash/actions/runs/50802660421) passed on all four platforms with wrapper validation. [3.7.3](https://github.com/rainguy/jgnash/releases/tag/3.7.3) was downloaded from GitHub and its published ZIP checksum verified. |
 | `SEC-07` | Complete | [`4c4707d56`](https://github.com/rainguy/jgnash/commit/4c4707d56) | 2026-08-07 | Added private reporting routes, response targets, disclosure rules, and the current remote-mode warning. |
-
-Current milestone: `M2 - Modern CI and dependency hygiene`
-
-- `M0 - Baseline and safety net` is complete; all five `BASE` work items have accepted implementation commits.
-- `M1 - Build restored on Java 21` is complete; BUILD-01 through BUILD-04 have accepted implementation and validation evidence.
-- `CI-01` and `CI-02` establish the cross-platform hosted safety net for the remaining M2 work.
-- `DEP-02`, `BUILD-05` through `BUILD-07`, `CI-03`, `CI-04`, `CI-05`, and `SEC-02` are complete. M2 remains active. The next work item is `CI-06`, coverage reporting.
+| `TEST-05` | Partially implemented | [`499c7d06a`](https://github.com/rainguy/jgnash/commit/499c7d06a) | — | Required Linux CI reads valid fixture copies against reviewed summaries, checks the payload manifest, verifies truncated-file detection, and exercises wrong passwords. Add reader-level rejection checks for the truncated fixtures and compare source hashes before and after each reader attempt. [Fixture catalog](jgnash-tests/src/test/resources/jgnash/engine/fixtures/README.md) |
 
 ## 2. Historical repository baseline
 
@@ -237,13 +245,13 @@ Accepted ADRs define the Java 21, Gradle bridge, and packaging baselines. Record
 
 - Java language/runtime baseline: Java 21.
 - Gradle bridge target: latest stable Gradle 8.14 patch release.
-- Gradle final target: current supported Gradle 9 release after plugin and script compatibility is proven.
+- Gradle final target: a supported Gradle 9 release after plugin and script compatibility is proven. See [BUILD-09](#build-09-adopt-gradle-9) for the packaging prerequisite.
 - JavaFX bridge target: JavaFX 21 release line.
 - Packaging: platform-specific `jpackage` installers/images containing a trimmed or complete runtime.
 - Persistence namespace: Jakarta Persistence.
 - Hibernate: a maintained Hibernate line selected after the migration fixture suite passes; do not jump directly from 5.4 without an intermediate compatibility step.
 - Test framework: a maintained JUnit Jupiter release compatible with the chosen Gradle and Java baseline.
-- CI runtime: Java 21 for the main build, with an additional compatibility lane for the next intended runtime.
+- CI runtime: Java 21. The timing of a Java 25 compatibility lane is an [open decision](#29-open-decisions-requiring-maintainer-approval).
 
 ### 5.2 Why use bridge targets
 
@@ -255,7 +263,7 @@ Accepted ADRs define the Java 21, Gradle bridge, and packaging baselines. Record
 
 ## 6. Delivery structure
 
-Each milestone closes when its required work items are complete and the exit evidence is recorded in the ledger. The dependency table controls work-item prerequisites. An item required by an earlier milestone can be completed ahead of the milestone that would otherwise group it.
+Each milestone closes when its required work items are complete and the exit evidence is recorded in the ledger. M0 and M1 are complete. M2 is active. Use the [work-item index](#19-work-item-index-and-prerequisites) for prerequisites, which can come from a later milestone.
 
 | Milestone | Required items and exit evidence |
 |---|---|
@@ -265,11 +273,11 @@ Each milestone closes when its required work items are complete and the exit evi
 | `M3` Security-critical packaging and credential fixes | `PKG-01`, `SEC-01`, and `SEC-04`, with `SEC-02` already complete. Verify offline startup on all supported targets and document the remote-mode disposition for the packaged-runtime preview. |
 | `M4` Maintained non-persistence dependencies | `DEP-01` and `DEP-03` through `DEP-08`, including any prerequisites from the test and migration work. Record the domain-specific acceptance evidence for each upgrade. |
 | `M5` Persistence migration tooling | `DATA-01` through `DATA-05`, `DATA-10`, `TEST-05`, and `TEST-08`. Demonstrate read-only inspection, verified backup and restore, conversion, and end-to-end verification on an existing supported destination engine. |
-| `M6` Jakarta Persistence and maintained databases | `DATA-06` through `DATA-09`. Run the migration suite against every candidate engine and verify explicit schema upgrades and the support policy for each legacy format. |
+| `M6` Jakarta Persistence and maintained databases | `DATA-06` through `DATA-09` and `DATA-11`. Run the migration suite against every candidate engine and verify explicit schema upgrades and the support policy for each legacy format. |
 | `M7` Service boundaries and testability | `ARCH-01` through `ARCH-04`, `ARCH-07`, `ARCH-08`, and `TEST-07`. Verify the legacy and versioned plugin contracts and document module boundaries. |
 | `M8` JavaFX quality and accessibility | `TEST-06` and `UI-01` through `UI-04`. Verify the packaged UI flows and accessibility checklist. |
 | `M9` Modern release candidate | `PKG-02` through `PKG-04`, `SEC-05`, `SEC-06`, `DOC-01`, `DOC-02`, `DOC-04`, and `DOC-05`. Meet the stable release gates in §21 and rehearse publishing and recovery. Complete `SEC-03` if the selected remote-mode design still needs application-level message encryption. |
-| `M10` Post-modernization cleanup | Track remaining compiler/API checks, JPMS reassessment, quality work, and other follow-ups by work-item ID. Close when each remaining item is completed or explicitly deferred with a rationale. |
+| `M10` Post-modernization cleanup | Track [Gradle 9](#build-09-adopt-gradle-9), compiler/API checks, JPMS reassessment, quality work, and other follow-ups by work-item ID. Close when each remaining item is completed or explicitly deferred with a rationale. |
 
 Each issue uses its work-item ID and follows the point release policy in §21, including items completed ahead of their milestone.
 
@@ -504,6 +512,12 @@ Status: **Complete**. On Apple Silicon, the first attempt could not acquire a ru
   - API compatibility checks for `jgnash-plugin` and intentionally public core APIs.
 - Do not mix mass warning cleanup with behavioral changes.
 
+### BUILD-09: Adopt Gradle 9
+
+- Replace obsolete packaging plugins and scripts before evaluating Gradle 9. Verify which legacy packaging paths remain after the packaged-runtime cutover. [Gradle upgrade ADR](docs/adr/0002-gradle-upgrade-path.md)
+- Upgrade the wrapper in a separate work item and verify its distribution checksum. Check the included build, plugins, dependency locks, and verification metadata on Java 21.
+- Close after wrapper validation, the clean four-platform matrix, and the current distribution build pass. Compare test discovery with the Gradle 8 baseline and explain any changes.
+
 ## 9. Phase 2: CI, dependency automation, and quality gates
 
 ### CI-01: Replace duplicated CI with a matrix workflow
@@ -591,12 +605,10 @@ Status: **Complete**. [Security checks](docs/security-checks.md) describes depen
 
 ### CI-06: Add coverage reporting
 
-- Add JaCoCo or another maintained coverage tool.
-- Publish module-level HTML/XML reports.
-- Start with reporting only.
-- Set thresholds only after measuring the baseline.
-- Prefer changed-line coverage and coverage of critical packages over a repository-wide vanity target.
-- Minimum critical coverage expectations should eventually include:
+- Measure coverage on Java 21 using JaCoCo or another maintained tool and the five existing test lanes. Keep their execution data separate and combine it for module-level reports. Include tests in `jgnash-tests` that exercise production code in other modules such as `jgnash-core`.
+- Publish HTML and XML coverage reports from a complete hosted Linux test run. Document how to generate them locally and where to download them in Actions.
+- Accept the baseline when the clean Java 21 gate still discovers the same tests, or all discovery differences are explained, and the hosted artifact contains usable module reports. Confirm that `jgnash-core` shows coverage contributed by the cross-module tests. Record known skips, the included lanes, and the hosted run in the ledger.
+- Start with reporting only. Once a baseline exists, consider changed-line coverage and thresholds for critical packages, including:
   - transaction invariants;
   - import parsing;
   - storage migration;
@@ -654,9 +666,9 @@ Status: **Complete**. [Security checks](docs/security-checks.md) describes depen
 
 ### TEST-05: Characterize legacy storage with golden fixtures
 
-- Exercise the reviewed `BASE-04` fixtures with the existing readers. Use temporary copies and compare the results with the reviewed accounting summaries and invariants.
-- Cover successful reads and expected failures on incomplete or corrupt fixtures. Check source hashes before and after and keep financial data out of diagnostics.
-- Record the fixture coverage and results before changing a database engine or ORM. `TEST-08` exercises the migration tools against the same expectations.
+- Extend `DataFormatFixtureCatalogTest` in the `migrationTest` lane. Keep the existing temporary-copy reads against reviewed accounting summaries and add checks that the existing readers reject truncated fixtures.
+- Compare source hashes before and after the reader attempts, including failure cases. Keep financial data out of diagnostics.
+- Record coverage for all five storage families before changing legacy storage behavior. `TEST-08` exercises the migration tools against the same expectations.
 
 ### TEST-06: Establish a practical JavaFX test pyramid
 
@@ -858,9 +870,8 @@ Status: **Complete** — initial upgrades in [`f31311aec`](https://github.com/ra
 
 ### DEP-08: Upgrade JavaFX
 
-- Move from JavaFX 15 to JavaFX 21 only after Java 21 and packaging foundations are green.
-- Update CSS, FXML, removed APIs, WebView behavior, media dependencies, and native platform classifiers.
-- Verify Linux, Windows, macOS x64, and macOS arm64 independently.
+- Validate the existing JavaFX 21 pin with the native images from `PKG-01`. Exercise Linux x64, Windows x64, macOS Intel, and macOS Apple Silicon independently.
+- Check CSS, FXML, WebView, media behavior, and native platform classifiers. Review any compatibility fixes separately from a JavaFX major upgrade.
 - Add visual smoke tests for major screens.
 - Record native accessibility and input-method issues separately from functional regressions.
 
@@ -930,7 +941,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
   - exports canonical interchange data;
   - exits;
   - never listens on a network interface.
-- Import the canonical output into the modern database engine.
+- Import the canonical output into an existing supported destination for M5. Verify the modern H2 destination separately in `DATA-11`.
 - Package the legacy reader only for the supported migration window.
 - Test migration from both page-store and MVStore fixture generations.
 
@@ -995,6 +1006,12 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
   - warnings;
   - recovery command.
 - Store the report beside the backup without credentials or transaction descriptions.
+
+### DATA-11: Upgrade the H2 destination engine
+
+- Select a maintained H2 version after the migration suite passes on the existing stack and explicit schema migrations are in place. Review compatibility with the Hibernate version in use.
+- Keep the H2 page-store and MVStore sources readable through the isolated `DATA-05` reader. Convert to a distinct destination using the verified migration workflow.
+- Run `TEST-08` against the candidate H2 engine with both legacy H2 fixture generations. Verify destination reopen, accounting totals, attachments, and recovery from the verified backup. Record source and backup hash checks and the applicable storage support policy.
 
 ## 14. Phase 7: packaging and release engineering
 
@@ -1248,6 +1265,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 
 ### DOC-01: Make one README the source of truth
 
+- The current README still recommends Java 11 in its user-facing instructions. Use the Java 21 build guide and support policy as the sources for the updated version and platform requirements.
 - Choose Markdown or AsciiDoc as the maintained source.
 - Generate alternate HTML/PDF forms in the build if they are still needed.
 - Remove contradictory hand-maintained copies.
@@ -1310,9 +1328,9 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 - Document remote-mode security and support status accurately.
 - Regenerate the checked-in PDF only through a documented reproducible process, or publish it as a release artifact instead.
 
-## 19. Recommended issue backlog
+## 19. Work-item index and prerequisites
 
-The table below is suitable for initial issue creation. Sizes are relative and assume one experienced maintainer.
+Use the ID to find the work item's definition and acceptance criteria above. This index includes completed items so prerequisites stay readable. See the [execution ledger](#execution-tracking) for status. Sizes are relative and assume one experienced maintainer.
 
 | ID | Work item | Size | Risk | Depends on |
 |---|---|---:|---:|---|
@@ -1329,6 +1347,7 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | BUILD-06 | Locking and dependency verification | M | Medium | BUILD-04, BUILD-05 |
 | BUILD-07 | Reproducible outputs | M | Medium | BUILD-03 |
 | BUILD-08 | Compiler/API checks | M | Medium | BUILD-02 |
+| BUILD-09 | Gradle 9 adoption | L | High | BUILD-01, PKG-02 |
 | CI-01 | Cross-platform matrix CI | M | Medium | BUILD-01, BUILD-02 |
 | CI-02 | Wrapper validation | S | Low | BUILD-01 |
 | CI-03 | Test suite separation | L | Medium | BUILD-03 |
@@ -1366,8 +1385,9 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 | DATA-06 | Explicit schema migrations | XL | Critical | TEST-08 |
 | DATA-07 | Hibernate/Jakarta migration | XL | Critical | DATA-06 |
 | DATA-08 | HSQLDB upgrade | L | High | DATA-06 |
-| DATA-09 | Storage format policy | M | High | DATA-07, DATA-08 |
+| DATA-09 | Storage format policy | M | High | DATA-07, DATA-08, DATA-11 |
 | DATA-10 | Migration verification/report | L | Critical | DATA-04, TEST-05 |
+| DATA-11 | H2 destination engine upgrade | XL | Critical | DATA-05, DATA-06 |
 | PKG-01 | Platform-specific jpackage images | XL | High | BUILD-02, BUILD-03 |
 | PKG-02 | Retire Rust launcher | M | Medium | PKG-01, SEC-01 |
 | PKG-03 | Signing/notarization | XL | High | PKG-01 |
@@ -1398,12 +1418,14 @@ The table below is suitable for initial issue creation. Sizes are relative and a
 
 ## 20. Implementation order and migration entry checks
 
-1. Finish M2 by completing `CI-06`. The `CI-05` security checks are active, and the early `SEC-02` fix shipped in 3.7.3.
-2. Build unsigned native images in `PKG-01` and implement the selected `SEC-04` disposition for the packaged-runtime preview. Verify offline startup and remove executable downloads in `SEC-01`. Capture the existing plugin behavior with `TEST-07` using the packaged images.
-3. Complete `TEST-05` before changes that could affect legacy storage behavior. Finish the dependency work in prerequisite order using §19.
-4. Complete the interchange format, inspection, backup/restore, conversion, legacy reader, and verifier work in `DATA-01` through `DATA-05` and `DATA-10`. Demonstrate `TEST-08` on the current supported destination engine before changing the schema or starting an ORM or database major upgrade. Run `TEST-08` again on the candidate to accept each upgrade.
+1. **Finish M2 with coverage.** Complete [CI-06](#ci-06-add-coverage-reporting) and record the hosted report and test discovery evidence. Apply the [point release policy](#211-point-release-policy) to the delivered changes. Changes to shared Gradle build logic require a patch release under that policy.
+2. **Deliver the packaged-runtime preview in M3.** Build unsigned images with the existing JavaFX 21 pin in [PKG-01](#pkg-01-produce-platform-specific-application-images). In parallel, reach the maintainer decision for [SEC-04](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) and implement the chosen remote-mode disposition. After both pass, [SEC-01](#sec-01-remove-runtime-javafx-downloads) removes the runtime download path and verifies offline first launch on all four targets. The cutover release carries per-platform assets, checksums, and the SBOM. The images also make `DEP-08` and `TEST-07` validation possible.
+3. **Finish dependency acceptance in M4.** Close `DEP-01` by documenting the upgrade lanes and use the partial entries in the [ledger](#execution-tracking) to pick up the remaining work. Complete [TEST-05](#test-05-characterize-legacy-storage-with-golden-fixtures) before `DEP-06` and other changes that could affect legacy storage behavior. Complete `TEST-03` before finishing `DEP-03` or `DEP-05`. `DEP-07` depends on the `SEC-04` implementation, and `DEP-08` depends on the `PKG-01` images.
+4. **Prove migration on the existing stack in M5.** Agree on the interchange format in `DATA-01`, then deliver read-only inspection, verified backup and restore, conversion, and the isolated reader in `DATA-02` through `DATA-05`. After `DATA-04` and `TEST-05`, `DATA-10` can add the verifier and report. Close M5 only after [TEST-08](#test-08-verify-end-to-end-migration-with-golden-fixtures) passes against a currently supported destination engine.
+5. **Move to the new storage stack in M6.** Complete `DATA-06` for explicit schema migrations, then run the Hibernate/Jakarta (`DATA-07`), HSQLDB (`DATA-08`), and H2 (`DATA-11`) upgrades as separate work items. Rerun `TEST-08` against each candidate before accepting it. The H2 and HSQLDB Dependabot proposals open at the review date are subject to these same migration gates. [H2 PR #11](https://github.com/rainguy/jgnash/pull/11) · [HSQLDB PR #12](https://github.com/rainguy/jgnash/pull/12)
+6. **Follow the remaining milestones.** Use [M7–M10](#6-delivery-structure) for service boundaries, UI and accessibility, signed releases, and follow-up work. Use [§19](#19-work-item-index-and-prerequisites) to find the next available prerequisite when a milestone item is blocked.
 
-Follow the dependency table for remaining work. Keep toolchain, packaging, remote access, serialization, and database changes independently reviewable.
+Keep toolchain, packaging, remote access, serialization, and database changes independently reviewable.
 
 ## 21. Point releases and release milestones
 
@@ -1412,7 +1434,7 @@ Follow the dependency table for remaining work. Keep toolchain, packaging, remot
 - Publish one new jGnash 3.x patch version for each newly completed work item. The exemption is limited to work whose changes are entirely CI, documentation, or both. Classify the item by the delivered change. Any other change in the same item requires a point release.
 - For a release, increment the patch version and update the convention plugin, its functional-test expectations, and `changelog.adoc`. Name the work item in the release notes.
 - Run the clean Java 21 gate and hosted four-platform matrix with wrapper validation on the release commit. Build and verify the distribution before tagging that commit. Publish the verified binaries and their SHA-256 checksums, then download them from GitHub and check the published hashes.
-- Publish `jgnash-<version>-bin.zip` and its `.sha256` while the legacy ZIP is the supported distribution. Add native preview assets as they become available. At the packaged-runtime cutover after `PKG-01` and `SEC-01` acceptance, publish the supported per-platform binaries with checksums and the release SBOM. The cutover release notes list the binaries users should download.
+- While publishing the legacy ZIP, publish `jgnash-<version>-bin.zip`, its `.zip.sha256`, and the matching `.cdx.json` together from the [legacy release inventory job](docs/security-checks.md#release-inventory). Add native preview assets as they become available. At the packaged-runtime cutover after `PKG-01` and `SEC-01` acceptance, publish the supported per-platform binaries with checksums and the release SBOM. The cutover release notes list the binaries users should download.
 - Record the published release link in the ledger and mark the item complete after the download check. For an exempt item, record the reason and acceptance evidence when marking it complete. The policy applies to items newly completed under this plan.
 
 ### 21.2 Release milestones
@@ -1606,26 +1628,24 @@ Use this checklist for every file/schema migration:
 - [ ] Document rollback version.
 - [ ] Update SBOM/license notices if required.
 
-## 26. Suggested local validation commands
+## 26. Local validation commands
 
-These are target commands. Add them as the corresponding suites are implemented.
+Run the focused [test lane](docs/building.md#test-lanes) for the change first. For example, this runs the reviewed legacy fixture suite on Java 21:
 
 ```bash
-./gradlew clean check --warning-mode fail
-./gradlew test
-./gradlew integrationTest
-./gradlew migrationTest
-./gradlew uiTest
-./gradlew dependencyUpdates
-./gradlew dependencies
-./gradlew dependencyInsight --dependency <name> --configuration runtimeClasspath
-./gradlew jpackage
-./gradlew cyclonedxBom
-cargo test --manifest-path rust-launcher/Cargo.toml
-cargo clippy --manifest-path rust-launcher/Cargo.toml --all-targets -- -D warnings
+./gradlew :jgnash-tests:migrationTest --tests '*DataFormatFixtureCatalogTest' --warning-mode=fail --no-daemon
 ```
 
-Until the Rust launcher is retired, also run `cargo fmt --check` and a Windows launcher integration test.
+Run the complete Java 21 gate before acceptance. Use `gradlew.bat` with the same arguments on Windows.
+
+```bash
+./gradlew build-logic:test clean check --warning-mode=fail --no-daemon --stacktrace
+```
+
+- For dependency updates, run both strict dependency resolution checks and follow the lock and verification review. [Dependency update procedure](docs/dependency-policy.md#updating-dependencies)
+- For release candidates, run Javadocs and dependency reporting, then build the legacy ZIP with `./gradlew :jgnash-fx:distZip --warning-mode=fail`. Use the hosted Windows release inventory job for the candidate ZIP, checksum, and SBOM. [Build guide](docs/building.md) · [Release inventory](docs/security-checks.md#release-inventory)
+- For Rust launcher changes, run Cargo formatting, tests, and Clippy against `rust-launcher/Cargo.toml`, and verify launcher behavior on Windows.
+- `CI-06` adds the coverage commands and `PKG-01` adds native image commands. Record those in the build guide when implemented.
 
 ## 27. Risk register
 

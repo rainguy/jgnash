@@ -19,6 +19,12 @@ dependencies {
     implementation(libs.pdfbox)
     implementation(libs.pdfbox.tools)
     implementation(libs.commons.lang)
+
+    // PDFBox pulls Bouncy Castle 1.84, which has open advisories; keep the
+    // Bouncy Castle modules on the patched 1.85 line.
+    constraints {
+        implementation(libs.bouncycastle.bcpkix)
+    }
 }
 
 tasks.jar {

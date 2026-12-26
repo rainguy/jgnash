@@ -105,15 +105,16 @@ verification changes. For a wrapper update, verify the distribution SHA-256
 against the upstream Gradle release. Keep Actions pinned to full commit SHAs and
 check that each SHA matches the release in its version comment.
 
-Dependency pull requests must pass Gradle wrapper validation and all four hosted
-platform checks before merging. The normal `check` task runs all test lanes,
-including the legacy data-format suite (`DataFormatFixtureCatalogTest`) in
-`migrationTest`. Pull-request CI runs the complete `check` gate on Linux, fast
-`test` on all four platforms, the headless `uiTest` lane on Linux and Windows,
-and the locked Rust/Cargo build on Windows. Keep the Linux integration and
-migration lanes required; they remain in the required `Test (ubuntu-latest)`
-job. Pushes to `master` and release tags run the complete `check` gate on all
-four platforms, as do nightly and manual full-check dispatches.
+Dependency pull requests must pass Gradle wrapper validation, dependency review,
+and the three hosted platform checks before merging. The normal `check` task
+runs all test lanes, including the legacy data-format suite
+(`DataFormatFixtureCatalogTest`) in `migrationTest`. Pull-request CI runs the
+complete `check` gate on Linux, fast `test` on Ubuntu x64, Windows x64, and
+macOS Apple Silicon, the headless `uiTest` lane on Linux and Windows, and the
+locked Rust/Cargo build on Windows. The required `Test (ubuntu-latest)` job
+includes the Linux integration and migration lanes. Pushes to `master` and
+release tags run the complete `check` gate across the hosted matrix, as do
+nightly and manual full-check dispatches.
 
 Submit roadmap updates through a pull request too, so GitHub evaluates the
 required checks on the merge candidate.
@@ -121,11 +122,11 @@ required checks on the merge candidate.
 ## Fresh-cache CI
 
 The nightly CI schedule automatically uses an isolated Gradle user home and
-disables `setup-gradle` cache restoration and saving on all four platforms.
+disables `setup-gradle` cache restoration and saving across the hosted matrix.
 Manual full-check dispatches use that fresh cache only when `fresh_dependencies`
 is explicitly selected, and Dependabot pull requests also run fresh. Nightly
 runs, manual full-check dispatches, pushes to `master`, and release tags run the
-complete `check` gate with every test lane and fixture on all four platforms.
+complete `check` gate with every test lane and fixture across the hosted matrix.
 They run the separate `resolveAllDependencies` gate for every resolvable
 configuration, run the clean test gate, and verify standalone build logic using
 committed locks and checksums. CI never generates replacement

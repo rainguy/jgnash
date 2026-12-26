@@ -80,11 +80,12 @@ tests remain disabled and reported as skipped in `integrationTest`. The
 recorded discovery baseline and lane counts are in
 [docs/baselines/ci-03-2026-12-25/README.md](baselines/ci-03-2026-12-25/README.md).
 
-In CI, feature branches are checked through pull requests. Pull requests run
-fast tests on all four targets, the complete clean gate including integration
-and migration on Linux, and the headless JavaFX smoke lane on Windows. Pushes
-to `master`, tag pushes, nightly runs, and manual full-check dispatches run the
-full matrix with `clean check` and every lane and fixture on all four platforms.
+In CI, feature branches are checked through pull requests. The hosted matrix
+covers Ubuntu x64, Windows x64, and macOS Apple Silicon. Pull requests run fast
+tests on each platform, the complete clean gate including integration and
+migration on Linux, and the headless JavaFX smoke lane on Windows. Pushes to
+`master`, tag pushes, nightly runs, and manual full-check dispatches run
+`clean check` with every lane and fixture across the full hosted matrix.
 Nightly runs automatically use a fresh dependency cache, and manual full-check
 dispatches do so when `fresh_dependencies` is explicitly selected. The security
 workflow's OSV and CodeQL analysis runs nightly alongside the CI matrix with its own schedule, so the two need not share

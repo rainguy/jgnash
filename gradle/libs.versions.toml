@@ -34,6 +34,7 @@ netty = "4.1.137.Final"
 slf4j = "1.8.0-beta4"
 
 # Security floors for transitive dependencies; see the Dependabot advisories.
+bouncycastle = "1.85"
 log4j = "2.25.5"
 
 [libraries]
@@ -78,6 +79,7 @@ pdfbox-tools = { module = "org.apache.pdfbox:pdfbox-tools", version.ref = "pdfbo
 netty-codec = { module = "io.netty:netty-codec", version.ref = "netty" }
 slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j" }
 slf4j-jdk14 = { module = "org.slf4j:slf4j-jdk14", version.ref = "slf4j" }
+bouncycastle-bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
 log4j-api = { module = "org.apache.logging.log4j:log4j-api", version.ref = "log4j" }
 
 [bundles]

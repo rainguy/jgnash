@@ -79,6 +79,19 @@ jobs:
         if: runner.os == 'Linux'
         run: ./gradlew clean check resolveAllDependencies build-logic:resolveAllDependencies --warning-mode=fail --no-daemon --stacktrace
 
+      - name: Generate merged coverage reports on Linux
+        if: runner.os == 'Linux'
+        run: ./gradlew jacocoTestReport --warning-mode=fail --no-daemon --stacktrace
+
+      - name: Upload coverage reports on Linux
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-reports
+          path: |
+            **/build/reports/jacoco/**
+          if-no-files-found: error
+
       - name: Run full verification on Windows
         if: runner.os == 'Windows' && env.FULL_CHECK == 'true'
         shell: pwsh

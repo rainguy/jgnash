@@ -18,6 +18,10 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Release 3.7.5
+* 12/26/2026 Added informational JaCoCo coverage collection with separate execution data for the fast, integration, migration, UI, and compatibility lanes and merged per-module HTML, XML, and CSV reports (CI-06).
+* 12/26/2026 Included the runtime security dependency updates to Bouncy Castle 1.85, Log4j API 2.25.5, and HSQLDB 2.7.1.
+
 == Release 3.7.4
 * 12/25/2026 Split tests into fast, integration, migration, UI, and compatibility lanes with complete clean checks and scheduled full-matrix CI (CI-03).
 

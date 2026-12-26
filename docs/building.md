@@ -93,6 +93,45 @@ the same cron time. The macOS JavaFX test keeps its existing
 `@DisabledOnOs(OS.MAC)` skip, so the UI lane is not a required pull-request lane
 on macOS; it still runs in the full macOS gate.
 
+## Coverage reports
+
+Coverage is collected with JaCoCo on Java 21 and stays informational: there
+are no coverage thresholds, and `check` does not depend on the coverage report
+tasks. Every test lane writes its execution data to a separate file under the
+module's `build/jacoco/` directory, using the lane task name (`test.exec`,
+`integrationTest.exec`, `migrationTest.exec`, `uiTest.exec`, and
+`compatibilityTest.exec`). Lanes that are skipped because a module has no
+assigned tests do not produce an execution-data file.
+
+Generate merged HTML, XML, and CSV reports for every production module:
+
+```shell
+./gradlew jacocoTestReport --warning-mode fail
+```
+
+The task combines all five lanes for each module. It also includes execution
+data from the `jgnash-tests` lanes in every production module report, so tests
+in `jgnash-tests` contribute coverage to the modules they exercise, including
+`jgnash-core`. Running the report task standalone executes the required lane
+and compilation tasks; after `clean check` it only generates the reports. To
+generate one module's report, use its project path, for example
+`./gradlew :jgnash-core:jacocoTestReport --warning-mode fail`.
+
+Each module writes its reports under `build/reports/jacoco/`:
+
+- `build/reports/jacoco/html/index.html` — browsable HTML report;
+- `build/reports/jacoco/jacoco.xml` — XML report for tooling;
+- `build/reports/jacoco/jacoco.csv` — CSV summary.
+
+In GitHub Actions, the Linux `Test (ubuntu-latest)` job runs the complete
+`check` gate and then generates the merged reports. Download the
+`coverage-reports` artifact from that workflow run's **Artifacts** section, or
+from the command line:
+
+```shell
+gh run download <run-id> -n coverage-reports
+```
+
 On Windows, use `gradlew.bat` with the same task names and options.
 
 `JAVA_HOME` may point to a Gradle-compatible launcher JDK instead of the JDK

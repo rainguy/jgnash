@@ -14,15 +14,18 @@ import org.gradle.api.tasks.testing.Test
 import org.gradle.external.javadoc.StandardJavadocDocletOptions
 import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.jvm.toolchain.JavaToolchainService
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+import org.gradle.testing.jacoco.tasks.JacocoReport
 import java.io.File
 
 class JgnashJavaConventionsPlugin : Plugin<Project> {
     override fun apply(project: Project) {
         with(project) {
             pluginManager.apply("java")
+            pluginManager.apply("jacoco")
 
             group = "jgnash"
-            version = "3.7.4"
+            version = "3.7.5"
 
             val javaVersion = JavaLanguageVersion.of(21)
             extensions.getByType(JavaPluginExtension::class.java).toolchain.languageVersion.set(javaVersion)
@@ -74,6 +77,10 @@ class JgnashJavaConventionsPlugin : Plugin<Project> {
                 testLogging {
                     events("FAILED", "SKIPPED")
                     showStandardStreams = false
+                }
+                val taskName = name
+                extensions.configure(JacocoTaskExtension::class.java) {
+                    setDestinationFile(project.layout.buildDirectory.file("jacoco/$taskName.exec").get().asFile)
                 }
             }
 
@@ -180,6 +187,50 @@ class JgnashJavaConventionsPlugin : Plugin<Project> {
             tasks.named("check") {
                 dependsOn(laneTasks.values)
                 dependsOn(verifyTestLaneSelection)
+            }
+
+            // Coverage stays informational: no thresholds and no dependency from check.
+            // Each lane writes its own execution data under build/jacoco/<lane>.exec and
+            // the merged report combines all five lanes. Production modules also include
+            // execution data from jgnash-tests, whose classpath exercises other modules.
+            val coverageLanes = listOf("test") + slowLanes
+            val coverageExecFiles = project.files(
+                coverageLanes.map { project.layout.buildDirectory.file("jacoco/$it.exec") }
+            )
+            val jgnashTests = rootProject.findProject(":jgnash-tests")?.takeIf { it != project }
+            val isProductionModule = project != rootProject && project.file("src/main/java").isDirectory
+            tasks.named("jacocoTestReport", JacocoReport::class.java).configure {
+                group = "verification"
+                description = "Generates merged JaCoCo HTML, XML, and CSV reports from all test lanes"
+                dependsOn(verifyTestLaneSelection)
+                dependsOn(testTask)
+                dependsOn(laneTasks.values)
+                executionData(coverageExecFiles)
+                val mainSourceSet = project.extensions.getByType(SourceSetContainer::class.java).getByName("main")
+                classDirectories.setFrom(mainSourceSet.output.classesDirs)
+                sourceDirectories.setFrom(mainSourceSet.allJava.srcDirs)
+                reports {
+                    html.required.set(true)
+                    html.outputLocation.set(project.layout.buildDirectory.dir("reports/jacoco/html"))
+                    xml.required.set(true)
+                    xml.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.xml"))
+                    csv.required.set(true)
+                    csv.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.csv"))
+                }
+                if (isProductionModule && jgnashTests != null) {
+                    executionData(
+                        project.files(
+                            coverageLanes.map { jgnashTests.layout.buildDirectory.file("jacoco/$it.exec") }
+                        )
+                    )
+                    dependsOn(coverageLanes.map { "${jgnashTests.path}:$it" })
+                }
+                if (project == rootProject) {
+                    enabled = false
+                    dependsOn(subprojects.map { "${it.path}:jacocoTestReport" })
+                } else if (!isProductionModule) {
+                    enabled = false
+                }
             }
 
             val libraries = extensions.getByType(VersionCatalogsExtension::class.java).named("libs")

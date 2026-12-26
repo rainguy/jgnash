@@ -86,6 +86,13 @@ dependencies {
     // required of Unit testing JavaFX
     testImplementation(libs.testfx.junit5)
     testImplementation(libs.testfx.monocle)
+
+    // TestFX pulls assertj-core 3.13.2, which has an XXE advisory in isXmlEqualTo;
+    // constrain test classpaths to the patched release.
+    constraints {
+        testImplementation(libs.assertj.core)
+        testRuntimeOnly(libs.assertj.core)
+    }
 }
 
 javafx {

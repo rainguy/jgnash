@@ -7,6 +7,7 @@ plugin-mac-app-bundle = "2.3.1"
 javafx = "21.0.12"
 # TestFX and Monocle are kept on their JavaFX 21-compatible release line.
 testfx = "4.0.18"
+assertj = "3.27.7"
 monocle = "21.0.2"
 
 junit = "5.14.4"
@@ -43,6 +44,7 @@ javafx-swing = { module = "org.openjfx:javafx-swing", version.ref = "javafx" }
 javafx-web = { module = "org.openjfx:javafx-web", version.ref = "javafx" }
 
 testfx-junit5 = { module = "org.testfx:testfx-junit5", version.ref = "testfx" }
+assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj" }
 testfx-monocle = { module = "org.testfx:openjfx-monocle", version.ref = "monocle" }
 # The BOM aligns Jupiter and Platform components in both builds.
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }

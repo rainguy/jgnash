@@ -10,11 +10,11 @@ Scope: the complete jGnash repository, including Java modules, JavaFX applicatio
 
 **Current milestone:** [M3, security-critical packaging and credential fixes](#6-delivery-structure). **Next work item:** [PKG-01, produce platform-specific application images](#pkg-01-produce-platform-specific-application-images), with the [SEC-04, secure or temporarily restrict remote multi-user mode](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) disposition in parallel per §20. M2 is complete, with `CI-06` recorded in the execution ledger.
 
-| State reviewed on 2026-12-26 | Evidence |
+| State reviewed on 2026-12-27 | Evidence |
 |---|---|
 | **Build and safety net are in place.** M0 and M1 are complete. Java 21, Gradle 8.14.3, strict dependency locks and checksums, and reproducible archives are in use. | [Build guide](docs/building.md) · [Dependency policy](docs/dependency-policy.md) |
 | **Latest release is 3.7.5.** The legacy ZIP, checksum, and SBOM are published. This release ships informational `CI-06` coverage reporting. The recorded Java 21 gate discovered 382 test invocations, including two expected network skips. The earlier credential-handling fix shipped in 3.7.3. | [3.7.5 release](https://github.com/rainguy/jgnash/releases/tag/3.7.5) · [Test baseline](docs/baselines/ci-03-2026-12-25/README.md) · [3.7.3 release](https://github.com/rainguy/jgnash/releases/tag/3.7.3) |
-| **The 3.7.5 release commit passed the hosted matrix.** Ubuntu x64, Windows x64, macOS Apple Silicon, and wrapper validation passed on `dd4cecb58`. The release inventory job also produced the legacy ZIP and SBOM on that commit. | [Required checks](https://github.com/rainguy/jgnash/rules/29957811) · [Release CI](https://github.com/rainguy/jgnash/actions/runs/52014457731) · [Tagged release inventory](https://github.com/rainguy/jgnash/actions/runs/52015534912) |
+| **The full push matrix passed on `master` at `8ffa0582c`.** Ubuntu x64, Windows x64, macOS Apple Silicon, and wrapper validation passed. Scheduled OSV and CodeQL checks passed on the same commit. The scheduled fresh-cache Windows job reached its 30-minute limit during `:jgnash-tests:integrationTest`. | [Push CI](https://github.com/rainguy/jgnash/actions/runs/52029691788) · [Scheduled security checks](https://github.com/rainguy/jgnash/actions/runs/52118976208) · [Scheduled Windows job](https://github.com/rainguy/jgnash/actions/runs/52124496596/job/161176776842) |
 | **Dependency security updates are shipped.** The runtime updates to Bouncy Castle 1.85, Log4j API 2.25.5, and HSQLDB 2.7.1 merged after 3.7.4 and are released in 3.7.5. AssertJ 3.27.7 is test-only. The HSQLDB upgrade is partial progress on `DATA-08`. | [Bouncy Castle PR](https://github.com/rainguy/jgnash/pull/19) · [Log4j API PR](https://github.com/rainguy/jgnash/pull/20) · [HSQLDB PR](https://github.com/rainguy/jgnash/pull/22) · [AssertJ PR](https://github.com/rainguy/jgnash/pull/21) |
 | **Packaging and migration are ahead.** The next release milestone is an offline packaged-runtime preview. The legacy fixture catalog already exercises all five storage families, with further reader and migration checks tracked separately. | [Implementation order](#20-implementation-order-and-migration-entry-checks) · [Fixture catalog](jgnash-tests/src/test/resources/jgnash/engine/fixtures/README.md) |
 
@@ -23,12 +23,12 @@ To pick up work, open [the implementation order](#20-implementation-order-and-mi
 ### Instructions for the next agent
 
 1. Start from current `origin/master`. Check open pull requests, the latest full CI run, and the latest release. Take one work item through validation and review before opening the next implementation PR. Merge only after the required checks pass. Record blocked work here so the backlog stays visible without an open PR for every proposal.
-2. Start [PKG-01](#pkg-01-produce-platform-specific-application-images) with the JavaFX 21 pin. Build unsigned native images that bundle the Java runtime, JavaFX natives, application, plugins, and documentation. Record the build commands and verify startup on the target platforms.
-3. Record the maintainer decision for [SEC-04](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) in an ADR. Once `PKG-01` and `SEC-04` pass, complete [SEC-01](#sec-01-remove-runtime-javafx-downloads) and verify offline first launch. Use the clean Java 21 gate and the release policy before recording acceptance. [Local validation](#26-local-validation-commands) · [Point release policy](#211-point-release-policy)
+2. Start [PKG-01](#pkg-01-produce-platform-specific-application-images) with the JavaFX 21 pin. Build unsigned native images that bundle the Java runtime, JavaFX natives, application, plugins, and documentation. Record the build commands and verify startup on Linux x64, Windows x64, and macOS Apple Silicon. [Packaging ADR](docs/adr/0003-platform-packaging.md) · [Supported targets](docs/adr/0008-supported-packaging-targets.md)
+3. Obtain and record the maintainer decision for [SEC-04](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) in an ADR before implementing the remote-mode disposition. [SEC-01](#sec-01-remove-runtime-javafx-downloads) depends on both `PKG-01` and `SEC-04`. Verify offline first launch once both pass, then use the Java 21 gate and release policy before recording acceptance. [Remote-security ADR](docs/adr/0005-remote-security.md) · [Local validation](#26-local-validation-commands) · [Point release policy](#211-point-release-policy)
 
 #### Dependency follow-ups
 
-Awaitility 4.4.1 is on `master` with refreshed locks and verification metadata. The replacement passed required checks and its Java 21 test discovery matched the 382-test baseline, including the JavaFX lane. [Merged PR #26](https://github.com/rainguy/jgnash/pull/26) · [Hosted checks](https://github.com/rainguy/jgnash/actions/runs/52025232020)
+The test-only Awaitility 4.4.1 update is on `master` with refreshed locks and verification metadata. The replacement passed required checks and its Java 21 test discovery matched the 382-test baseline, including the JavaFX lane. The first post-merge macOS job was cancelled before runner assignment. The subsequent full push matrix passed with Awaitility 4.4.1. [Merged PR #26](https://github.com/rainguy/jgnash/pull/26) · [PR checks](https://github.com/rainguy/jgnash/actions/runs/52025232020) · [First post-merge run](https://github.com/rainguy/jgnash/actions/runs/52026224252) · [Passing full matrix](https://github.com/rainguy/jgnash/actions/runs/52029691788)
 
 Use these entries to resume the work when its prerequisites are met. Recheck the appropriate version and any current advisories when starting a replacement. For Gradle updates, refresh and review the affected locks and verification metadata, then run strict dependency resolution and the required CI checks. [Dependency update procedure](docs/dependency-policy.md#updating-dependencies)
 
@@ -83,7 +83,7 @@ This document is the authoritative execution ledger. Record each completed work 
 | `DEP-05` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated POI to 5.5.1 and PDFBox on the compatible 2.0 line to 2.0.37. Existing spreadsheet semantic and PDF raster tests pass; representative office-application validation and the separate PDFBox 3 migration remain open. |
 | `DEP-06` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated XStream and xstream-hibernate to 1.4.21. The data-format catalog and complete suite pass without fixture changes; explicit permission and malicious-input acceptance remain open. |
 | `DEP-07` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated Netty to stable 4.1.137.Final and passed distributed-lock, encrypted-lock, and file-transfer tests. Backpressure and the later remote-security suite remain open. |
-| `DEP-08` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated JavaFX to 21.0.12 and aligned TestFX/Monocle. The hosted build matrix is green, and JavaFX tests run headless where supported. Packaged native startup and smoke tests on all four targets, plus visual/accessibility review, remain open. [Test lanes](docs/building.md#test-lanes) |
+| `DEP-08` | Partially implemented | [`f31311aec`](https://github.com/rainguy/jgnash/commit/f31311aec) | — | Updated JavaFX to 21.0.12 and aligned TestFX/Monocle. The hosted build matrix is green, and JavaFX tests run headless where supported. Packaged native startup and smoke tests on the three supported targets, plus visual/accessibility review, remain open. [Test lanes](docs/building.md#test-lanes) · [Supported targets](docs/support-policy.md#operating-system-and-architecture-support) |
 | `SEC-02` | Complete | [`4fbf96c0d`](https://github.com/rainguy/jgnash/commit/4fbf96c0d) | 2026-12-21 | Scoped JPA settings to each connection, separated credentials from JDBC URLs, and sanitized log, system information, and exception output. Four focused canary tests and all 20 legacy fixture tests passed. The clean Java 21 gate discovered 380 tests with two expected network skips. [Release commit CI](https://github.com/rainguy/jgnash/actions/runs/50802660421) passed on all four platforms with wrapper validation. [3.7.3](https://github.com/rainguy/jgnash/releases/tag/3.7.3) was downloaded from GitHub and its published ZIP checksum verified. |
 | `SEC-07` | Complete | [`4c4707d56`](https://github.com/rainguy/jgnash/commit/4c4707d56) | 2026-08-07 | Added private reporting routes, response targets, disclosure rules, and the current remote-mode warning. |
 | `TEST-05` | Partially implemented | [`499c7d06a`](https://github.com/rainguy/jgnash/commit/499c7d06a) | — | Required Linux CI reads valid fixture copies against reviewed summaries, checks the payload manifest, verifies truncated-file detection, and exercises wrong passwords. Add reader-level rejection checks for the truncated fixtures and compare source hashes before and after each reader attempt. [Fixture catalog](jgnash-tests/src/test/resources/jgnash/engine/fixtures/README.md) |
@@ -546,7 +546,7 @@ Status: **Complete**. On Apple Silicon, the first attempt could not acquire a ru
 
 Status: **Complete** — primary implementation commit [`0df7d686b`](https://github.com/rainguy/jgnash/commit/0df7d686b), with cross-platform reliability hardening through [`d58232890`](https://github.com/rainguy/jgnash/commit/d58232890); all required jobs pass in [run 31290582782](https://github.com/rainguy/jgnash/actions/runs/31290582782).
 
-The original CI acceptance also covered macOS Intel. PR #18 removed the Intel runner from routine CI and the `master` ruleset. Packaged-runtime validation for Intel is tracked in `DEP-08` and `SEC-01`. [PR #18](https://github.com/rainguy/jgnash/pull/18) · [Required checks](https://github.com/rainguy/jgnash/rules/29957811)
+The original CI acceptance also covered macOS Intel. PR #18 removed the Intel runner from routine CI and the `master` ruleset. The packaging and support matrix now uses the same three platform targets as hosted CI. [PR #18](https://github.com/rainguy/jgnash/pull/18) · [Required checks](https://github.com/rainguy/jgnash/rules/29957811) · [Supported targets](docs/adr/0008-supported-packaging-targets.md)
 
 - Run the primary CI workflow on:
   - Ubuntu x64;
@@ -628,7 +628,7 @@ Status: **Complete**. [Security checks](docs/security-checks.md) describes depen
 
 ### CI-06: Add coverage reporting
 
-The 3.7.5 baseline merges each module’s own lanes with `jgnash-tests` execution data. Other modules’ tests can also exercise the same classes. A local recomputation with all recorded execution data increased covered lines from 5,433 to 5,455 in `jgnash-core` and from 777 to 781 in `jgnash-convert`. Follow up by including those cross-module contributions in the module reports and recording the recalculated baseline. [Report configuration](build-logic/src/main/kotlin/jgnash/buildlogic/JgnashJavaConventionsPlugin.kt)
+The 3.7.5 baseline merged each module’s own lanes with `jgnash-tests` execution data. A local recomputation with all recorded execution data increased covered lines from 5,433 to 5,455 in `jgnash-core` and from 777 to 781 in `jgnash-convert`. The coverage follow-up collects every application test module’s execution data and matches it to the classes in each report. A TestKit regression case verifies the contribution from a separate project’s UI lane. The recalculated baseline is tracked alongside the historical 3.7.5 figures. [Report configuration](build-logic/src/main/kotlin/jgnash/buildlogic/JgnashJavaConventionsPlugin.kt) · [Regression case](build-logic/src/test/kotlin/jgnash/buildlogic/TestLaneFunctionalTest.kt)
 
 - Measure coverage on Java 21 using JaCoCo or another maintained tool and the five existing test lanes. Keep their execution data separate and combine it for module-level reports. Include tests in `jgnash-tests` that exercise production code in other modules such as `jgnash-core`.
 - Publish HTML and XML coverage reports from a complete hosted Linux test run. Document how to generate them locally and where to download them in Actions.
@@ -895,7 +895,7 @@ Status: **Complete** — initial upgrades in [`f31311aec`](https://github.com/ra
 
 ### DEP-08: Upgrade JavaFX
 
-- Validate the existing JavaFX 21 pin with the native images from `PKG-01`. Exercise Linux x64, Windows x64, macOS Intel, and macOS Apple Silicon independently.
+- Validate the existing JavaFX 21 pin with the native images from `PKG-01`. Exercise Linux x64, Windows x64, and macOS Apple Silicon independently.
 - Check CSS, FXML, WebView, media behavior, and native platform classifiers. Review any compatibility fixes separately from a JavaFX major upgrade.
 - Add visual smoke tests for major screens.
 - Record native accessibility and input-method issues separately from functional regressions.
@@ -1043,7 +1043,7 @@ This is the highest-risk technical phase. No database engine or ORM major upgrad
 ### PKG-01: Produce platform-specific application images
 
 - Build the first unsigned images using the existing JavaFX 21 pin. Use these images to validate `DEP-08` and provide the starting point for the `SEC-01` offline startup gate.
-- Use `jpackage` for Windows, macOS, and Linux.
+- Use `jpackage` for Linux x64, Windows x64, and macOS Apple Silicon. [Supported targets](docs/adr/0008-supported-packaging-targets.md)
 - Bundle:
   - Java runtime;
   - JavaFX native modules;
@@ -1444,7 +1444,7 @@ Use the ID to find the work item's definition and acceptance criteria above. Thi
 ## 20. Implementation order and migration entry checks
 
 1. **M2 coverage is complete.** The ledger records test discovery, the hosted coverage artifact, and the published 3.7.5 release for [CI-06](#ci-06-add-coverage-reporting).
-2. **Deliver the packaged-runtime preview in M3.** Build unsigned images with the existing JavaFX 21 pin in [PKG-01](#pkg-01-produce-platform-specific-application-images). In parallel, reach the maintainer decision for [SEC-04](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) and implement the chosen remote-mode disposition. After both pass, [SEC-01](#sec-01-remove-runtime-javafx-downloads) removes the runtime download path and verifies offline first launch on all four targets. The cutover release carries per-platform assets, checksums, and the SBOM. The images also make `DEP-08` and `TEST-07` validation possible.
+2. **Deliver the packaged-runtime preview in M3.** Build unsigned images with the existing JavaFX 21 pin in [PKG-01](#pkg-01-produce-platform-specific-application-images). In parallel, reach the maintainer decision for [SEC-04](#sec-04-secure-or-temporarily-restrict-remote-multi-user-mode) and implement the chosen remote-mode disposition. After both pass, [SEC-01](#sec-01-remove-runtime-javafx-downloads) removes the runtime download path and verifies offline first launch on Linux x64, Windows x64, and macOS Apple Silicon. The cutover release carries per-platform assets, checksums, and the SBOM. The images also make `DEP-08` and `TEST-07` validation possible.
 3. **Finish dependency acceptance in M4.** Close `DEP-01` by documenting the upgrade lanes and use the partial entries in the [ledger](#execution-tracking) to pick up the remaining work. Complete [TEST-05](#test-05-characterize-legacy-storage-with-golden-fixtures) before `DEP-06` and other changes that could affect legacy storage behavior. Complete `TEST-03` before finishing `DEP-03` or `DEP-05`. `DEP-07` depends on the `SEC-04` implementation, and `DEP-08` depends on the `PKG-01` images.
 4. **Prove migration on the existing stack in M5.** Agree on the interchange format in `DATA-01`, then deliver read-only inspection, verified backup and restore, conversion, and the isolated reader in `DATA-02` through `DATA-05`. After `DATA-04` and `TEST-05`, `DATA-10` can add the verifier and report. Close M5 only after [TEST-08](#test-08-verify-end-to-end-migration-with-golden-fixtures) passes against a currently supported destination engine.
 5. **Move to the new storage stack in M6.** Complete `DATA-06` for explicit schema migrations, then finish the Hibernate/Jakarta (`DATA-07`), HSQLDB (`DATA-08`), and H2 (`DATA-11`) upgrades as separate work items. Rerun `TEST-08` against each candidate before accepting it. The deferred H2 update remains subject to these gates. The merged HSQLDB security update superseded Dependabot PR #12 and still needs full `DATA-08` acceptance. [H2 PR #11](https://github.com/rainguy/jgnash/pull/11) · [HSQLDB PR #22](https://github.com/rainguy/jgnash/pull/22)
@@ -1671,6 +1671,7 @@ Run the complete Java 21 gate before acceptance. Use `gradlew.bat` with the same
 - For release candidates, run Javadocs and dependency reporting, then build the legacy ZIP with `./gradlew :jgnash-fx:distZip --warning-mode=fail`. Use the hosted Windows release inventory job for the candidate ZIP, checksum, and SBOM. [Build guide](docs/building.md) · [Release inventory](docs/security-checks.md#release-inventory)
 - For Rust launcher changes, run Cargo formatting, tests, and Clippy against `rust-launcher/Cargo.toml`, and verify launcher behavior on Windows.
 - See the [coverage commands](docs/building.md#coverage-reports) in the build guide. Document native image commands when `PKG-01` lands.
+- The scheduled fresh-cache Windows run on 2026-12-27 reached the job limit during `:jgnash-tests:integrationTest`. Full Windows runs now log test progress, collect Gradle thread dumps at 20 minutes, and reserve time to upload diagnostics before the job deadline. If it recurs, use the captured stacks to identify the stalled test. [Scheduled Windows job](https://github.com/rainguy/jgnash/actions/runs/52124496596/job/161176776842) · [Windows diagnostics](docs/building.md#test-lanes)
 
 ## 27. Risk register
 
@@ -1714,7 +1715,7 @@ Track metrics per milestone, not as individual performance targets:
 - Which existing data formats must remain read/write versus migration-only?
 - Is compressed XML acceptable as the canonical migration interchange format?
 - Should remote multi-user mode be temporarily disabled, loopback-only, or fully redesigned now?
-- Which platforms and architectures will receive signed installers?
+- Which supported targets will receive signed installers?
 - What compatibility range should the future versioned plugin API support? Preserve the legacy contract as defined in ADR 0007 in the meantime.
 - Should the manual PDF remain version-controlled or become a generated release artifact?
 - What is the support window for the legacy-reader/migration utility?

@@ -93,6 +93,13 @@ the same cron time. The macOS JavaFX test keeps its existing
 `@DisabledOnOs(OS.MAC)` skip, so the UI lane is not a required pull-request lane
 on macOS; it still runs in the full macOS gate.
 
+On full Windows runs, `-PjgnashTestProgress` logs the test starts and results.
+If verification is still running after 20 minutes, the watchdog records Gradle
+daemon and test-worker thread dumps. The verification step has a 25-minute
+limit so Actions can upload diagnostics and available test reports before the
+30-minute job limit. Look in the `test-reports-windows-latest` artifact under
+`build/reports/ci/windows` for the dumps.
+
 ## Coverage reports
 
 Coverage is collected with JaCoCo on Java 21 and stays informational: there
@@ -109,12 +116,13 @@ Generate merged HTML, XML, and CSV reports for every production module:
 ./gradlew jacocoTestReport --warning-mode fail
 ```
 
-The task combines all five lanes for each module. It also includes execution
-data from the `jgnash-tests` lanes in every production module report, so tests
-in `jgnash-tests` contribute coverage to the modules they exercise, including
-`jgnash-core`. Running the report task standalone executes the required lane
-and compilation tasks; after `clean check` it only generates the reports. To
-generate one module's report, use its project path, for example
+Each production report combines the five lanes across all projects that apply
+the Java convention plugin. JaCoCo matches recorded execution to that module's
+classes, so tests in `jgnash-tests`, `jgnash-fx`, and other modules contribute
+where they exercise shared code. Running a report directly executes the lane
+and compilation tasks needed to collect those contributions. After `clean check`,
+Gradle can reuse the lane results. To generate one module's report, use its
+project path, for example
 `./gradlew :jgnash-core:jacocoTestReport --warning-mode fail`.
 
 Each module writes its reports under `build/reports/jacoco/`:

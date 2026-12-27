@@ -23,7 +23,7 @@ val macAppDirectory = layout.buildDirectory.dir("macApp")
 
 // Resolve every supported native variant during dependency maintenance and CI,
 // independently of the host selected by the JavaFX plugin.
-val javafxVerificationConfigurations = listOf("linux", "win", "mac", "mac-aarch64").associateWith { platform ->
+val javafxVerificationConfigurations = listOf("linux", "win", "mac-aarch64").associateWith { platform ->
     configurations.create("javafxVerification${platform.replace("-", "_")}") {
         isCanBeConsumed = false
         isCanBeResolved = true
@@ -54,7 +54,7 @@ dependencies {
     implementation(libs.commons.lang)
     implementation(libs.commons.math)
 
-    // Hack to include all javafx platforms in the classpath
+    // Include the supported JavaFX platforms in the classpath.
     // The platform specific libraries are excluded when the distribution is assembled
     implementation(libs.bundles.javafx)
 
@@ -74,13 +74,13 @@ dependencies {
     runtimeOnly(variantOf(libs.javafx.swing) { classifier("win") })
     runtimeOnly(variantOf(libs.javafx.web) { classifier("win") })
 
-    runtimeOnly(variantOf(libs.javafx.base) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.fxml) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.controls) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.graphics) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.media) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.swing) { classifier("mac") })
-    runtimeOnly(variantOf(libs.javafx.web) { classifier("mac") })
+    runtimeOnly(variantOf(libs.javafx.base) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.fxml) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.controls) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.graphics) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.media) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.swing) { classifier("mac-aarch64") })
+    runtimeOnly(variantOf(libs.javafx.web) { classifier("mac-aarch64") })
     // end hack
 
     // required of Unit testing JavaFX

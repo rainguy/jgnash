@@ -18,6 +18,10 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Unreleased
+* 12/27/2026 Retired Intel macOS support. The packaged-runtime preview targets Linux x64, Windows x64, and macOS Apple Silicon.
+* 12/27/2026 Coverage reports now include contributions from tests in every application module. Full Windows CI runs capture Gradle thread dumps if verification stalls.
+
 == Release 3.7.5
 * 12/26/2026 Added informational JaCoCo coverage collection with separate execution data for the fast, integration, migration, UI, and compatibility lanes and merged per-module HTML, XML, and CSV reports (CI-06).
 * 12/26/2026 Included the runtime security dependency updates to Bouncy Castle 1.85, Log4j API 2.25.5, and HSQLDB 2.7.1.

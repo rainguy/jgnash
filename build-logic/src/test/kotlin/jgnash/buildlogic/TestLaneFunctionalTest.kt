@@ -64,6 +64,65 @@ class TestLaneFunctionalTest {
         assertTrue(result.output.contains("MissingTest"), result.output)
     }
 
+    @Test
+    fun `module report includes a different project's UI lane`() {
+        writeFixture("")
+        Files.writeString(projectDirectory.resolve("settings.gradle.kts"), """
+            rootProject.name = "lane-fixture"
+            include("core", "ui-fixture")
+        """.trimIndent())
+        val coreSources = Files.createDirectories(projectDirectory.resolve("core/src/main/java/example"))
+        Files.writeString(coreSources.resolve("SharedService.java"), """
+            package example;
+
+            public class SharedService {
+                public static int value() {
+                    return 42;
+                }
+            }
+        """.trimIndent())
+        Files.writeString(projectDirectory.resolve("core/build.gradle.kts"), """
+            plugins { id("jgnash.java-conventions") }
+            repositories { mavenCentral() }
+        """.trimIndent())
+        val uiSources = Files.createDirectories(projectDirectory.resolve("ui-fixture/src/test/java"))
+        Files.writeString(uiSources.resolve("CoverageTest.java"), """
+            import example.SharedService;
+            import org.junit.jupiter.api.Test;
+            import static org.junit.jupiter.api.Assertions.assertEquals;
+
+            class CoverageTest {
+                @Test
+                void coversSharedCode() {
+                    assertEquals(42, SharedService.value());
+                }
+            }
+        """.trimIndent())
+        Files.writeString(projectDirectory.resolve("ui-fixture/build.gradle.kts"), """
+            plugins { id("jgnash.java-conventions") }
+            repositories { mavenCentral() }
+            dependencies { testImplementation(project(":core")) }
+            jgnashTestLanes { uiTest("CoverageTest") }
+        """.trimIndent())
+
+        val result = runner(":core:jacocoTestReport", "-PjgnashTestProgress").build()
+        assertEquals(TaskOutcome.SUCCESS, result.task(":ui-fixture:uiTest")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":core:jacocoTestReport")?.outcome)
+        assertTrue(result.output.contains("coversSharedCode() STARTED"), result.output)
+        assertTrue(Files.exists(projectDirectory.resolve("ui-fixture/build/jacoco/uiTest.exec")))
+
+        val report = projectDirectory.resolve("core/build/reports/jacoco/jacoco.xml")
+        val factory = DocumentBuilderFactory.newInstance()
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+        val counters = factory.newDocumentBuilder().parse(report.toFile()).documentElement
+            .getElementsByTagName("counter")
+        assertTrue((0 until counters.length).any { index ->
+            val attributes = counters.item(index).attributes
+            attributes.getNamedItem("type").nodeValue == "LINE" &&
+                attributes.getNamedItem("covered").nodeValue.toInt() > 0
+        }, "The core report must include coverage from ui-fixture:uiTest")
+    }
+
     private fun writeFixture(lanes: String) {
         Files.writeString(projectDirectory.resolve("settings.gradle.kts"), "rootProject.name = \"lane-fixture\"\n")
         Files.createDirectories(projectDirectory.resolve("gradle"))

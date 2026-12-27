@@ -30,3 +30,4 @@ Architecture decision records (ADRs) capture decisions that materially affect co
 | [0005](0005-remote-security.md) | Accepted | Treat legacy remote mode as unsupported on untrusted networks until every channel has a reviewed disposition |
 | [0006](0006-defer-jpms.md) | Accepted | Defer full JPMS modularization until packaging and dependency migration stabilize |
 | [0007](0007-plugin-compatibility.md) | Accepted | Preserve exact-match legacy plugin compatibility while designing a versioned contract |
+| [0008](0008-supported-packaging-targets.md) | Accepted | Target Linux x64, Windows x64, and macOS Apple Silicon for native packaging and support |

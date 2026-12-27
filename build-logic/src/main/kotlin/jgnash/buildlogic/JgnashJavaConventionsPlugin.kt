@@ -70,12 +70,17 @@ class JgnashJavaConventionsPlugin : Plugin<Project> {
                 }
             }
 
+            val logTestProgress = providers.gradleProperty("jgnashTestProgress").isPresent
             tasks.withType(Test::class.java).configureEach {
                 dependsOn(verifyJava21Toolchain)
                 javaLauncher.set(java21Launcher)
                 useJUnitPlatform()
                 testLogging {
-                    events("FAILED", "SKIPPED")
+                    if (logTestProgress) {
+                        events("STARTED", "PASSED", "FAILED", "SKIPPED")
+                    } else {
+                        events("FAILED", "SKIPPED")
+                    }
                     showStandardStreams = false
                 }
                 val taskName = name

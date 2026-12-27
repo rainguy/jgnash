@@ -94,8 +94,9 @@ jobs:
 
       - name: Run full verification on Windows
         if: runner.os == 'Windows' && env.FULL_CHECK == 'true'
+        timeout-minutes: 25
         shell: pwsh
-        run: .\gradlew.bat clean check resolveAllDependencies build-logic:resolveAllDependencies --warning-mode=fail --no-daemon --stacktrace
+        run: ./.github/scripts/windows-full-verification.ps1
 
       - name: Run fast and UI verification on Windows
         if: runner.os == 'Windows' && env.FULL_CHECK != 'true'
@@ -126,8 +127,8 @@ jobs:
       - name: Verify reproducible archives
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} gradle/check-reproducible-build.py
 
-      - name: Upload verification reports on failure
-        if: failure()
+      - name: Upload verification diagnostics on failure or cancellation
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-reports-${{ matrix.os }}
@@ -135,4 +136,5 @@ jobs:
             **/build/test-results/**
             **/build/reports/tests/**
             **/build/reports/dependency-verification/**
+            build/reports/ci/windows/**
           if-no-files-found: warn

@@ -59,7 +59,7 @@ JavaFX includes platform-native components. A universal archive is larger and en
 
 - Clean supported machine starts the application offline without a system JDK.
 - Package contents match dependency verification, SBOM, and checksum records.
-- Core create/open/save/backup flows pass on every supported platform.
+- Core create/open/save/backup flows pass on the [supported packaging targets](0008-supported-packaging-targets.md).
 - No runtime code path downloads executable jars.
 
 ## Revisit conditions

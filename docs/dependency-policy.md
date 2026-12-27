@@ -30,12 +30,15 @@ dependencies change. CI checks standalone resolution too.
 ## JavaFX platforms
 
 The JavaFX plugin normally chooses native variants for the current host.
-The four isolated `javafxVerification*` configurations additionally resolve all
-seven JavaFX modules for Linux x64 (`linux`), Windows x64 (`win`), macOS Intel
-(`mac`), and macOS Apple Silicon (`mac-aarch64`). Each graph requests its seven
+The three isolated `javafxVerification*` configurations additionally resolve all
+seven JavaFX modules for Linux x64 (`linux`), Windows x64 (`win`), and macOS
+Apple Silicon (`mac-aarch64`). Each graph requests its seven
 modules directly without transitives, avoiding conflicts between native variants.
 These configurations are used for verification and maintenance and do not feed
 the application runtime or distribution.
+
+These classifiers match the
+[supported native packaging and smoke-test targets](support-policy.md#operating-system-and-architecture-support).
 
 The legacy macOS packaging `runtime` alias is also always available to the
 resolver. It inherits the runtime classpath's dependencies and variant attributes,

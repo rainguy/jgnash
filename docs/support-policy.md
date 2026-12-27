@@ -2,7 +2,7 @@
 
 Status: active during modernization
 
-Last reviewed: 2026-08-08
+Last reviewed: 2026-12-27
 
 This policy defines what the jGnash project intends to support while the modernization roadmap in [`MODERNIZATION_PLAN.md`](../MODERNIZATION_PLAN.md) is being executed. It distinguishes current repository behavior from targets that are not yet delivered.
 
@@ -31,10 +31,12 @@ Security and data-loss fixes take priority over feature work. A release is suppo
 The modernization target matrix is:
 
 - Windows 10 and 11 on x86-64;
-- macOS 13 or newer on x86-64 and AArch64, subject to native-runner availability;
+- macOS 13 or newer on Apple Silicon (AArch64);
 - Ubuntu 22.04 and 24.04 on x86-64.
 
-Other Linux distributions and architectures may work but are community-supported until they have repeatable CI and packaging coverage. A platform is promoted to supported only when:
+Intel macOS is retired from jGnash platform support. [Supported packaging targets](adr/0008-supported-packaging-targets.md)
+
+Other Linux distributions and Linux architectures may work under community support. A platform is promoted to supported only when:
 
 - the complete required CI lane passes;
 - a platform-native application image is produced;

@@ -194,47 +194,50 @@ class JgnashJavaConventionsPlugin : Plugin<Project> {
                 dependsOn(verifyTestLaneSelection)
             }
 
-            // Coverage stays informational: no thresholds and no dependency from check.
-            // Each lane writes its own execution data under build/jacoco/<lane>.exec and
-            // the merged report combines all five lanes. Production modules also include
-            // execution data from jgnash-tests, whose classpath exercises other modules.
+            // A test can exercise classes from any module on its runtime classpath.
+            // JaCoCo matches recorded probes to the classes in each module's report.
             val coverageLanes = listOf("test") + slowLanes
-            val coverageExecFiles = project.files(
-                coverageLanes.map { project.layout.buildDirectory.file("jacoco/$it.exec") }
-            )
-            val jgnashTests = rootProject.findProject(":jgnash-tests")?.takeIf { it != project }
+            val coverageProjects = providers.provider {
+                rootProject.allprojects.filter { it.plugins.hasPlugin(JgnashJavaConventionsPlugin::class.java) }
+            }
+            val coverageTests = coverageProjects.map { projects ->
+                projects.flatMap { testedProject ->
+                    coverageLanes.map { lane -> testedProject.tasks.named(lane, Test::class.java) }
+                }
+            }
             val isProductionModule = project != rootProject && project.file("src/main/java").isDirectory
             tasks.named("jacocoTestReport", JacocoReport::class.java).configure {
                 group = "verification"
                 description = "Generates merged JaCoCo HTML, XML, and CSV reports from all test lanes"
-                dependsOn(verifyTestLaneSelection)
-                dependsOn(testTask)
-                dependsOn(laneTasks.values)
-                executionData(coverageExecFiles)
-                val mainSourceSet = project.extensions.getByType(SourceSetContainer::class.java).getByName("main")
-                classDirectories.setFrom(mainSourceSet.output.classesDirs)
-                sourceDirectories.setFrom(mainSourceSet.allJava.srcDirs)
-                reports {
-                    html.required.set(true)
-                    html.outputLocation.set(project.layout.buildDirectory.dir("reports/jacoco/html"))
-                    xml.required.set(true)
-                    xml.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.xml"))
-                    csv.required.set(true)
-                    csv.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.csv"))
-                }
-                if (isProductionModule && jgnashTests != null) {
-                    executionData(
-                        project.files(
-                            coverageLanes.map { jgnashTests.layout.buildDirectory.file("jacoco/$it.exec") }
-                        )
-                    )
-                    dependsOn(coverageLanes.map { "${jgnashTests.path}:$it" })
-                }
-                if (project == rootProject) {
-                    enabled = false
-                    dependsOn(subprojects.map { "${it.path}:jacocoTestReport" })
-                } else if (!isProductionModule) {
-                    enabled = false
+                when {
+                    project == rootProject -> {
+                        enabled = false
+                        dependsOn(coverageProjects.map { projects ->
+                            projects.filter { it != rootProject }.map { it.tasks.named("jacocoTestReport") }
+                        })
+                    }
+                    !isProductionModule -> enabled = false
+                    else -> {
+                        dependsOn(coverageTests)
+                        executionData.setFrom(coverageTests.map { tests ->
+                            tests.mapNotNull { test ->
+                                val task = test.get()
+                                val jacoco = task.extensions.getByType(JacocoTaskExtension::class.java)
+                                jacoco.destinationFile.takeIf { task.enabled && jacoco.isEnabled }
+                            }
+                        })
+                        val mainSourceSet = project.extensions.getByType(SourceSetContainer::class.java).getByName("main")
+                        classDirectories.setFrom(mainSourceSet.output.classesDirs)
+                        sourceDirectories.setFrom(mainSourceSet.allJava.srcDirs)
+                        reports {
+                            html.required.set(true)
+                            html.outputLocation.set(project.layout.buildDirectory.dir("reports/jacoco/html"))
+                            xml.required.set(true)
+                            xml.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.xml"))
+                            csv.required.set(true)
+                            csv.outputLocation.set(project.layout.buildDirectory.file("reports/jacoco/jacoco.csv"))
+                        }
+                    }
                 }
             }
 

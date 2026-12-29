@@ -10,7 +10,7 @@ testfx = "4.0.18"
 assertj = "3.27.7"
 monocle = "21.0.2"
 
-junit = "5.14.4"
+junit = "6.1.3"
 awaitility = "4.4.1"
 
 commons-lang = "3.20.0"

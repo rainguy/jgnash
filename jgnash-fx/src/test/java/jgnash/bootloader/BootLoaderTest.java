@@ -12,6 +12,7 @@ package jgnash.bootloader;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 class BootLoaderTest {
 
@@ -25,5 +26,15 @@ class BootLoaderTest {
         assertEquals("https://repo1.maven.org/maven2/org/openjfx/javafx-base/" + expectedVersion
                         + "/javafx-base-" + expectedVersion + "-linux.jar",
                 BootLoader.getJavaFxDownloadUrl("base", "linux"));
+    }
+
+    @Test
+    void selectsPlatformClassifierForAppleSilicon() {
+        assertEquals("linux", BootLoader.getOS("Linux", "amd64"));
+        assertEquals("linux-aarch64", BootLoader.getOS("Linux", "aarch64"));
+        assertEquals("win", BootLoader.getOS("Windows 11", "amd64"));
+        assertEquals("mac", BootLoader.getOS("Mac OS X", "x86_64"));
+        assertEquals("mac-aarch64", BootLoader.getOS("Mac OS X", "aarch64"));
+        assertNull(BootLoader.getOS("FreeBSD", "amd64"));
     }
 }

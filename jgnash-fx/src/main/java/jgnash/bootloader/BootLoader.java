@@ -42,6 +42,7 @@ import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.text.MessageFormat;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -133,14 +134,18 @@ public class BootLoader {
     }
 
     public static String getOS() {
-        final String os = System.getProperty("os.name");
+        return getOS(System.getProperty("os.name"), System.getProperty("os.arch"));
+    }
 
-        if (os.startsWith("Linux")) {
-            return "linux";
-        } else if (os.startsWith("Windows")) {
+    static String getOS(final String osName, final String osArch) {
+        final String arch = osArch.toLowerCase(Locale.ROOT);
+
+        if (osName.startsWith("Linux")) {
+            return arch.equals("aarch64") || arch.equals("arm64") ? "linux-aarch64" : "linux";
+        } else if (osName.startsWith("Windows")) {
             return "win";
-        } else if (os.startsWith("Darwin") || os.startsWith("Mac")) {
-            return "mac";
+        } else if (osName.startsWith("Darwin") || osName.startsWith("Mac")) {
+            return arch.equals("aarch64") || arch.equals("arm64") ? "mac-aarch64" : "mac";
         }
 
         return null;

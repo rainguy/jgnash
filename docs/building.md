@@ -3,6 +3,11 @@
 The current build requires a Java 21 JDK. The Gradle wrapper is pinned
 to Gradle 8.14.3 and verifies the downloaded distribution before use.
 
+Python 3.9 or newer is also required for the native-image verifier unit tests
+run by `check` and `verifyNativeImage`. The build expects `python3` on Linux
+and macOS and `python` on Windows on `PATH`; `checkNativeImagePython` emits
+installation guidance if the interpreter is missing or too old.
+
 ## Java toolchain behavior
 
 The root build declares a Java 21 toolchain for every Java project. This means:
@@ -162,6 +167,69 @@ command writes the release ZIP to the repository root.
 CI runs the comparison independently on each target. Compare builds of the same
 revision with the same target and toolchain. Signing and notarization happen
 after building the unsigned archives.
+
+## Native application images
+
+The `jgnash-fx` native packaging tasks build unsigned platform-specific
+application images with the JDK's `jpackage` tool. `jpackage` cannot
+cross-compile, so build each target natively on the host it will run on. The
+supported targets in [ADR 0008](adr/0008-supported-packaging-targets.md) are
+Linux x64, Windows x64, and macOS Apple Silicon.
+
+```shell
+./gradlew :jgnash-fx:packageNativeImage --warning-mode fail
+./gradlew :jgnash-fx:verifyNativeImage --warning-mode fail
+```
+
+On Windows use `gradlew.bat` with the same tasks. `packageNativeImage` writes the
+image under `jgnash-fx/build/native-image/output/`:
+
+- Linux x64: `jGnash/` with `bin/jGnash`;
+- Windows x64: `jGnash/` with `jGnash.exe`;
+- macOS Apple Silicon: `jGnash.app/` with `Contents/MacOS/jGnash`.
+
+The image bundles the selected Java 21 runtime, only the host platform's seven
+JavaFX classifier JARs and native libraries, the application JARs, the shipped
+`mt940` plugin in the plugin loader's default directory, and `COPYING`,
+`README.adoc`, `README.html`, `changelog.adoc`, and `Manual.pdf` under the
+image's `docs` directory. JavaFX classifiers for other operating systems are
+excluded from the staging directory. The launcher receives
+`--bypassBootloader` as its default argument so the packaged image starts
+without the legacy first-run download; `SEC-01` removes the download path and
+restart contract permanently. The bootloader platform classifier now includes
+Apple Silicon (`mac-aarch64`) so explicit file arguments also resolve the
+bundled JavaFX files.
+
+`verifyNativeImage` requires Python 3.9+ (`python3` on Linux/macOS, `python`
+on Windows), runs the verifier unit tests, then checks the image layout
+and JVM release metadata for the selected platform, rejects foreign JavaFX
+classifiers, confirms the host JavaFX native library is present, and parses the
+generated launcher configuration. Every application JAR must appear in the
+launcher's effective classpath using the host's native path separators, with
+the expected main class, version property, and `--bypassBootloader` default
+argument. The shipped plugin must declare the loader-compatible
+`Plugin-Version` and a non-empty `Plugin-Activator` class. A copied image is
+then exercised through its packaged launcher and bundled Java 21 runtime to
+confirm the effective classpath loads jGnash, JavaFX, AWT, Glass, and the
+plugin from an isolated temporary home and JavaFX cache, before the original
+launcher is checked with `--version` and `--help`. The task also tracks the
+selected Java 21 `jpackage`/`jlink` tools, runtime metadata, and JDK `jmods`
+contents so switching toolchains or changing runtime module inputs rebuilds the
+image. It writes a verification report with image sizes and JAR
+SHA-256 hashes to `jgnash-fx/build/reports/native-image/<target>.json`.
+Interactive GUI and offline first-launch acceptance remain the `SEC-01` gate.
+
+The first images use the complete `jpackage` default runtime rather than a
+custom `jlink` module list. On Linux x64 the measured image is 281.2 MiB:
+160.6 MiB for the bundled runtime (63 modules), 114.5 MiB for 76 application
+JARs, and the remaining launcher, native library, documentation, and plugin
+files. Trimming the runtime with `jlink` remains a later optimization once
+packaged startup and functional coverage can validate the selected modules.
+
+CI runs the build and verification on Ubuntu x64, Windows x64, and macOS Apple
+Silicon in the `Native image` jobs and uploads each verification report as an
+artifact. The images remain unsigned until `PKG-03`; releasing platform assets
+is part of the packaged-runtime cutover after `PKG-01` and `SEC-01`.
 
 ## Dependency repositories
 

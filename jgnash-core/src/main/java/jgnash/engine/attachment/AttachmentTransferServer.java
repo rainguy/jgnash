@@ -68,6 +68,10 @@ public final class AttachmentTransferServer {
     private static final int MAX_QUEUED_FRAMES = 64;
     private static final int PAUSE_READS_THRESHOLD = 48;
     private static final int RESUME_READS_THRESHOLD = 16;
+    private static final int UPLOAD_ACTIVE = 0;
+    private static final int UPLOAD_FINALIZING = 1;
+    private static final int UPLOAD_COMMITTED = 2;
+    private static final int UPLOAD_ABORTED = 3;
 
     private final int port;
     private final AttachmentStore store;
@@ -208,6 +212,7 @@ public final class AttachmentTransferServer {
         private final AtomicInteger queuedFrames = new AtomicInteger();
 
         private volatile ThreadPoolExecutor executor;
+        private volatile RemoteSession session;
 
         private AttachmentServerDelegate(final AttachmentStore store, final RemoteLimits limits,
                                          final ScheduledExecutorService scheduler,
@@ -231,6 +236,7 @@ public final class AttachmentTransferServer {
                     return;
                 }
                 executor = newExecutor;
+                this.session = session;
             }
             delegates.add(this);
         }
@@ -335,7 +341,9 @@ public final class AttachmentTransferServer {
                 try {
                     send(session, RemoteOpcodes.ATTACH_UPLOAD_READY, requestId + " " + transferId);
                 } catch (final RemoteSecurityException e) {
-                    abortUpload(session, active, false, ERROR);
+                    if (tryAbortUpload(active)) {
+                        completeUpload(session, active, false, false);
+                    }
                     throw e;
                 }
             } finally {
@@ -369,7 +377,7 @@ public final class AttachmentTransferServer {
             if (active == null) {
                 return;
             }
-            if (active.finished.get() || active.timedOut.get()) {
+            if (active.state.get() != UPLOAD_ACTIVE) {
                 return;
             }
             boolean failed = false;
@@ -378,8 +386,8 @@ public final class AttachmentTransferServer {
             } catch (final IOException e) {
                 failed = true;
             }
-            if (failed) {
-                abortUpload(session, active, true, active.timedOut.get() ? TIMEOUT : INVALID);
+            if (failed && tryAbortUpload(active)) {
+                completeUpload(session, active, false, true);
             }
         }
 
@@ -390,32 +398,18 @@ public final class AttachmentTransferServer {
             if (active == null) {
                 return;
             }
-            if (!active.finished.compareAndSet(false, true)) {
+            if (!active.state.compareAndSet(UPLOAD_ACTIVE, UPLOAD_FINALIZING)) {
                 return;
             }
-            uploads.remove(transferId, active);
-            cancelDeadline(active.deadline);
-            boolean ok = false;
-            if (!active.timedOut.get()) {
-                try {
-                    active.handle.finish();
-                    ok = true;
-                } catch (final IOException e) {
-                    try {
-                        active.handle.abort();
-                    } catch (final RuntimeException ignored) {
-                        // ignore
-                    }
-                }
-            } else {
-                try {
-                    active.handle.abort();
-                } catch (final RuntimeException ignored) {
-                    // ignore
-                }
+            boolean success = false;
+            try {
+                active.handle.finish(() -> active.state.compareAndSet(UPLOAD_FINALIZING, UPLOAD_COMMITTED));
+                success = true;
+            } catch (final IOException | RuntimeException e) {
+                active.state.compareAndSet(UPLOAD_FINALIZING, UPLOAD_ABORTED);
+            } finally {
+                completeUpload(session, active, success, true);
             }
-            active.releasePermit();
-            sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE, transferId + " " + (ok ? OK : ERROR));
         }
 
         private void handleDownload(final RemoteSession session, final String text) throws RemoteSecurityException {
@@ -512,8 +506,20 @@ public final class AttachmentTransferServer {
         }
 
         private void timeoutUpload(final RemoteSession session, final ActiveUpload active) {
-            if (active.timedOut.compareAndSet(false, true)) {
-                submitCleanup(() -> abortUpload(session, active, true, TIMEOUT));
+            if (tryAbortUpload(active)) {
+                submitCleanup(() -> completeUpload(session, active, false, true));
+            }
+        }
+
+        private boolean tryAbortUpload(final ActiveUpload active) {
+            while (true) {
+                final int current = active.state.get();
+                if (current == UPLOAD_ABORTED || current == UPLOAD_COMMITTED) {
+                    return false;
+                }
+                if (active.state.compareAndSet(current, UPLOAD_ABORTED)) {
+                    return true;
+                }
             }
         }
 
@@ -532,21 +538,27 @@ public final class AttachmentTransferServer {
             }
         }
 
-        private void abortUpload(final RemoteSession session, final ActiveUpload active,
-                                 final boolean notify, final String code) {
-            if (!active.finished.compareAndSet(false, true)) {
+        private void completeUpload(final RemoteSession session, final ActiveUpload active,
+                                    final boolean success, final boolean notify) {
+            if (!active.completed.compareAndSet(false, true)) {
                 return;
             }
             uploads.remove(active.transferId, active);
             cancelDeadline(active.deadline);
             try {
-                active.handle.abort();
-            } catch (final RuntimeException ignored) {
-                // ignore
+                if (!success) {
+                    try {
+                        active.handle.abort();
+                    } catch (final RuntimeException ignored) {
+                        // ignore cleanup failure
+                    }
+                }
+            } finally {
+                active.releasePermit();
             }
-            active.releasePermit();
             if (notify) {
-                sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE, active.transferId + " " + ERROR);
+                sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE,
+                        active.transferId + " " + (success ? OK : ERROR));
             }
         }
 
@@ -599,12 +611,13 @@ public final class AttachmentTransferServer {
                 activeDownloads = new ArrayList<>(downloads.values());
                 downloads.clear();
             }
+            final RemoteSession currentSession = session;
             for (final ActiveUpload active : activeUploads) {
-                cancelDeadline(active.deadline);
-                if (active.finished.compareAndSet(false, true)) {
-                    active.handle.abort();
+                if (tryAbortUpload(active)) {
+                    completeUpload(currentSession, active, false, false);
+                } else if (active.state.get() == UPLOAD_ABORTED) {
+                    completeUpload(currentSession, active, false, false);
                 }
-                active.releasePermit();
             }
             for (final ActiveDownload active : activeDownloads) {
                 cancelDeadline(active.deadline);
@@ -634,8 +647,8 @@ public final class AttachmentTransferServer {
             private final String transferId;
             private final AttachmentStore.UploadHandle handle;
             private final String name;
-            private final AtomicBoolean timedOut = new AtomicBoolean(false);
-            private final AtomicBoolean finished = new AtomicBoolean(false);
+            private final AtomicInteger state = new AtomicInteger(UPLOAD_ACTIVE);
+            private final AtomicBoolean completed = new AtomicBoolean(false);
 
             private ActiveUpload(final String transferId, final AttachmentStore.UploadHandle handle,
                                  final String name) {

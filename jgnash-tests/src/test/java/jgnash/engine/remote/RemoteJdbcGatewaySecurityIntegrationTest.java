@@ -21,8 +21,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -387,6 +389,39 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         try (ServerSocket probe = new ServerSocket()) {
             probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), boundPort));
         }
+    }
+
+    @Test
+    void h2WrapperStartFailureUnwindsStartedService() throws Exception {
+        final Class<?> serviceInterface = Class.forName("org.h2.server.Service");
+        final AtomicBoolean started = new AtomicBoolean(false);
+        final AtomicBoolean stopped = new AtomicBoolean(false);
+        final InvocationHandler handler = (proxy, method, args) -> switch (method.getName()) {
+            case "start" -> {
+                started.set(true);
+                yield null;
+            }
+            case "stop" -> {
+                stopped.set(true);
+                yield null;
+            }
+            case "getURL" -> "tcp://127.0.0.1:1";
+            case "getName" -> "TCP server";
+            case "isDaemon" -> throw new IllegalStateException("simulated readiness failure");
+            case "getPort" -> 1;
+            case "isRunning" -> false;
+            default -> null;
+        };
+        final Object service = Proxy.newProxyInstance(serviceInterface.getClassLoader(),
+                new Class<?>[]{serviceInterface}, handler);
+        final Method startH2Server =
+                JpaNetworkServer.class.getDeclaredMethod("startH2Server", serviceInterface, String[].class);
+        startH2Server.setAccessible(true);
+        final InvocationTargetException failure = assertThrows(InvocationTargetException.class,
+                () -> startH2Server.invoke(null, new Object[]{service, new String[]{"-tcpPort", "0"}}));
+        assertTrue(started.get(), "service start must have been invoked before the simulated failure");
+        assertTrue(stopped.get(), "wrapper start failure after service start must stop the service");
+        assertEquals("simulated readiness failure", failure.getCause().getMessage());
     }
 
     private static Map<?, ?> h2Servers() throws Exception {

@@ -24,6 +24,7 @@ import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -328,6 +329,18 @@ public class JpaNetworkServer {
         logger.info("Secure network server stopped");
     }
 
+    static org.h2.tools.Server startH2Server(final org.h2.server.Service service, final String[] arguments)
+            throws SQLException {
+        final org.h2.tools.Server server = new org.h2.tools.Server(service, arguments);
+        try {
+            server.start();
+            return server;
+        } catch (final SQLException | RuntimeException e) {
+            server.stop();
+            throw e;
+        }
+    }
+
     private DatabaseBackend startDatabaseBackend(final DataStoreType dataStoreType, final String fileName)
             throws EngineException {
         final Path databaseFile = Paths.get(fileName).toAbsolutePath().normalize();
@@ -344,7 +357,7 @@ public class JpaNetworkServer {
                             "-key", JpaConfiguration.UNIT_NAME, basePath
                     };
                     final org.h2.tools.Server h2Server =
-                            new org.h2.tools.Server(new LoopbackH2TcpServer(), arguments).start();
+                            startH2Server(new LoopbackH2TcpServer(), arguments);
                     final int backendPort = h2Server.getPort();
                     if (backendPort <= 0) {
                         h2Server.stop();
@@ -510,6 +523,25 @@ public class JpaNetworkServer {
                 final Throwable cause = e instanceof InvocationTargetException invocation && invocation.getCause() != null
                         ? invocation.getCause() : e;
                 throw new SQLException("Unable to bind the internal H2 backend to loopback", cause);
+            }
+        }
+
+        @Override
+        public synchronized boolean isRunning(final boolean traceError) {
+            final ServerSocket socket;
+            try {
+                socket = (ServerSocket) SOCKET_FIELD.get(this);
+            } catch (final IllegalAccessException e) {
+                return false;
+            }
+            if (socket == null || socket.isClosed() || !socket.isBound()) {
+                return false;
+            }
+            try (Socket probe = new Socket()) {
+                probe.connect(new InetSocketAddress(socket.getInetAddress(), socket.getLocalPort()), 1000);
+                return true;
+            } catch (final IOException e) {
+                return false;
             }
         }
 

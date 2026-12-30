@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jgnash.engine.remote.RemoteLimits;
@@ -328,13 +329,18 @@ public final class AttachmentStore {
     }
 
     public static final class UploadHandle {
+        private static final int STATE_ACTIVE = 0;
+        private static final int STATE_FINALIZING = 1;
+        private static final int STATE_FINISHED = 2;
+        private static final int STATE_ABORTED = 3;
+
         private final AttachmentStore store;
         private final String name;
         private final Path tempPath;
         private final FileChannel channel;
         private final long declaredSize;
-        private final java.util.concurrent.atomic.AtomicBoolean active =
-                new java.util.concurrent.atomic.AtomicBoolean(true);
+        private final java.util.concurrent.atomic.AtomicInteger state =
+                new java.util.concurrent.atomic.AtomicInteger(STATE_ACTIVE);
         private long written;
 
         private UploadHandle(final AttachmentStore store, final String name, final Path tempPath,
@@ -355,7 +361,7 @@ public final class AttachmentStore {
         }
 
         public synchronized void write(final byte[] data) throws IOException {
-            if (!active.get()) {
+            if (state.get() != STATE_ACTIVE) {
                 throw new IOException("Attachment upload is not active");
             }
             if (data == null) {
@@ -372,7 +378,11 @@ public final class AttachmentStore {
         }
 
         public synchronized Path finish() throws IOException {
-            if (!active.compareAndSet(true, false)) {
+            return finish(() -> true);
+        }
+
+        public synchronized Path finish(final BooleanSupplier commitGate) throws IOException {
+            if (!state.compareAndSet(STATE_ACTIVE, STATE_FINALIZING)) {
                 throw new IOException("Attachment upload is not active");
             }
             try {
@@ -380,10 +390,22 @@ public final class AttachmentStore {
                     throw new IOException("Attachment upload size does not match the declared size");
                 }
                 channel.force(false);
+                if (state.get() != STATE_FINALIZING) {
+                    throw new IOException("Attachment upload was aborted during finalization");
+                }
                 channel.close();
                 final Path root = store.realRoot;
                 final Path target = store.resolveTarget(root, name);
                 rejectUnsafeExistingTarget(target);
+                if (state.get() != STATE_FINALIZING) {
+                    throw new IOException("Attachment upload was aborted during finalization");
+                }
+                if (commitGate != null && !commitGate.getAsBoolean()) {
+                    throw new IOException("Attachment upload was cancelled before commit");
+                }
+                if (!state.compareAndSet(STATE_FINALIZING, STATE_FINISHED)) {
+                    throw new IOException("Attachment upload was aborted during finalization");
+                }
                 try {
                     Files.move(tempPath, target, StandardCopyOption.ATOMIC_MOVE,
                             StandardCopyOption.REPLACE_EXISTING);
@@ -393,6 +415,8 @@ public final class AttachmentStore {
                 store.setOwnerOnlyFile(target);
                 return target;
             } catch (final IOException | RuntimeException e) {
+                state.compareAndSet(STATE_FINALIZING, STATE_ABORTED);
+                state.compareAndSet(STATE_FINISHED, STATE_ABORTED);
                 cleanupTemp();
                 throw e;
             } finally {
@@ -401,9 +425,16 @@ public final class AttachmentStore {
         }
 
         public void abort() {
-            if (active.compareAndSet(true, false)) {
-                closeChannelQuietly();
-                cleanupTemp();
+            while (true) {
+                final int current = state.get();
+                if (current == STATE_FINISHED || current == STATE_ABORTED) {
+                    break;
+                }
+                if (state.compareAndSet(current, STATE_ABORTED)) {
+                    closeChannelQuietly();
+                    cleanupTemp();
+                    break;
+                }
             }
             store.removeActiveUpload(name, this);
         }

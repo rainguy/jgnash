@@ -26,6 +26,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
@@ -201,6 +202,14 @@ class AttachmentSecurityIntegrationTest {
         aborted.write("ab".getBytes(StandardCharsets.UTF_8));
         aborted.abort();
         assertFalse(Files.exists(realRoot.resolve("aborted.txt")));
+        assertNoTempFiles(realRoot);
+
+        final AttachmentStore.UploadHandle gateRejected = store.openUpload("cancelled.txt", 5);
+        gateRejected.write("hello".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, () -> gateRejected.finish(() -> false));
+        assertFalse(Files.exists(realRoot.resolve("cancelled.txt")),
+                "cancelled finalization must not publish its target");
+        assertThrows(IOException.class, () -> gateRejected.write("x".getBytes(StandardCharsets.UTF_8)));
         assertNoTempFiles(realRoot);
 
         final AttachmentStore.UploadHandle overflow = store.openUpload("overflow.txt", 2);
@@ -675,7 +684,7 @@ class AttachmentSecurityIntegrationTest {
         final RemoteLimits limits = RemoteLimits.builder()
                 .maxAttachmentBytes(1024)
                 .maxConcurrentAttachmentTransfers(2)
-                .attachmentTransferTimeoutMillis(500)
+                .attachmentTransferTimeoutMillis(1200)
                 .failedAuthBackoffBaseMillis(1)
                 .failedAuthBackoffMaxMillis(1)
                 .failedAuthBlockDurationMillis(1)
@@ -684,11 +693,11 @@ class AttachmentSecurityIntegrationTest {
 
         final CountDownLatch handleLocked = new CountDownLatch(1);
         final CountDownLatch releaseHandle = new CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicReference<Throwable> holderFailure =
-                new java.util.concurrent.atomic.AtomicReference<>();
+        final AtomicReference<Object> handleRef = new AtomicReference<>();
+        final AtomicReference<Throwable> holderFailure = new AtomicReference<>();
         final Thread holder = new Thread(() -> {
             try {
-                final Object handle = stalledUploadHandle;
+                final Object handle = handleRef.get();
                 synchronized (handle) {
                     handleLocked.countDown();
                     releaseHandle.await(15, TimeUnit.SECONDS);
@@ -703,9 +712,13 @@ class AttachmentSecurityIntegrationTest {
             first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
                     "req-1 " + RemoteProtocol.encodeBase64Url("stalled.txt") + " 4");
             final String firstTransferId = first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
-            stalledUploadHandle = activeUploadHandle(firstTransferId);
+            handleRef.set(activeUploadHandle(firstTransferId));
             holder.start();
             assertTrue(handleLocked.await(5, TimeUnit.SECONDS), "test must hold the stalled write monitor");
+
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    firstTransferId + " " + Base64.getEncoder().encodeToString("abcd".getBytes(StandardCharsets.UTF_8)));
+            awaitUploadBlockedIn("write");
 
             second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
                     "req-2 " + RemoteProtocol.encodeBase64Url("other.txt") + " 4");
@@ -715,6 +728,7 @@ class AttachmentSecurityIntegrationTest {
                     "other transfer must expire while the first upload write is stalled");
             await().atMost(5, TimeUnit.SECONDS).until(() -> availableTransferPermits() == 2);
             assertTrue(releaseHandle.getCount() > 0, "stalled write must still be held while other deadline fires");
+            awaitUploadBlockedIn("write");
         } finally {
             releaseHandle.countDown();
             holder.join(TimeUnit.SECONDS.toMillis(5));
@@ -722,7 +736,73 @@ class AttachmentSecurityIntegrationTest {
         assertNull(holderFailure.get(), String.valueOf(holderFailure.get()));
     }
 
-    private volatile Object stalledUploadHandle;
+    @Test
+    void timedOutUploadCannotPublishAfterStalledFinalization() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(2000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-stalled-finalization");
+        Files.writeString(attachmentRoot.resolve("seed.txt"), "seed");
+
+        final CountDownLatch handleLocked = new CountDownLatch(1);
+        final CountDownLatch releaseHandle = new CountDownLatch(1);
+        final AtomicReference<Object> handleRef = new AtomicReference<>();
+        final AtomicReference<Throwable> holderFailure = new AtomicReference<>();
+        final Thread holder = new Thread(() -> {
+            try {
+                final Object handle = handleRef.get();
+                synchronized (handle) {
+                    handleLocked.countDown();
+                    releaseHandle.await(15, TimeUnit.SECONDS);
+                }
+            } catch (final Throwable t) {
+                holderFailure.set(t);
+            }
+        }, "StalledAttachmentFinalization");
+        holder.setDaemon(true);
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("finalized.txt") + " 4");
+            final String transferId = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            handleRef.set(activeUploadHandle(transferId));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-seed " + RemoteProtocol.encodeBase64Url("seed.txt"));
+            assertEquals("req-seed OK", session.readPayload(RemoteOpcodes.ATTACH_DELETE_DONE));
+
+            holder.start();
+            assertTrue(handleLocked.await(5, TimeUnit.SECONDS), "test must hold the finalization monitor");
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            awaitUploadBlockedIn("finish");
+            assertEquals(transferId + " ERROR", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE),
+                    "upload must time out during stalled finalization");
+            assertFalse(Files.exists(attachmentRoot.resolve("finalized.txt")),
+                    "timed-out upload must not publish its target");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> availableTransferPermits() == 1);
+            assertTrue(releaseHandle.getCount() > 0, "finalization must still be held when timeout fires");
+        } finally {
+            releaseHandle.countDown();
+            holder.join(TimeUnit.SECONDS.toMillis(5));
+        }
+        assertNull(holderFailure.get(), String.valueOf(holderFailure.get()));
+        assertFalse(Files.exists(attachmentRoot.resolve("finalized.txt")),
+                "timed-out upload must remain unpublished after finalization unblocks");
+        awaitNoTempFiles(attachmentRoot);
+    }
+
+    private static void awaitUploadBlockedIn(final String methodName) throws Exception {
+        await().atMost(5, TimeUnit.SECONDS).until(() -> Thread.getAllStackTraces().entrySet().stream()
+                .anyMatch(entry -> entry.getKey().getName().contains("Attachment Session")
+                        && Arrays.stream(entry.getValue()).anyMatch(frame ->
+                        frame.getClassName().equals("jgnash.engine.attachment.AttachmentStore$UploadHandle")
+                                && frame.getMethodName().equals(methodName))));
+    }
 
     private Set<?> delegates() throws Exception {
         final Field delegatesField = AttachmentTransferServer.class.getDeclaredField("delegates");

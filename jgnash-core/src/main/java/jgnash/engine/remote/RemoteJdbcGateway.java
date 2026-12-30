@@ -1,0 +1,390 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.remote;
+
+import java.security.cert.X509Certificate;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.Deque;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import javax.net.ssl.SSLSession;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.ssl.SslHandler;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.GlobalEventExecutor;
+
+/**
+ * TLS 1.3 mutual-auth JDBC gateway. Relays authenticated, authorized, rate-limited
+ * database traffic to the loopback-only internal database backend.
+ */
+public final class RemoteJdbcGateway {
+
+    private static final Logger logger = Logger.getLogger(RemoteJdbcGateway.class.getName());
+    private static final int MAX_PENDING_BYTES = 1_048_576;
+
+    private final int listenPort;
+    private final String backendHost;
+    private final int backendPort;
+    private final RemoteSecurityContext security;
+    private final RemoteConnectionLimiter limiter;
+    private final RemoteDatabaseAttemptThrottle throttle;
+    private final ChannelGroup channels = new DefaultChannelGroup("jdbc-gateway", GlobalEventExecutor.INSTANCE);
+
+    private EventLoopGroup bossGroup;
+    private EventLoopGroup workerGroup;
+    private Channel serverChannel;
+
+    public RemoteJdbcGateway(final int listenPort, final String backendHost, final int backendPort,
+                             final RemoteSecurityContext security, final RemoteConnectionLimiter limiter,
+                             final RemoteDatabaseAttemptThrottle throttle) {
+        this.listenPort = listenPort;
+        this.backendHost = backendHost;
+        this.backendPort = backendPort;
+        this.security = security;
+        this.limiter = limiter;
+        this.throttle = throttle;
+    }
+
+    public synchronized void start() throws RemoteSecurityException {
+        if (security.role() != RemoteSecurityConfig.Role.SERVER) {
+            throw new RemoteSecurityException("JDBC gateway requires a server security context");
+        }
+        bossGroup = new NioEventLoopGroup(1);
+        workerGroup = new NioEventLoopGroup();
+        final ServerBootstrap bootstrap = new ServerBootstrap();
+        bootstrap.group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .childOption(ChannelOption.SO_KEEPALIVE, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(final SocketChannel socketChannel) {
+                        final RemoteLimits limits = security.limits();
+                        final RemotePreTlsGuard guard =
+                                new RemotePreTlsGuard(limiter, RemoteChannel.DATA, limits.handshakeTimeoutMillis());
+                        socketChannel.pipeline().addLast("guard", guard);
+                        final SslHandler sslHandler = new SslHandler(security.newServerEngine());
+                        sslHandler.setHandshakeTimeoutMillis(limits.handshakeTimeoutMillis());
+                        socketChannel.pipeline().addLast("ssl", sslHandler);
+                        final GatewayRelayHandler relayHandler = new GatewayRelayHandler(guard);
+                        socketChannel.pipeline().addLast("relay", relayHandler);
+                        sslHandler.handshakeFuture().addListener(future -> {
+                            if (future.isSuccess()) {
+                                relayHandler.onTlsSuccessAsync();
+                            } else {
+                                relayHandler.onFailureAsync();
+                            }
+                        });
+                    }
+                });
+
+        try {
+            final ChannelFuture future = bootstrap.bind(listenPort).sync();
+            serverChannel = future.channel();
+            logger.info("Secure JDBC gateway started on port: " + listenPort);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            stop();
+            throw new RemoteSecurityException("Unable to bind secure JDBC gateway", e);
+        } catch (final RuntimeException e) {
+            stop();
+            throw new RemoteSecurityException("Unable to bind secure JDBC gateway", e);
+        }
+    }
+
+    public synchronized void stop() {
+        if (channels != null) {
+            channels.close().syncUninterruptibly();
+        }
+        if (serverChannel != null) {
+            serverChannel.close().syncUninterruptibly();
+            serverChannel = null;
+        }
+        if (bossGroup != null) {
+            bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
+            bossGroup = null;
+        }
+        if (workerGroup != null) {
+            workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
+            workerGroup = null;
+        }
+    }
+
+    private final class GatewayRelayHandler extends ChannelInboundHandlerAdapter {
+
+        private final RemotePreTlsGuard guard;
+        private final Object lock = new Object();
+        private final Deque<ByteBuf> pending = new ArrayDeque<>();
+        private long pendingBytes;
+        private ChannelHandlerContext context;
+        private volatile boolean failed;
+        private boolean cleaned;
+        private boolean tlsComplete;
+        private Channel backendChannel;
+        private RemoteDatabaseAttemptThrottle.Permit permit;
+
+        private GatewayRelayHandler(final RemotePreTlsGuard guard) {
+            this.guard = guard;
+        }
+
+        @Override
+        public void handlerAdded(final ChannelHandlerContext ctx) {
+            this.context = ctx;
+        }
+
+        @Override
+        public void channelActive(final ChannelHandlerContext ctx) throws Exception {
+            this.context = ctx;
+            channels.add(ctx.channel());
+            super.channelActive(ctx);
+        }
+
+        void onFailureAsync() {
+            runOnEventLoop(() -> {
+                if (!tlsComplete && !failed) {
+                    guard.recordFailure();
+                }
+                failed = true;
+                if (context != null) {
+                    context.close();
+                }
+            });
+        }
+
+        void onTlsSuccessAsync() {
+            runOnEventLoop(this::processTlsSuccess);
+        }
+
+        private void runOnEventLoop(final Runnable task) {
+            if (context == null) {
+                return;
+            }
+            if (context.executor().inEventLoop()) {
+                task.run();
+            } else {
+                context.executor().execute(task);
+            }
+        }
+
+        private void processTlsSuccess() {
+            if (tlsComplete || failed) {
+                return;
+            }
+            try {
+                final SslHandler sslHandler = context.pipeline().get(SslHandler.class);
+                if (sslHandler == null || !sslHandler.handshakeFuture().isSuccess()) {
+                    throw new RemoteSecurityException("TLS handshake is not complete");
+                }
+                final SSLSession sslSession = sslHandler.engine().getSession();
+                if (!RemoteTlsSupport.TLS_PROTOCOL.equals(sslSession.getProtocol())) {
+                    throw new RemoteSecurityException("TLS 1.3 is required for remote connections");
+                }
+                final X509Certificate certificate = RemoteTlsSupport.extractPeerCertificate(sslSession);
+                RemoteTlsSupport.validatePeerCertificate(certificate, true, new Date());
+                security.policy().authorize(certificate, RemoteCapability.DATA);
+                tlsComplete = true;
+
+                final String fingerprint = RemoteAuthorizationPolicy.fingerprint(certificate);
+                final String ip = RemotePreTlsGuard.remoteIp(context.channel().remoteAddress());
+                final RemoteDatabaseAttemptThrottle.Permit acquired = throttle.tryAcquire(fingerprint, ip);
+                if (acquired == null) {
+                    logger.warning("Remote database connection attempt throttled");
+                    context.close();
+                    return;
+                }
+                synchronized (lock) {
+                    permit = acquired;
+                }
+                guard.markAuthenticated();
+                context.channel().config().setAutoRead(false);
+                connectBackend();
+            } catch (final Exception e) {
+                guard.recordFailure();
+                logger.warning("Remote database connection rejected: " + e.getClass().getSimpleName());
+                context.close();
+            }
+        }
+
+        private void connectBackend() {
+            final Bootstrap bootstrap = new Bootstrap();
+            bootstrap.group(workerGroup)
+                    .channel(NioSocketChannel.class)
+                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, security.limits().handshakeTimeoutMillis())
+                    .option(ChannelOption.TCP_NODELAY, true)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(final SocketChannel socketChannel) {
+                            socketChannel.pipeline().addLast(new BackendRelayHandler(GatewayRelayHandler.this));
+                        }
+                    });
+            bootstrap.connect(backendHost, backendPort).addListener(future -> {
+                if (future.isSuccess()) {
+                    final Channel backend = ((ChannelFuture) future).channel();
+                    synchronized (lock) {
+                        if (failed || cleaned) {
+                            backend.close();
+                            return;
+                        }
+                        backendChannel = backend;
+                        while (!pending.isEmpty()) {
+                            backend.write(pending.poll());
+                        }
+                        pendingBytes = 0;
+                        backend.flush();
+                    }
+                    context.executor().execute(() -> {
+                        if (!failed && !cleaned) {
+                            context.channel().config().setAutoRead(true);
+                        }
+                    });
+                } else {
+                    logger.warning("Database backend connection failed");
+                    context.executor().execute(() -> context.close());
+                }
+            });
+        }
+
+        @Override
+        public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+            if (!(msg instanceof ByteBuf buffer)) {
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+            if (failed) {
+                buffer.release();
+                return;
+            }
+            Channel backend;
+            synchronized (lock) {
+                if (backendChannel != null && backendChannel.isActive()) {
+                    backend = backendChannel;
+                } else {
+                    if (pendingBytes + buffer.readableBytes() > MAX_PENDING_BYTES) {
+                        buffer.release();
+                        failed = true;
+                        ctx.close();
+                        return;
+                    }
+                    pending.add(buffer);
+                    pendingBytes += buffer.readableBytes();
+                    return;
+                }
+            }
+            backend.writeAndFlush(buffer);
+        }
+
+        void relayFromBackend(final Object msg) {
+            if (failed || context == null || !context.channel().isActive()) {
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+            context.writeAndFlush(msg).addListener(future -> {
+                if (!future.isSuccess()) {
+                    context.close();
+                }
+            });
+        }
+
+        void backendClosed() {
+            synchronized (lock) {
+                backendChannel = null;
+            }
+            if (context != null) {
+                context.close();
+            }
+        }
+
+        @Override
+        public void channelInactive(final ChannelHandlerContext ctx) throws Exception {
+            failed = true;
+            final Channel backend;
+            synchronized (lock) {
+                if (cleaned) {
+                    backend = null;
+                } else {
+                    cleaned = true;
+                    backend = backendChannel;
+                    backendChannel = null;
+                    if (permit != null) {
+                        permit.release();
+                        permit = null;
+                    }
+                    while (!pending.isEmpty()) {
+                        ReferenceCountUtil.release(pending.poll());
+                    }
+                    pendingBytes = 0;
+                }
+            }
+            if (backend != null) {
+                backend.close();
+            }
+            ctx.fireChannelInactive();
+        }
+
+        @Override
+        public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) {
+            if (!tlsComplete) {
+                guard.recordFailure();
+            }
+            logger.log(Level.FINE, "Secure JDBC gateway connection error", cause);
+            ctx.close();
+        }
+    }
+
+    private final class BackendRelayHandler extends ChannelInboundHandlerAdapter {
+
+        private final GatewayRelayHandler owner;
+
+        private BackendRelayHandler(final GatewayRelayHandler owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+            owner.relayFromBackend(msg);
+        }
+
+        @Override
+        public void channelInactive(final ChannelHandlerContext ctx) throws Exception {
+            owner.backendClosed();
+            super.channelInactive(ctx);
+        }
+
+        @Override
+        public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) {
+            logger.log(Level.FINE, "Database backend relay error", cause);
+            ctx.close();
+        }
+    }
+}

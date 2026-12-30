@@ -26,6 +26,7 @@ import java.nio.file.Paths;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -33,9 +34,14 @@ import jgnash.engine.jpa.JpaH2DataStore;
 import jgnash.engine.jpa.JpaHsqlDataStore;
 import jgnash.engine.jpa.JpaNetworkServer;
 import jgnash.engine.jpa.SqlUtils;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityTestSupport;
 import jgnash.util.FileUtils;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import io.netty.util.ResourceLeakDetector;
 
@@ -54,32 +60,26 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 class FileTransferTest {
 
+    @TempDir
+    Path tempDir;
+
     @Test
-    void encryptedNetworkedTest() {
+    void encryptedNetworkedTest() throws Exception {
 
         final int port = JpaNetworkServer.DEFAULT_PORT + 120;
 
-        final char[] password = new char[]{'p','a','s','s','w','o','r','d'};
-
-        //System.setProperty(EncryptionManager.ENCRYPTION_FLAG, "true");
-        //System.setProperty("ssl", "true");
+        final char[] password = new char[]{'p', 'a', 's', 's', 'w', 'o', 'r', 'd'};
 
         ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
 
-        String testFile = null;
+        final RemoteSecurityTestSupport support = RemoteSecurityTestSupport.create(tempDir.resolve("security"));
+        final RemoteLimits limits = RemoteLimits.defaults();
+        final RemoteSecurityConfig serverConfig = support.serverConfig(limits, support.defaultPolicy());
+        final RemoteSecurityContext clientContext =
+                RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
 
-        try {
-            final Path temp = Files.createTempFile("jpa-test-e", JpaH2DataStore.H2_FILE_EXT);
-            Files.delete(temp);
-
-            temp.toFile().deleteOnExit();
-            testFile = temp.toString();
-
-            assertNotNull(testFile);
-        } catch (final IOException e) {
-            Logger.getLogger(FileTransferTest.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
-            fail();
-        }
+        final Path temp = tempDir.resolve("jpa-test-e" + JpaH2DataStore.H2_FILE_EXT);
+        final String testFile = temp.toString();
 
         // Start an engine and close so we have a populated file
         EngineFactory.bootLocalEngine(testFile, EngineFactory.DEFAULT, EngineFactory.EMPTY_PASSWORD,
@@ -93,22 +93,17 @@ class FileTransferTest {
         SqlUtils.changePassword(testFile, EngineFactory.EMPTY_PASSWORD, password);
 
         final JpaNetworkServer networkServer = new JpaNetworkServer();
-
-        final String serverFile = testFile;
-
-        Logger.getLogger(FileTransferTest.class.getName()).info("Starting Server");
-
-        StartServerThread startServerThread = new StartServerThread(networkServer, serverFile,
-                port, password);
+        final StartServerThread startServerThread = new StartServerThread(networkServer, testFile,
+                port, password, serverConfig);
 
         startServerThread.start();
 
-        // wait until the server is up and running
         await().atMost(20, TimeUnit.SECONDS).untilTrue(startServerThread.running);
 
         try {
             Engine e = EngineFactory.bootClientEngine(EngineFactory.LOCALHOST, port,
-                    password, EngineFactory.DEFAULT);
+                    password, EngineFactory.DEFAULT, clientContext);
+            assertNotNull(e);
 
             Account account = new Account(AccountType.CASH, e.getDefaultCurrency());
             account.setName("test");
@@ -149,39 +144,31 @@ class FileTransferTest {
 
             assertTrue(Files.exists(remoteTemp));
             assertNotEquals(remoteTemp.toString(), tempAttachment.toString());
-
-            EngineFactory.closeEngine(EngineFactory.DEFAULT);
         } catch (final Exception e) {
             Logger.getLogger(FileTransferTest.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
             fail();
+        } finally {
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+            networkServer.stopServer();
+            startServerThread.join(TimeUnit.SECONDS.toMillis(20));
         }
-
+        assertTrue(startServerThread.isAlive() == false, "server thread should stop");
     }
 
     @Test
-    void networkedTest() {
+    void networkedTest() throws Exception {
         final int port = JpaNetworkServer.DEFAULT_PORT + 110;
-
-        //System.setProperty(EncryptionManager.ENCRYPTION_FLAG, "false");
-        //System.setProperty("ssl", "false");
 
         ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
 
-        String testFile = null;
+        final RemoteSecurityTestSupport support = RemoteSecurityTestSupport.create(tempDir.resolve("security"));
+        final RemoteLimits limits = RemoteLimits.defaults();
+        final RemoteSecurityConfig serverConfig = support.serverConfig(limits, support.defaultPolicy());
+        final RemoteSecurityContext clientContext =
+                RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
 
-        try {
-            Path temp = Files.createTempFile("jpa-test", JpaHsqlDataStore.FILE_EXT);
-            Files.delete(temp);
-
-            temp.toFile().deleteOnExit();
-
-            testFile = temp.toString();
-
-            assertNotNull(testFile);
-        } catch (final IOException e) {
-            Logger.getLogger(FileTransferTest.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
-            fail();
-        }
+        final Path temp = tempDir.resolve("jpa-test" + JpaHsqlDataStore.FILE_EXT);
+        final String testFile = temp.toString();
 
         // Start an engine and close so we have a populated file
         EngineFactory.bootLocalEngine(testFile, EngineFactory.DEFAULT, EngineFactory.EMPTY_PASSWORD,
@@ -192,13 +179,8 @@ class FileTransferTest {
         EngineFactory.closeEngine(EngineFactory.DEFAULT);
 
         final JpaNetworkServer networkServer = new JpaNetworkServer();
-
-        final String serverFile = testFile;
-
-        Logger.getLogger(FileTransferTest.class.getName()).info("Starting Server");
-
-        StartServerThread startServerThread = new StartServerThread(networkServer, serverFile, port,
-                EngineFactory.EMPTY_PASSWORD);
+        final StartServerThread startServerThread = new StartServerThread(networkServer, testFile, port,
+                EngineFactory.EMPTY_PASSWORD, serverConfig);
 
         startServerThread.start();
 
@@ -207,7 +189,8 @@ class FileTransferTest {
 
         try {
             Engine e = EngineFactory.bootClientEngine(EngineFactory.LOCALHOST, port, EngineFactory.EMPTY_PASSWORD,
-                    EngineFactory.DEFAULT);
+                    EngineFactory.DEFAULT, clientContext);
+            assertNotNull(e);
 
             Account account = new Account(AccountType.CASH, e.getDefaultCurrency());
             account.setName("test");
@@ -232,11 +215,11 @@ class FileTransferTest {
 
             // Test that move is working
             Path moveFile = Files.createTempFile("jgnash", "test");
-            
+
             try (final BufferedWriter bw = Files.newBufferedWriter(moveFile, Charset.defaultCharset())) {
-            	 bw.write("This is the temporary file content 3.");
+                bw.write("This is the temporary file content 3.");
             }
-                                 
+
             assertTrue(e.addAttachment(moveFile, false));
             assertFalse(Files.exists(moveFile));
 
@@ -246,10 +229,10 @@ class FileTransferTest {
             // Create a new temp file in the directory
             tempAttachment = Files.createTempFile(attachmentPath, "tempfile2-", ".txt");
             tempAttachment.toFile().deleteOnExit();
-            
+
             try (final BufferedWriter bw = Files.newBufferedWriter(tempAttachment, Charset.defaultCharset())) {
-            	 bw.write("This is the temporary file content 2.");
-            }         
+                bw.write("This is the temporary file content 2.");
+            }
 
             Future<Path> pathFuture = e.getAttachment(tempAttachment.getFileName().toString());
 
@@ -261,13 +244,15 @@ class FileTransferTest {
             // test attachment removal
             assertTrue(e.removeAttachment(moveFile.getFileName().toString()));
             assertFalse(Files.exists(moveFile));
-
-            EngineFactory.closeEngine(EngineFactory.DEFAULT);
-        } catch (Exception e) {
+        } catch (final Exception e) {
             Logger.getLogger(FileTransferTest.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
             fail();
+        } finally {
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+            networkServer.stopServer();
+            startServerThread.join(TimeUnit.SECONDS.toMillis(20));
         }
-
+        assertFalse(startServerThread.isAlive(), "server thread should stop");
     }
 
     private static class StartServerThread extends Thread {
@@ -276,19 +261,28 @@ class FileTransferTest {
         private final String serverFile;
         private final int port;
         private final char[] password;
+        private final RemoteSecurityConfig securityConfig;
 
         final AtomicBoolean running = new AtomicBoolean(false);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
 
-        StartServerThread(JpaNetworkServer networkServer, String serverFile, int port, char[] password) {
+        StartServerThread(JpaNetworkServer networkServer, String serverFile, int port, char[] password,
+                          RemoteSecurityConfig securityConfig) {
             this.networkServer = networkServer;
             this.serverFile = serverFile;
             this.port = port;
             this.password = password;
+            this.securityConfig = securityConfig;
+            setDaemon(true);
         }
 
         @Override
         public void run() {
-            networkServer.startServer(serverFile, port, password, () -> running.set(true));
+            try {
+                networkServer.startServer(serverFile, port, password, securityConfig, () -> running.set(true));
+            } catch (final Throwable t) {
+                failure.set(t);
+            }
         }
     }
 }

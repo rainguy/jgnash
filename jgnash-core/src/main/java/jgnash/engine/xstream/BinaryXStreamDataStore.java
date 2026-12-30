@@ -29,6 +29,7 @@ import jgnash.engine.Config;
 import jgnash.engine.DataStore;
 import jgnash.engine.DataStoreType;
 import jgnash.engine.Engine;
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.engine.StoredObject;
 import jgnash.engine.attachment.LocalAttachmentManager;
 import jgnash.engine.concurrent.LocalLockManager;
@@ -125,11 +126,12 @@ public class BinaryXStreamDataStore implements DataStore {
     /**
      * XMLDataStore will throw an exception if called.
      *
-     * @see jgnash.engine.DataStore#getClientEngine(String, int, char[], String)
+     * @see jgnash.engine.DataStore#getClientEngine(String, int, char[], String, RemoteSecurityContext)
      * @throws UnsupportedOperationException thrown if an attempt is made to use as a remote data store
      */
     @Override
-    public Engine getClientEngine(final String host, final int port, final char[] password, final String engineName) {
+    public Engine getClientEngine(final String host, final int port, final char[] password, final String engineName,
+                                  final RemoteSecurityContext security) {
         throw new UnsupportedOperationException("Client / Server operation not supported for this type.");
     }
 

@@ -24,6 +24,7 @@ import java.nio.file.Paths;
 import java.util.Collection;
 import java.util.function.DoubleConsumer;
 
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.util.NotNull;
 
 /**
@@ -45,9 +46,11 @@ public interface DataStore {
      * @param port connection port
      * @param password user password
      * @param engineName unique name to give the engine instance
+     * @param security configured client remote security context
      * @return Engine instance if a successful connection is made
      */
-    Engine getClientEngine(final String host, final int port, final char[] password, final String engineName);
+    Engine getClientEngine(final String host, final int port, final char[] password, final String engineName,
+                           final RemoteSecurityContext security);
 
     /**
      * Create an engine instance that uses a file.

@@ -1,0 +1,218 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.remote;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import javax.net.ssl.SSLSocket;
+import jgnash.net.ConnectionFactory;
+
+/**
+ * Loopback-only local JDBC tunnel. Every local connection dials the remote TLS 1.3
+ * mutual-auth JDBC gateway with the configured client identity.
+ */
+public final class RemoteJdbcClientTunnel {
+
+    private static final Logger logger = Logger.getLogger(RemoteJdbcClientTunnel.class.getName());
+    private static final String LOOPBACK = "127.0.0.1";
+
+    private final String gatewayHost;
+    private final int gatewayPort;
+    private final RemoteSecurityContext security;
+    private final RemoteLimits limits;
+    private final Set<Socket> activeLocalSockets = new HashSet<>();
+    private final Set<Socket> activeRemoteSockets = new HashSet<>();
+
+    private ServerSocket serverSocket;
+    private volatile boolean closed;
+    private int localPort;
+    private InetAddress boundAddress;
+
+    public RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
+                                  final RemoteSecurityContext security) {
+        this.gatewayHost = gatewayHost;
+        this.gatewayPort = gatewayPort;
+        this.security = security;
+        this.limits = security.limits();
+    }
+
+    public synchronized void start() throws IOException {
+        if (serverSocket != null) {
+            return;
+        }
+        final InetAddress loopback = InetAddress.getByName(LOOPBACK);
+        final ServerSocket socket = new ServerSocket();
+        socket.setReuseAddress(false);
+        socket.bind(new InetSocketAddress(loopback, 0), 50);
+        serverSocket = socket;
+        localPort = socket.getLocalPort();
+        boundAddress = loopback;
+        closed = false;
+        Thread.ofVirtual().name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
+    }
+
+    public int getLocalPort() {
+        return localPort;
+    }
+
+    public InetAddress getBindAddress() {
+        return boundAddress;
+    }
+
+    private void acceptLoop() {
+        while (!closed) {
+            final Socket localSocket;
+            try {
+                localSocket = serverSocket.accept();
+            } catch (final SocketException e) {
+                break;
+            } catch (final IOException e) {
+                if (!closed) {
+                    logger.log(Level.FINE, "JDBC tunnel accept failed", e);
+                }
+                break;
+            }
+            if (!registerLocal(localSocket)) {
+                closeQuietly(localSocket);
+                continue;
+            }
+            Thread.ofVirtual().name("jGnash JDBC Tunnel Connection").start(() -> handle(localSocket));
+        }
+    }
+
+    private synchronized boolean registerLocal(final Socket socket) {
+        final int maxLocalConnections = Math.min(limits.maxConnectionsPerChannel(), limits.maxConnectionsPerIp());
+        if (closed || activeLocalSockets.size() >= maxLocalConnections) {
+            return false;
+        }
+        activeLocalSockets.add(socket);
+        return true;
+    }
+
+    private synchronized void unregisterLocal(final Socket socket) {
+        activeLocalSockets.remove(socket);
+    }
+
+    private synchronized void registerRemote(final Socket socket) {
+        if (closed) {
+            closeQuietly(socket);
+        } else {
+            activeRemoteSockets.add(socket);
+        }
+    }
+
+    private synchronized void unregisterRemote(final Socket socket) {
+        activeRemoteSockets.remove(socket);
+    }
+
+    private void handle(final Socket localSocket) {
+        SSLSocket remoteSocket = null;
+        try {
+            localSocket.setTcpNoDelay(true);
+            localSocket.setKeepAlive(true);
+            remoteSocket = RemoteTlsSupport.openClientSocket(security.sslContext(), gatewayHost, gatewayPort,
+                    ConnectionFactory.getConnectionTimeout() * 1000, limits.handshakeTimeoutMillis());
+            remoteSocket.setSoTimeout(0);
+            registerRemote(remoteSocket);
+            final SSLSocket secureSocket = remoteSocket;
+            final CountDownLatch relayDone = new CountDownLatch(2);
+            Thread.ofVirtual().name("jGnash JDBC Tunnel Up").start(() ->
+                    relay(localSocket, secureSocket, relayDone));
+            Thread.ofVirtual().name("jGnash JDBC Tunnel Down").start(() ->
+                    relay(secureSocket, localSocket, relayDone));
+            relayDone.await();
+        } catch (final Exception e) {
+            if (!closed) {
+                logger.log(Level.FINE, "JDBC tunnel connection failed: " + e.getClass().getSimpleName());
+            }
+            closeQuietly(remoteSocket);
+            closeQuietly(localSocket);
+        } finally {
+            unregisterLocal(localSocket);
+            if (remoteSocket != null) {
+                unregisterRemote(remoteSocket);
+            }
+        }
+    }
+
+    private static void relay(final Socket source, final Socket target, final CountDownLatch done) {
+        try {
+            final InputStream inputStream = source.getInputStream();
+            final OutputStream outputStream = target.getOutputStream();
+            final byte[] buffer = new byte[16 * 1024];
+            int read;
+            while ((read = inputStream.read(buffer)) >= 0) {
+                if (read > 0) {
+                    outputStream.write(buffer, 0, read);
+                    outputStream.flush();
+                }
+            }
+        } catch (final IOException ignored) {
+            // connection closed
+        } finally {
+            closeQuietly(source);
+            closeQuietly(target);
+            done.countDown();
+        }
+    }
+
+    public void close() {
+        final List<Socket> sockets;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            sockets = new ArrayList<>(activeLocalSockets);
+            sockets.addAll(activeRemoteSockets);
+            activeLocalSockets.clear();
+            activeRemoteSockets.clear();
+            if (serverSocket != null) {
+                closeQuietly(serverSocket);
+                serverSocket = null;
+            }
+        }
+        for (final Socket socket : sockets) {
+            closeQuietly(socket);
+        }
+    }
+
+    private static void closeQuietly(final java.io.Closeable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (final IOException ignored) {
+                // ignore
+            }
+        }
+    }
+}

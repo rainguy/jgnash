@@ -17,29 +17,14 @@
  */
 package jgnash.engine.message;
 
-import io.netty.bootstrap.Bootstrap;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandler;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
-import io.netty.channel.ChannelPipeline;
-import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioSocketChannel;
-import io.netty.handler.codec.DelimiterBasedFrameDecoder;
-import io.netty.handler.codec.Delimiters;
-import io.netty.handler.codec.string.StringDecoder;
-import io.netty.handler.codec.string.StringEncoder;
-import io.netty.util.CharsetUtil;
-import io.netty.util.ReferenceCountUtil;
-
 import java.io.CharArrayWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -52,53 +37,66 @@ import jgnash.engine.EngineFactory;
 import jgnash.engine.ExchangeRate;
 import jgnash.engine.Transaction;
 import jgnash.engine.budget.Budget;
-import jgnash.engine.jpa.JpaNetworkServer;
 import jgnash.engine.recurring.Reminder;
-import jgnash.net.ConnectionFactory;
-import jgnash.util.EncryptionManager;
+import jgnash.engine.remote.RemoteChannel;
+import jgnash.engine.remote.RemoteClientConnection;
+import jgnash.engine.remote.RemoteClientDelegate;
+import jgnash.engine.remote.RemoteFrame;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteMessageXmlValidator;
+import jgnash.engine.remote.RemoteOpcodes;
+import jgnash.engine.remote.RemoteProtocol;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
+import jgnash.engine.remote.RemoteSession;
+import jgnash.util.DefaultDaemonThreadFactory;
 
 import com.thoughtworks.xstream.XStream;
 import com.thoughtworks.xstream.io.xml.CompactWriter;
-import jgnash.util.LogUtil;
 
 /**
- * Message bus client for remote connections.
+ * Secure message bus client for remote connections.
  *
  * @author Craig Cavanaugh
  */
 class MessageBusClient {
-    private final String host;
-
-    private final int port;
 
     private static final Logger logger = Logger.getLogger(MessageBusClient.class.getName());
 
-    private final XStream xstream;
+    private static final int SESSION_ID_PREFIX_BYTES = RemoteProtocol.TOKEN_HEX_LENGTH + 1;
 
-    private String dataBasePath;
-
-    private DataStoreType dataBaseType;
-
-    private EncryptionManager encryptionManager = null;
-
-    private NioEventLoopGroup eventLoopGroup;
-
-    private Channel channel;
-
+    private final String host;
+    private final int port;
     private final String name;
+    private final RemoteSecurityContext security;
+    private final RemoteLimits limits;
+    private final XStream xstream;
+    private final ExecutorService executorService =
+            Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("MessageBus Client"));
 
-    private final ReentrantLock channelLock = new ReentrantLock();
+    private final CountDownLatch metadataLatch = new CountDownLatch(1);
+    private final CountDownLatch shutdownAck = new CountDownLatch(1);
+
+    private volatile RemoteClientConnection connection;
+    private volatile String dataBasePath;
+    private volatile DataStoreType dataBaseType;
+    private volatile String ownSessionId;
+    private volatile boolean closed;
+    private volatile boolean shutdownOk;
 
     static {
         logger.setLevel(Level.INFO);
     }
 
-    MessageBusClient(final String host, final int port, final String name) {
+    MessageBusClient(final String host, final int port, final String name,
+                     final RemoteSecurityContext security) {
         this.host = host;
         this.port = port;
         this.name = name;
-
-        xstream = XStreamFactory.getInstance();
+        this.security = Objects.requireNonNull(security, "security");
+        this.limits = security.limits();
+        this.xstream = XStreamFactory.getInstance();
     }
 
     String getDataBasePath() {
@@ -109,181 +107,196 @@ class MessageBusClient {
         return dataBaseType;
     }
 
-    private static int getConnectionTimeout() {
-        return ConnectionFactory.getConnectionTimeout();
-    }
-
-    boolean connectToServer(final char[] password) {
-        boolean result = false;
-
-        // If a password has been specified, create an EncryptionManager
-        if (password != null && password.length > 0) {
-            encryptionManager = new EncryptionManager(password);
-        }
-
-        eventLoopGroup = new NioEventLoopGroup();
-
-        final Bootstrap bootstrap = new Bootstrap();
-
-        bootstrap.group(eventLoopGroup)
-                .channel(NioSocketChannel.class)
-                .handler(new MessageBusClientInitializer())
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, getConnectionTimeout() * 1000)
-                .option(ChannelOption.SO_KEEPALIVE, true);
-
-        channelLock.lock();
-
+    boolean awaitMetadata(final long timeoutMillis) {
         try {
-            // Start the connection attempt.
-            channel = bootstrap.connect(host, port).sync().channel();
-
-            result = true;
-            logger.info("Connected to remote message server");
+            metadataLatch.await(timeoutMillis, TimeUnit.MILLISECONDS);
         } catch (final InterruptedException e) {
-            logger.log(Level.SEVERE, "Failed to connect to remote message bus", e);
-            disconnectFromServer();
-        } finally {
-            channelLock.unlock();
+            Thread.currentThread().interrupt();
+            return false;
         }
-
-        return result;
+        return !closed && dataBasePath != null && dataBaseType != null;
     }
 
-    private class MessageBusClientInitializer extends ChannelInitializer<SocketChannel> {
-
-        @Override
-        public void initChannel(final SocketChannel ch) {
-            ChannelPipeline pipeline = ch.pipeline();
-
-            // Add the text line codec combination first,
-            pipeline.addLast("framer", new DelimiterBasedFrameDecoder(8192, true, Delimiters.lineDelimiter()));
-            pipeline.addLast("decoder", new StringDecoder(CharsetUtil.UTF_8));
-            pipeline.addLast("encoder", new StringEncoder(CharsetUtil.UTF_8));
-
-            // and then business logic.
-            pipeline.addLast("handler", new MessageBusClientHandler());
+    boolean connectToServer() {
+        if (security.role() != RemoteSecurityConfig.Role.CLIENT) {
+            logger.severe("Message bus client requires a client security context");
+            return false;
         }
-    }
-
-    /**
-     * Handles a client-side channel.
-     */
-    @ChannelHandler.Sharable
-    private class MessageBusClientHandler extends ChannelInboundHandlerAdapter {
-
-        private final ExecutorService executorService = Executors.newSingleThreadExecutor();
-
-        private String decrypt(final Object object) {
-            String plainMessage;
-
-            if (encryptionManager != null) {
-                plainMessage = encryptionManager.decrypt(object.toString());
-            } else {
-                plainMessage = object.toString();
-            }
-
-            return plainMessage;
+        final RemoteClientConnection newConnection = new RemoteClientConnection(security, host, port,
+                RemoteChannel.BUS, new MessageBusClientDelegate());
+        if (newConnection.connect()) {
+            connection = newConnection;
+            logger.info("Securely connected to remote message server");
+            return true;
         }
-
-        @Override
-        public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
-
-            try {
-                final String plainMessage = decrypt(msg);
-
-                logger.log(Level.FINE, "messageReceived: {0}", plainMessage);
-
-                if (plainMessage.startsWith("<Message")) {
-                    executorService.submit(() -> {
-                        final Message message = (Message) xstream.fromXML(plainMessage);
-
-                        final Engine engine = EngineFactory.getEngine(name);
-                        Objects.requireNonNull(engine);
-
-                        // ignore our own messages
-                        if (!engine.getUuid().equals(message.getSource())) {
-                            processRemoteMessage(message);
-                        }
-                    });
-                } else if (plainMessage.startsWith(MessageBusServer.PATH_PREFIX)) {
-                    dataBasePath = plainMessage.substring(MessageBusServer.PATH_PREFIX.length());
-                    logger.log(Level.FINE, "Remote data path is: {0}", dataBasePath);
-                } else if (plainMessage.startsWith(MessageBusServer.DATA_STORE_TYPE_PREFIX)) {
-                    dataBaseType = DataStoreType.valueOf(plainMessage.substring(MessageBusServer.DATA_STORE_TYPE_PREFIX.length()));
-                    logger.log(Level.FINE, "Remote dataBaseType type is: {0}", dataBaseType.name());
-                } else if (plainMessage.startsWith(EncryptionManager.DECRYPTION_ERROR_TAG)) {    // decryption has failed, shut down the engine
-                    logger.log(Level.SEVERE, "Unable to decrypt the remote message");
-                } else if (plainMessage.startsWith(JpaNetworkServer.STOP_SERVER_MESSAGE)) {
-                    logger.info("Server is shutting down");
-                    EngineFactory.closeEngine(name);
-                } else {
-                    logger.log(Level.SEVERE, "Unknown message: {0}", plainMessage);
-                }
-            } finally {
-                ReferenceCountUtil.release(msg);
-            }
-        }
-
-        @Override
-        public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) throws Exception {
-            super.exceptionCaught(ctx, cause);
-            logger.log(Level.WARNING, "Unexpected exception from downstream.", cause);
-            ctx.close();
-        }
+        newConnection.close();
+        return false;
     }
 
     void disconnectFromServer() {
+        final RemoteClientConnection current = connection;
+        connection = null;
+        if (current != null) {
+            current.close();
+        }
+        executorService.shutdownNow();
+        closed = true;
+        metadataLatch.countDown();
+        shutdownAck.countDown();
+    }
 
-        channelLock.lock();
+    private void signalMetadata() {
+        if (dataBasePath != null && dataBaseType != null) {
+            metadataLatch.countDown();
+        }
+    }
 
+    boolean requestShutdown(final long timeoutMillis) {
+        final RemoteClientConnection current = connection;
+        if (current == null || !current.isConnected()) {
+            return false;
+        }
         try {
-            if (channel != null) {  // null from a prior failed connection
-                channel.close().sync();
-            }
+            current.send(RemoteOpcodes.BUS_SHUTDOWN, new byte[0]);
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.WARNING, "Unable to send authenticated shutdown request: " + e.getMessage());
+            return false;
+        }
+        try {
+            final boolean signalled = shutdownAck.await(timeoutMillis, TimeUnit.MILLISECONDS);
+            return signalled && shutdownOk;
         } catch (final InterruptedException e) {
-            LogUtil.logSevere(MessageBusClient.class, e);
-        } finally {
-            channelLock.unlock();
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    void sendRemoteMessage(final Message message) {
+        final CharArrayWriter writer = new CharArrayWriter();
+        xstream.marshal(message, new CompactWriter(writer));
+        final String xml = writer.toString();
+        if (xml.getBytes(StandardCharsets.UTF_8).length + SESSION_ID_PREFIX_BYTES > limits.maxMessageBytes()) {
+            logger.warning("Remote message exceeds the configured maximum size and was not sent");
+            return;
+        }
+        final RemoteClientConnection current = connection;
+        if (current == null || !current.isConnected()) {
+            logger.fine("Remote message bus connection is not open");
+            return;
+        }
+        try {
+            current.send(RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8(xml));
+            logger.log(Level.FINE, "sent: {0}", xml);
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.WARNING, "Unable to send remote message: " + e.getMessage());
+        }
+    }
+
+    private void shutdownLocalEngine() {
+        logger.info("Server is shutting down; closing the remote engine");
+        EngineFactory.closeEngine(name);
+    }
+
+    private void processRemoteXml(final String xml) {
+        try {
+            RemoteMessageXmlValidator.validateMessageXml(xml);
+            final Message message = (Message) xstream.fromXML(xml);
+            if (message == null) {
+                logger.warning("Remote message XML did not contain a message");
+                return;
+            }
+            final Engine engine = EngineFactory.getEngine(name);
+            if (engine == null) {
+                logger.fine("No engine is open for remote message refresh");
+                return;
+            }
+            processRemoteMessage(message, engine);
+        } catch (final RemoteSecurityException e) {
+            logger.warning("Rejected malformed remote message XML");
+        } catch (final RuntimeException e) {
+            logger.log(Level.WARNING, "Unable to process remote message XML: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private final class MessageBusClientDelegate implements RemoteClientDelegate {
+
+        @Override
+        public void onConnected(final RemoteSession session) {
+            ownSessionId = session.getSessionId();
         }
 
-        eventLoopGroup.shutdownGracefully();
-
-        channel = null;
-        eventLoopGroup = null;
-    }
-
-    synchronized void sendRemoteMessage(final Message message) {
-        CharArrayWriter writer = new CharArrayWriter();
-        xstream.marshal(message, new CompactWriter(writer));
-
-        sendRemoteMessage(writer.toString());
-
-        logger.log(Level.FINE, "sent: {0}", writer);
-    }
-
-    void sendRemoteShutdownRequest() {
-        sendRemoteMessage(JpaNetworkServer.STOP_SERVER_MESSAGE);
-    }
-
-    private void sendRemoteMessage(final String message) {
-        channelLock.lock();
-
-        try {
-            if (encryptionManager != null) {
-                channel.writeAndFlush(encryptionManager.encrypt(message) + MessageBusServer.EOL_DELIMITER).sync();
-            } else {
-                channel.writeAndFlush(message + MessageBusServer.EOL_DELIMITER).sync();
+        @Override
+        public void onFrame(final RemoteSession session, final RemoteFrame frame) {
+            try {
+                if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
+                    return;
+                }
+                switch (frame.opcode()) {
+                    case RemoteOpcodes.BUS_DATABASE -> {
+                        dataBasePath = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+                        logger.log(Level.FINE, "Remote data path is: {0}", dataBasePath);
+                        signalMetadata();
+                    }
+                    case RemoteOpcodes.BUS_TYPE -> {
+                        final String typeName = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+                        try {
+                            dataBaseType = DataStoreType.valueOf(typeName);
+                        } catch (final IllegalArgumentException e) {
+                            throw new RemoteSecurityException("Unknown remote data store type");
+                        }
+                        logger.log(Level.FINE, "Remote data store type is: {0}", dataBaseType.name());
+                        signalMetadata();
+                    }
+                    case RemoteOpcodes.BUS_MESSAGE -> handleMessage(frame);
+                    case RemoteOpcodes.BUS_SHUTTING_DOWN -> {
+                        if (frame.payload().length != 0) {
+                            throw new RemoteSecurityException("Malformed shutdown broadcast");
+                        }
+                        logger.info("Remote server is shutting down");
+                        Thread.ofVirtual().name("jGnash Remote Shutdown Close").start(
+                                MessageBusClient.this::shutdownLocalEngine);
+                    }
+                    case RemoteOpcodes.BUS_SHUTDOWN_ACK -> {
+                        final String response = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+                        if (!"OK".equals(response) && !"DENIED".equals(response)) {
+                            throw new RemoteSecurityException("Invalid shutdown acknowledgement");
+                        }
+                        shutdownOk = "OK".equals(response);
+                        shutdownAck.countDown();
+                    }
+                    default -> throw new RemoteSecurityException("Unsupported message bus opcode");
+                }
+            } catch (final RemoteSecurityException e) {
+                session.failProtocol(e.getMessage());
+            } catch (final RuntimeException e) {
+                session.failProtocol("Malformed message bus frame");
             }
-        } catch (final InterruptedException e) {
-            logger.log(Level.SEVERE, e.getLocalizedMessage(), e);
-        } catch (final NullPointerException e) {
-            if (channel == null) {
-                logger.info("Channel was null");
-            }
+        }
 
-            logger.log(Level.INFO, "Tried to send message: {0} through a null channel", message);
-        } finally {
-            channelLock.unlock();
+        private void handleMessage(final RemoteFrame frame) throws RemoteSecurityException {
+            final String payload = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+            final int separator = payload.indexOf(' ');
+            if (separator <= 0 || separator == payload.length() - 1) {
+                throw new RemoteSecurityException("Malformed message bus broadcast");
+            }
+            final String originSessionId = payload.substring(0, separator);
+            RemoteProtocol.validateSessionId(originSessionId);
+            final String xml = payload.substring(separator + 1);
+            if (originSessionId.equals(ownSessionId)) {
+                return; // never re-apply our own message, regardless of Message.source
+            }
+            try {
+                executorService.execute(() -> processRemoteXml(xml));
+            } catch (final RejectedExecutionException ignored) {
+                // client is closing
+            }
+        }
+
+        @Override
+        public void onClosed(final RemoteSession session) {
+            closed = true;
+            metadataLatch.countDown();
+            shutdownAck.countDown();
         }
     }
 
@@ -293,11 +306,8 @@ class MessageBusClient {
      *
      * @param message Message to process and send
      */
-    private void processRemoteMessage(final Message message) {
+    private void processRemoteMessage(final Message message, final Engine engine) {
         logger.fine("processing a remote message");
-
-        final Engine engine = EngineFactory.getEngine(name);
-        Objects.requireNonNull(engine);
 
         if (message.getChannel() == MessageChannel.ACCOUNT) {
             final Account account = message.getObject(MessageProperty.ACCOUNT);
@@ -378,7 +388,6 @@ class MessageBusClient {
                     break;
                 default:
                     break;
-
             }
         }
 

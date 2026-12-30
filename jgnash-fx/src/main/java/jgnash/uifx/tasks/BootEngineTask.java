@@ -7,7 +7,10 @@ import java.util.logging.Logger;
 
 import javafx.concurrent.Task;
 
+import jgnash.engine.EngineException;
 import jgnash.engine.EngineFactory;
+import jgnash.engine.remote.RemoteSecurityConfigLoader;
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.resource.util.ResourceUtils;
 import jgnash.uifx.StaticUIMethods;
 import jgnash.uifx.util.JavaFXUtils;
@@ -42,8 +45,10 @@ public class BootEngineTask extends Task<String> {
     public static void openLast() {
         final BootEngineTask bootTask;
 
-        // must be a remote connection without use of a password
-        if (EngineFactory.getLastRemote() && !EngineFactory.usedPassword()) {
+        // must be a remote connection without use of a password and with a configured client security context
+        final boolean secureRemoteAvailable = RemoteSecurityContext.getApplicationClientConfig() != null
+                || RemoteSecurityConfigLoader.defaultClientConfigPath().isPresent();
+        if (EngineFactory.getLastRemote() && !EngineFactory.usedPassword() && secureRemoteAvailable) {
             bootTask = new BootEngineTask(null, EngineFactory.EMPTY_PASSWORD, true,
                     EngineFactory.getLastHost(), EngineFactory.getLastPort());
         } else {
@@ -84,6 +89,9 @@ public class BootEngineTask extends Task<String> {
         if (remote) {
             try {
                 EngineFactory.bootClientEngine(serverName, port, password, EngineFactory.DEFAULT);
+                if (EngineFactory.getEngine(EngineFactory.DEFAULT) == null) {
+                    throw new EngineException("Unable to establish a secure connection to the remote server");
+                }
             } catch (final Exception exception) {
                 JavaFXUtils.runLater(() -> StaticUIMethods.displayException(exception));
             }

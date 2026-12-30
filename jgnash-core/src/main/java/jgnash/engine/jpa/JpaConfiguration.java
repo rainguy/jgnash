@@ -121,10 +121,13 @@ class JpaConfiguration {
     }
 
     /**
-     * Generates and a JPA properties to connect to a remote database.
+     * Generates JPA properties to connect to a remote database through a secure JDBC
+     * gateway (normally the loopback-only local tunnel, or the internal loopback backend
+     * from the server-side engine). The database is reached through the fixed public alias
+     * {@code jgnash}; the configured database path is never exposed to clients.
      *
      * @param dataStoreType DataStoreType type
-     * @param fileName remote file to connect to, ignored for HSQL_DATABASE connections
+     * @param fileName remote file name (unused; the gateway backend resolves the fixed alias)
      * @param host remote host
      * @param port remote port
      * @param password database password
@@ -142,23 +145,12 @@ class JpaConfiguration {
         switch (dataStoreType) {
             case H2_DATABASE:
             case H2MV_DATABASE:
-                urlBuilder.append("jdbc:h2");
-
-                /*boolean useSSL = Boolean.parseBoolean(properties.getProperty(EncryptionManager.ENCRYPTION_FLAG));
-                if (useSSL) {
-                    urlBuilder.append(":ssl://");
-                } else {
-                    urlBuilder.append(":tcp://");
-                }*/
-
-                urlBuilder.append(":tcp://");
-
-                urlBuilder.append(host).append(":").append(port).append("/");
-                urlBuilder.append(FileUtils.stripFileExtension(fileName));
+                urlBuilder.append("jdbc:h2:tcp://");
+                urlBuilder.append(host).append(":").append(port).append("/").append(UNIT_NAME);
                 break;
             case HSQL_DATABASE:
                 urlBuilder.append("jdbc:hsqldb:hsql://");
-                urlBuilder.append(host).append(":").append(port).append("/jgnash"); // needs a public alias
+                urlBuilder.append(host).append(":").append(port).append("/").append(UNIT_NAME);
                 break;
             default:
                 throw new RuntimeException(UNKNOWN_DATABASE_TYPE);
@@ -169,6 +161,20 @@ class JpaConfiguration {
         properties.setProperty(JAVAX_PERSISTENCE_JDBC_URL, urlBuilder.toString());
 
         return properties;
+    }
+
+    /**
+     * Generates JPA properties for the server-side engine's direct connection to the
+     * internal loopback-only database backend.
+     *
+     * @param dataStoreType DataStoreType type
+     * @param backendPort loopback-only internal backend port
+     * @param password database password
+     * @return JPA properties
+     */
+    static Properties getInternalProperties(final DataStoreType dataStoreType, final int backendPort,
+                                            final char[] password) {
+        return getClientProperties(dataStoreType, UNIT_NAME, "127.0.0.1", backendPort, password);
     }
 
 }

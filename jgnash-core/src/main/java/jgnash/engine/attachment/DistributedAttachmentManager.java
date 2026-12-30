@@ -1,182 +1,222 @@
-/*
- * jGnash, a personal finance application
- * Copyright (C) 2001-2020 Craig Cavanaugh
- *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
- *
- *  You should have received a copy of the GNU General Public License
- *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
 package jgnash.engine.attachment;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.time.Duration;
-import java.time.LocalDateTime;
 import java.util.EnumSet;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-
-import jgnash.util.FileUtils;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.resource.util.OS;
 
 /**
- * Attachment handler for a remote database.
- *
- * @author Craig Cavanaugh
+ * Secure attachment handler for a remote database.
  */
 public class DistributedAttachmentManager implements AttachmentManager {
 
+    private static final Logger logger = Logger.getLogger(DistributedAttachmentManager.class.getName());
     private static final String TEMP_ATTACHMENT_PATH = "jGnashTemp-";
-
-    private static final int TRANSFER_TIMEOUT = 5000;
 
     private final ExecutorService executorService = Executors.newCachedThreadPool();
 
     private final String host;
-
     private final int port;
+    private final RemoteSecurityContext security;
+    private final RemoteLimits limits;
 
-    /**
-     * Path to temporary attachment cache location.
-     */
     private Path tempAttachmentPath;
-
     private AttachmentTransferClient fileClient;
 
-    public DistributedAttachmentManager(final String host, final int port) {
+    public DistributedAttachmentManager(final String host, final int port,
+                                        final RemoteSecurityContext security) {
         this.host = host;
         this.port = port;
+        this.security = security;
+        this.limits = security.limits();
 
         try {
             if (!OS.isSystemWindows()) {
                 final EnumSet<PosixFilePermission> permissions = EnumSet.of(PosixFilePermission.OWNER_READ,
-                        PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE,
-                        PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE);
-
+                        PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
                 final FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(permissions);
-
                 tempAttachmentPath = Files.createTempDirectory(TEMP_ATTACHMENT_PATH, attr);
-            } else {    // windows cannot handle posix permissions
+                Files.setPosixFilePermissions(tempAttachmentPath, permissions);
+            } else {
                 tempAttachmentPath = Files.createTempDirectory(TEMP_ATTACHMENT_PATH);
             }
-
             fileClient = new AttachmentTransferClient(tempAttachmentPath);
         } catch (final IOException e) {
-            Logger.getLogger(DistributedAttachmentManager.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
+            logger.log(Level.SEVERE, "Unable to create secure attachment cache directory", e);
         }
     }
 
-    /**
-     * Add a file attachment.
-     * When moving a file, it must be copied and then deleted.  Moves can not be done atomically across file systems
-     * which is a high probability.
-     *
-     * @param path Path to the attachment to add
-     * @param copy true if only copying the file
-     * @return true if successful
-     * @throws IOException thrown if a network error occurs
-     */
     @Override
     public boolean addAttachment(final Path path, final boolean copy) throws IOException {
-
-        boolean result = false;
-
-        // Transfer the file to the remote location
-        final Future<Void> future = fileClient.sendFile(path);
-
-        // Determine the cache location the file needs to go to so it does not have to be requested
-        final Path newPath = Paths.get(tempAttachmentPath + FileUtils.SEPARATOR + path.getFileName());
-
-        if (future != null) {   // if null, path was not valid
-            try {
-                future.get();  // wait for the transfer to complete
-            } catch (final InterruptedException | ExecutionException e) {
-                Logger.getLogger(DistributedAttachmentManager.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
-            }
-
-            // Copy or move the file
-            if (copy) {
-                Files.copy(path, newPath, StandardCopyOption.REPLACE_EXISTING);
-            } else {
-                Files.copy(path, newPath, StandardCopyOption.REPLACE_EXISTING);
-                Files.delete(path);
-            }
-
-            result = true;
+        if (fileClient == null || tempAttachmentPath == null) {
+            throw new IOException("Attachment client is not initialized");
         }
+        if (path == null || Files.isSymbolicLink(path) || !Files.isRegularFile(path)) {
+            throw new IOException("Attachment source must be a regular file");
+        }
+        fileClient.upload(path);
+        cacheFileCopy(path);
+        if (!copy) {
+            Files.delete(path);
+        }
+        return true;
+    }
 
-        return result;
+    private void cacheFileCopy(final Path source) throws IOException {
+        final String name = source.getFileName().toString();
+        AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
+        final Path target = tempAttachmentPath.resolve(name).normalize();
+        if (!target.getParent().equals(tempAttachmentPath)) {
+            throw new IOException("Attachment cache target escapes the cache directory");
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            final BasicFileAttributes attributes = Files.readAttributes(target, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
+                throw new IOException("Attachment cache target is not a regular file");
+            }
+        }
+        final Path temp;
+        try {
+            final FileAttribute<?>[] attributes;
+            if (!OS.isSystemWindows()) {
+                attributes = new FileAttribute[]{PosixFilePermissions.asFileAttribute(
+                        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE))};
+            } else {
+                attributes = new FileAttribute[0];
+            }
+            temp = Files.createTempFile(tempAttachmentPath, ".cache-", ".tmp", attributes);
+        } catch (final IOException e) {
+            throw new IOException("Unable to create attachment cache temp file", e);
+        }
+        try {
+            try (InputStream inputStream = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(inputStream, temp, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            if (!OS.isSystemWindows()) {
+                Files.setPosixFilePermissions(target, EnumSet.of(PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE));
+            }
+        } catch (final IOException | RuntimeException e) {
+            Files.deleteIfExists(temp);
+            throw e instanceof IOException io ? io : new IOException("Unable to cache attachment", e);
+        }
     }
 
     @Override
     public boolean removeAttachment(final String attachment) {
-        fileClient.deleteFile(attachment);
-        return true;
+        if (fileClient == null) {
+            return false;
+        }
+        final boolean result = fileClient.deleteFile(attachment);
+        try {
+            if (tempAttachmentPath != null) {
+                final String name = Path.of(attachment).getFileName().toString();
+                AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
+                final Path cached = tempAttachmentPath.resolve(name).normalize();
+                if (cached.getParent().equals(tempAttachmentPath)
+                        && Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.isSymbolicLink(cached)) {
+                    Files.deleteIfExists(cached);
+                }
+            }
+        } catch (final IOException | RuntimeException ignored) {
+            // cache cleanup is best effort
+        }
+        return result;
     }
 
     @Override
     public Future<Path> getAttachment(final String attachment) {
-
         return executorService.submit(() -> {
-            Path path = Paths.get(tempAttachmentPath + FileUtils.SEPARATOR + Paths.get(attachment).getFileName());
-
-            if (Files.notExists(path)) {
-                fileClient.requestFile(Paths.get(attachment));  // Request the file and place in a a temp location
-
-                final LocalDateTime start = LocalDateTime.now();
-
-                while (Duration.between(start, LocalDateTime.now()).toMillis() < TRANSFER_TIMEOUT) {
-                    if (Files.exists(path)) {
-                        break;
-                    }
+            if (fileClient == null || tempAttachmentPath == null) {
+                return null;
+            }
+            final String name;
+            try {
+                name = Path.of(attachment).getFileName().toString();
+                AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
+            } catch (final IOException | RuntimeException e) {
+                return null;
+            }
+            if (!name.equals(attachment)) {
+                return null;
+            }
+            final Path cached = tempAttachmentPath.resolve(name).normalize();
+            if (!cached.getParent().equals(tempAttachmentPath)) {
+                return null;
+            }
+            if (Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(cached)) {
+                return cached;
+            }
+            try {
+                final Path downloaded = fileClient.download(name)
+                        .get(limits.attachmentTransferTimeoutMillis() + 5000L, TimeUnit.MILLISECONDS);
+                if (downloaded != null && Files.isRegularFile(downloaded, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.isSymbolicLink(downloaded)) {
+                    return downloaded;
                 }
+                return null;
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (final ExecutionException | TimeoutException e) {
+                logger.log(Level.FINE, "Attachment download failed: " + e.getClass().getSimpleName());
+                return null;
             }
-
-            if (Files.notExists(path)) {
-                path = null;
-            }
-
-            return path;
         });
     }
 
-    public boolean connectToServer(final char[] password) {
-        return fileClient.connectToServer(host, port, password);
+    public boolean connectToServer() {
+        if (fileClient == null) {
+            return false;
+        }
+        return fileClient.connectToServer(host, port, security);
     }
 
     public void disconnectFromServer() {
-        fileClient.disconnectFromServer();
-
-        // Cleanup before exit
-        try (final DirectoryStream<Path> ds = Files.newDirectoryStream(tempAttachmentPath)) {
-            for (final Path p : ds) {
-                Files.delete(p);
+        if (fileClient != null) {
+            fileClient.disconnectFromServer();
+            fileClient = null;
+        }
+        executorService.shutdownNow();
+        if (tempAttachmentPath != null) {
+            try (final DirectoryStream<Path> stream = Files.newDirectoryStream(tempAttachmentPath)) {
+                for (final Path path : stream) {
+                    if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                        Files.deleteIfExists(path);
+                    }
+                }
+            } catch (final IOException e) {
+                logger.log(Level.FINE, "Unable to clean attachment cache", e);
             }
-
-            Files.delete(tempAttachmentPath);
-        } catch (final IOException e) {
-            Logger.getLogger(DistributedAttachmentManager.class.getName()).log(Level.SEVERE, e.getLocalizedMessage(), e);
+            try {
+                Files.deleteIfExists(tempAttachmentPath);
+            } catch (final IOException e) {
+                logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
+            }
+            tempAttachmentPath = null;
         }
     }
 }

@@ -8,56 +8,45 @@
  * (at your option) any later version.
  *
  *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 package jgnash.engine.concurrent;
 
-import io.netty.bootstrap.Bootstrap;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandler;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
-import io.netty.channel.ChannelPipeline;
-import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioSocketChannel;
-import io.netty.handler.codec.DelimiterBasedFrameDecoder;
-import io.netty.handler.codec.Delimiters;
-import io.netty.handler.codec.string.StringDecoder;
-import io.netty.handler.codec.string.StringEncoder;
-import io.netty.util.CharsetUtil;
-import io.netty.util.ReferenceCountUtil;
-
-import java.text.MessageFormat;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-import jgnash.net.ConnectionFactory;
-import jgnash.util.EncryptionManager;
+import jgnash.engine.remote.RemoteChannel;
+import jgnash.engine.remote.RemoteClientConnection;
+import jgnash.engine.remote.RemoteClientDelegate;
+import jgnash.engine.remote.RemoteFrame;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteOpcodes;
+import jgnash.engine.remote.RemoteProtocol;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
+import jgnash.engine.remote.RemoteSession;
 import jgnash.util.NotNull;
 
 /**
- * Lock manager for distributed engine instances.
+ * Secure lock manager for distributed engine instances.
+ *
+ * <p>Requests are bound to the authenticated TLS session; lock ownership includes the
+ * server-assigned session id and the client thread id.
  *
  * @author Craig Cavanaugh
  */
@@ -66,271 +55,170 @@ public class DistributedLockManager implements LockManager {
     private static final Logger logger = Logger.getLogger(DistributedLockManager.class.getName());
 
     private final Map<String, DistributedReadWriteLock> lockMap = new ConcurrentHashMap<>();
-
-    private final Map<String, CountDownLatch> latchMap = new HashMap<>();
-
-    private final Lock latchLock = new ReentrantLock();
-
-    /**
-     * lock_action, lock_id, thread_id, lock_type.
-     */
-    private static final String PATTERN = "{0},{1},{2},{3}";
-
-    static final String UUID_PREFIX = "UUID:";
-
-    private NioEventLoopGroup eventLoopGroup;
-
-    private final int port;
+    private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
+    private final AtomicLong requestCounter = new AtomicLong();
 
     private final String host;
+    private final int port;
+    private final RemoteSecurityContext security;
+    private final RemoteLimits limits;
+    private volatile RemoteClientConnection connection;
 
-    private Channel channel;
-
-    private static final String EOL_DELIMITER = "\r\n";
-
-    private final ExecutorService executorService = Executors.newCachedThreadPool(new LockManagerThreadFactory());
-
-    private EncryptionManager encryptionManager = null;
-
-    /**
-     * Unique id to differentiate remote threads.
-     */
-    private static final String uuid = UUID.randomUUID().toString();
-
-    static {
-        logger.setLevel(Level.INFO);
-    }
-
-    public DistributedLockManager(final String host, final int port) {
-        this.host = host;
+    public DistributedLockManager(final String host, final int port, final RemoteSecurityContext security) {
+        this.host = Objects.requireNonNull(host, "host");
         this.port = port;
-    }
-
-    private String encrypt(final String message) {
-        if (encryptionManager != null) {
-            return encryptionManager.encrypt(message);
-        }
-        return message;
+        this.security = Objects.requireNonNull(security, "security");
+        this.limits = security.limits();
     }
 
     /**
-     * Starts the connection with the lock server.
+     * Starts the secure connection with the lock server.
      *
-     * @param password connection password
      * @return {@code true} if successful
      */
-    public boolean connectToServer(final char[] password) {
-        boolean result = false;
-
-        // If a password has been specified, create an EncryptionManager
-        if (password != null && password.length > 0) {
-            encryptionManager = new EncryptionManager(password);
+    public synchronized boolean connectToServer() {
+        if (security.role() != RemoteSecurityConfig.Role.CLIENT) {
+            logger.severe("Distributed lock manager requires a client security context");
+            return false;
         }
-
-        final Bootstrap bootstrap = new Bootstrap();
-
-        eventLoopGroup = new NioEventLoopGroup();
-
-        bootstrap.group(eventLoopGroup)
-                .channel(NioSocketChannel.class)
-                .handler(new Initializer())
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, ConnectionFactory.getConnectionTimeout() * 1000)
-                .option(ChannelOption.SO_KEEPALIVE, true);
-
-        try {
-            // Start the connection attempt.
-            channel = bootstrap.connect(host, port).sync().channel();
-
-            channel.writeAndFlush(encrypt(UUID_PREFIX + uuid) + EOL_DELIMITER).sync();   // send this channels uuid
-
-            result = true;
-            logger.info("Connection made with Distributed Lock Server");
-        } catch (final InterruptedException e) {
-            logger.log(Level.SEVERE, "Failed to connect to Distributed Lock Server", e);
-            disconnectFromServer();
+        final RemoteClientConnection newConnection = new RemoteClientConnection(security, host, port,
+                RemoteChannel.LOCK, new LockClientDelegate());
+        if (newConnection.connect()) {
+            connection = newConnection;
+            logger.info("Secure connection made with Distributed Lock Server");
+            return true;
         }
-
-        return result;
+        newConnection.close();
+        return false;
     }
 
     /**
      * Disconnects from the lock server.
      */
-    public void disconnectFromServer() {
-
-        try {
-            channel.close().sync();
-        } catch (InterruptedException e) {
-            logger.log(Level.SEVERE, e.getLocalizedMessage(), e);
+    public synchronized void disconnectFromServer() {
+        final RemoteClientConnection current = connection;
+        connection = null;
+        if (current != null) {
+            current.close();
         }
-
-        executorService.shutdown();
-        eventLoopGroup.shutdownGracefully();
-
-        eventLoopGroup = null;
-        channel = null;
-
+        failPending(new RemoteSecurityException("Remote lock connection closed"));
         logger.info("Disconnected from the Distributed Lock Server");
     }
 
     @Override
     public synchronized ReentrantReadWriteLock getLock(final String lockId) {
-        return lockMap.computeIfAbsent(lockId, k -> new DistributedReadWriteLock(lockId));
+        return lockMap.computeIfAbsent(lockId, DistributedReadWriteLock::new);
     }
 
-    private CountDownLatch getLatch(final String lockMessage) {
-        latchLock.lock();
-
-        try {
-            return latchMap.computeIfAbsent(lockMessage, k -> new CountDownLatch(1));
-        } finally {
-            latchLock.unlock();
+    private void lock(final String lockId, final boolean write) {
+        final String status = changeLockState(lockId, write, DistributedLockServer.LOCK);
+        if (!"OK".equals(status)) {
+            throw new IllegalStateException("Unable to acquire remote lock for: " + lockId + " (" + status + ')');
         }
     }
 
-    private void lock(final String lockId, final String type) {
-        changeLockState(lockId, type, DistributedLockServer.LOCK);
+    private void unlock(final String lockId, final boolean write) {
+        final String status = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
+        if (!"OK".equals(status)) {
+            logger.log(Level.WARNING, "Remote unlock failed for lock: {0} ({1})", new Object[]{lockId, status});
+        }
     }
 
-    private void unlock(final String lockId, final String type) {
-        changeLockState(lockId, type, DistributedLockServer.UNLOCK);
+    private String changeLockState(final String lockId, final boolean write, final String action) {
+        final RemoteClientConnection current = connection;
+        if (current == null || !current.isConnected()) {
+            return "ERROR";
+        }
+        final String requestId = "req-" + requestCounter.incrementAndGet();
+        final CompletableFuture<String> response = new CompletableFuture<>();
+        pending.put(requestId, response);
+        try {
+            final String payload = requestId + ' ' + action + ' '
+                    + RemoteProtocol.encodeBase64Url(lockId) + ' ' + Thread.currentThread().getId() + ' '
+                    + (write ? DistributedLockServer.LOCK_TYPE_WRITE : DistributedLockServer.LOCK_TYPE_READ);
+            current.send(RemoteOpcodes.LOCK, RemoteProtocol.payloadUtf8(payload));
+            final long waitMillis = limits.maxLockWaitSeconds() * 1000L + 5000L;
+            return response.get(waitMillis, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "ERROR";
+        } catch (final TimeoutException e) {
+            logger.log(Level.SEVERE, "Timed out waiting for remote lock response: {0}", lockId);
+            return "TIMEOUT";
+        } catch (final ExecutionException e) {
+            return "ERROR";
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.WARNING, "Remote lock request failed: " + e.getMessage());
+            return "ERROR";
+        } finally {
+            pending.remove(requestId);
+        }
     }
 
-    private void changeLockState(final String lockId, final String type, final String lockState) {
-        final String threadId = uuid + '-' + Thread.currentThread().getId();
-        final String lockMessage = MessageFormat.format(PATTERN, lockState, lockId, threadId, type);
-
-        final CountDownLatch responseLatch = getLatch(lockMessage);
-
-        //noinspection SynchronizationOnLocalVariableOrMethodParameter
-        synchronized (responseLatch) {   // synchronize on the lock to prevent concurrency errors
-
-            boolean result = false;
-
-            try {
-
-                // send the message to the server and wait until it if flushed
-                channel.writeAndFlush(encrypt(lockMessage) + EOL_DELIMITER).sync();
-
-                for (int i = 0; i < 2; i++) {
-                    result = responseLatch.await(45L, TimeUnit.SECONDS);
-
-                    if (!result) {
-                        logger.log(Level.WARNING, "Excessive wait for release of the lock latch for: {0}", lockId);
-                    } else {
-                        break;
-                    }
-                }
-
-                if (!result) {  // check for a failed release or deadlock
-                    logger.log(Level.SEVERE, "Failed to release the lock latch for: {0}", lockId);
-
-                    latchLock.lock();
-
-                    try {
-                        responseLatch.countDown();  // force a countdown to occur
-                        latchMap.remove(lockId);    // force removal
-                    } finally {
-                        latchLock.unlock();
-                    }
-                }
-            } catch (InterruptedException e) {
-                logger.log(Level.SEVERE, e.getLocalizedMessage(), e);
+    private void failPending(final RemoteSecurityException cause) {
+        for (final String key : pending.keySet()) {
+            final CompletableFuture<String> future = pending.remove(key);
+            if (future != null) {
+                future.completeExceptionally(cause);
             }
         }
     }
 
-    private void processMessage(final String lockMessage) {
-
-        final String plainMessage;
-
-        if (encryptionManager != null) {
-            plainMessage = encryptionManager.decrypt(lockMessage);
-        } else {
-            plainMessage = lockMessage;
-        }
-
-        //logger.info(plainMessage);
-
-        /* lock_action, lock_id, thread_id, lock_type */
-        // unlock,account,3456384756384563,read
-        // lock,account,3456384756384563,write
-
-        latchLock.lock();
-
-        try {
-            final CountDownLatch responseLatch = getLatch(plainMessage);
-
-            responseLatch.countDown();  // this should release the responseLatch allowing a blocked thread to continue
-            latchMap.remove(plainMessage);    // remove the used up latch
-        } finally {
-            latchLock.unlock();
-        }
-    }
-
-    private static class LockManagerThreadFactory implements ThreadFactory {
-        private final AtomicLong counter = new AtomicLong();
+    private final class LockClientDelegate implements RemoteClientDelegate {
 
         @Override
-        public Thread newThread(final Runnable r) {
-            return new Thread(r, "jGnash Distributed Lock Manager " + counter.incrementAndGet());
-        }
-    }
-
-    private class Initializer extends ChannelInitializer<SocketChannel> {
-
-        @Override
-        public void initChannel(final SocketChannel ch) {
-            ChannelPipeline pipeline = ch.pipeline();
-
-            // Add the text line codec combination first,
-            pipeline.addLast("framer", new DelimiterBasedFrameDecoder(8192, true, Delimiters.lineDelimiter()));
-            pipeline.addLast("decoder", new StringDecoder(CharsetUtil.UTF_8));
-            pipeline.addLast("encoder", new StringEncoder(CharsetUtil.UTF_8));
-
-            // and then business logic.
-            pipeline.addLast("handler", new ClientHandler());
-        }
-    }
-
-    /**
-     * Handles a client-side channel.
-     */
-    @ChannelHandler.Sharable
-    private class ClientHandler extends ChannelInboundHandlerAdapter {
-
-        @Override
-        public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
-            executorService.submit(() -> {
-                processMessage(msg.toString());
-
-                ReferenceCountUtil.release(msg);
-            });
+        public void onConnected(final RemoteSession session) {
+            // no-op
         }
 
         @Override
-        public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) throws Exception {
-            super.exceptionCaught(ctx, cause);
-            logger.log(Level.WARNING, "Unexpected exception from downstream.", cause);
-            ctx.close();
+        public void onFrame(final RemoteSession session, final RemoteFrame frame) {
+            try {
+                if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
+                    return;
+                }
+                if (!RemoteOpcodes.LOCK_RESULT.equals(frame.opcode())) {
+                    throw new RemoteSecurityException("Unsupported lock result opcode");
+                }
+                final String text = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+                final String[] fields = RemoteProtocol.strictFields(text, 2);
+                final String requestId = fields[0];
+                RemoteProtocol.validateRequestId(requestId);
+                final String status = fields[1];
+                if (!switch (status) {
+                    case "OK", "ERROR", "TIMEOUT", "BUSY" -> true;
+                    default -> false;
+                }) {
+                    throw new RemoteSecurityException("Invalid remote lock status");
+                }
+                final CompletableFuture<String> future = pending.remove(requestId);
+                if (future != null) {
+                    future.complete(status);
+                } else {
+                    logger.fine("Ignoring lock result for an unknown request id");
+                }
+            } catch (final RemoteSecurityException e) {
+                session.failProtocol(e.getMessage());
+            }
+        }
+
+        @Override
+        public void onClosed(final RemoteSession session) {
+            failPending(new RemoteSecurityException("Remote lock connection closed"));
         }
     }
 
-    private class DistributedReadWriteLock extends ReentrantReadWriteLock {
+    private final class DistributedReadWriteLock extends ReentrantReadWriteLock {
 
         private final String lockId;
-
-        private final DistributedReadWriteLock.ReadLock readLock;
-
-        private final DistributedReadWriteLock.WriteLock writeLock;
+        private final ReadLock readLock;
+        private final WriteLock writeLock;
 
         DistributedReadWriteLock(final String lockId) {
             super();
-
             this.lockId = lockId;
-
-            readLock = new DistributedReadWriteLock.ReadLock(this);
-            writeLock = new DistributedReadWriteLock.WriteLock(this);
+            readLock = new ReadLock(this);
+            writeLock = new WriteLock(this);
         }
 
         @Override
@@ -353,13 +241,13 @@ public class DistributedLockManager implements LockManager {
 
             @Override
             public void lock() {
-                DistributedLockManager.this.lock(lockId, DistributedLockServer.LOCK_TYPE_READ);
+                DistributedLockManager.this.lock(lockId, false);
                 super.lock();
             }
 
             @Override
             public void unlock() {
-                DistributedLockManager.this.unlock(lockId, DistributedLockServer.LOCK_TYPE_READ);
+                DistributedLockManager.this.unlock(lockId, false);
                 super.unlock();
             }
         }
@@ -372,13 +260,13 @@ public class DistributedLockManager implements LockManager {
 
             @Override
             public void lock() {
-                DistributedLockManager.this.lock(lockId, DistributedLockServer.LOCK_TYPE_WRITE);
+                DistributedLockManager.this.lock(lockId, true);
                 super.lock();
             }
 
             @Override
             public void unlock() {
-                DistributedLockManager.this.unlock(lockId, DistributedLockServer.LOCK_TYPE_WRITE);
+                DistributedLockManager.this.unlock(lockId, true);
                 super.unlock();
             }
         }

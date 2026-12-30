@@ -1,0 +1,549 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.attachment;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Base64;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+
+import jgnash.engine.remote.RemoteChannel;
+import jgnash.engine.remote.RemoteFrame;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteOpcodes;
+import jgnash.engine.remote.RemoteProtocol;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityTestSupport;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class AttachmentSecurityIntegrationTest {
+
+    private static final String TEMP_PREFIX = ".jgnash-upload-";
+
+    private static RemoteSecurityTestSupport support;
+
+    @TempDir
+    static Path tempDir;
+
+    private AttachmentTransferServer server;
+    private RemoteLimits serverLimits;
+    private Path attachmentRoot;
+    private int port;
+
+    @BeforeAll
+    static void beforeAll() throws Exception {
+        support = RemoteSecurityTestSupport.create(tempDir.resolve("security"));
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (server != null) {
+            server.stopServer();
+            server = null;
+        }
+    }
+
+    private static RemoteLimits storeLimits() {
+        return RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .maxAttachmentPathBytes(128)
+                .build();
+    }
+
+    private void startAttachmentServer(final RemoteLimits limits, final String rootName) throws Exception {
+        serverLimits = limits;
+        attachmentRoot = tempDir.resolve(rootName);
+        final RemoteSecurityContext serverSecurity =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.attachmentPolicy()));
+        port = RemoteSecurityTestSupport.freePort();
+        server = new AttachmentTransferServer(port, attachmentRoot, serverSecurity);
+        assertTrue(server.startServer());
+    }
+
+    private RemoteSecurityContext clientSecurity(final RemoteSecurityTestSupport.Identity identity,
+                                                 final RemoteLimits limits) throws Exception {
+        return RemoteSecurityContext.client(support.clientConfig(identity, limits));
+    }
+
+    private static Path createStore(final String name, final RemoteLimits limits) throws Exception {
+        return new AttachmentStore(tempDir.resolve(name), limits).ensureRoot();
+    }
+
+    private static void assertNoTempFiles(final Path root) throws IOException {
+        try (Stream<Path> stream = Files.list(root)) {
+            assertFalse(stream.anyMatch(path -> path.getFileName().toString().startsWith(TEMP_PREFIX)),
+                    "temporary upload files must be cleaned");
+        }
+    }
+
+    private static void awaitNoTempFiles(final Path root) throws Exception {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline) {
+            if (!hasTempFiles(root)) {
+                return;
+            }
+            Thread.sleep(50L);
+        }
+        assertFalse(hasTempFiles(root), "temporary upload files must be cleaned after disconnect");
+    }
+
+    private static boolean hasTempFiles(final Path root) throws IOException {
+        try (Stream<Path> stream = Files.list(root)) {
+            return stream.anyMatch(path -> path.getFileName().toString().startsWith(TEMP_PREFIX));
+        }
+    }
+
+    @Test
+    void fileNameValidationRejectsTraversalAndUnsafeCharacters() throws Exception {
+        AttachmentStore.validateFileName("statement.pdf", 128);
+        AttachmentStore.validateFileName("r\u00e9sum\u00e9.pdf", 128);
+
+        final String[] invalid = {
+                null, "", ".", "..", "../escape.txt", "dir/file.txt", "dir\\file.txt", "C:evil.txt",
+                "evil\u0000name", "bad\nname", ".jgnash-upload-abc.tmp", "/absolute.txt",
+                "a".repeat(256)
+        };
+        for (final String name : invalid) {
+            assertThrows(IOException.class, () -> AttachmentStore.validateFileName(name, 128),
+                    "must reject: " + name);
+        }
+        assertThrows(IOException.class,
+                () -> AttachmentStore.validateFileName("a".repeat(129), 128));
+    }
+
+    @Test
+    void storeRootAndUploadsUseOwnerOnlyPermissionsAndAtomicFinalization() throws Exception {
+        final RemoteLimits limits = storeLimits();
+        final Path root = createStore("owner-root", limits);
+        final AttachmentStore store = new AttachmentStore(root, limits);
+        final Path realRoot = store.ensureRoot();
+        assertEquals(root.toAbsolutePath().normalize(), realRoot);
+
+        final boolean posix = Files.getFileStore(realRoot)
+                .supportsFileAttributeView(PosixFileAttributeView.class);
+        if (posix) {
+            assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(realRoot)));
+        }
+
+        final AttachmentStore.UploadHandle handle = store.openUpload("file.txt", 5);
+        handle.write("hello".getBytes(StandardCharsets.UTF_8));
+        final Path target = handle.finish();
+        assertEquals(realRoot.resolve("file.txt"), target);
+        assertEquals("hello", Files.readString(target));
+        if (posix) {
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(target)));
+        }
+        assertNoTempFiles(realRoot);
+
+        try (AttachmentStore.DownloadHandle download = store.openDownload("file.txt")) {
+            assertEquals(5L, download.size());
+            assertEquals("hello", new String(download.inputStream().readAllBytes(), StandardCharsets.UTF_8));
+        }
+
+        assertTrue(store.delete("file.txt"));
+        assertFalse(store.delete("file.txt"));
+        assertFalse(Files.exists(target));
+
+        final AttachmentStore.UploadHandle mismatch = store.openUpload("mismatch.txt", 5);
+        mismatch.write("abc".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, mismatch::finish);
+        assertFalse(Files.exists(realRoot.resolve("mismatch.txt")));
+        assertNoTempFiles(realRoot);
+
+        final AttachmentStore.UploadHandle aborted = store.openUpload("aborted.txt", 5);
+        aborted.write("ab".getBytes(StandardCharsets.UTF_8));
+        aborted.abort();
+        assertFalse(Files.exists(realRoot.resolve("aborted.txt")));
+        assertNoTempFiles(realRoot);
+
+        final AttachmentStore.UploadHandle overflow = store.openUpload("overflow.txt", 2);
+        assertThrows(IOException.class, () -> overflow.write("abc".getBytes(StandardCharsets.UTF_8)));
+        overflow.abort();
+        assertNoTempFiles(realRoot);
+
+        assertThrows(IOException.class, () -> store.openUpload("too-big.txt", 101));
+    }
+
+    @Test
+    void concurrentUploadSameNameIsRejectedUntilFirstEnds() throws Exception {
+        final RemoteLimits limits = storeLimits();
+        final Path root = createStore("concurrent-root", limits);
+        final AttachmentStore store = new AttachmentStore(root, limits);
+
+        final AttachmentStore.UploadHandle first = store.openUpload("same.txt", 1);
+        assertThrows(IOException.class, () -> store.openUpload("same.txt", 1));
+        first.abort();
+
+        final AttachmentStore.UploadHandle second = store.openUpload("same.txt", 1);
+        second.write(new byte[]{'x'});
+        second.finish();
+        assertEquals("x", Files.readString(root.resolve("same.txt")));
+        assertNoTempFiles(root);
+    }
+
+    @Test
+    void symlinksAndNonRegularTargetsAreRejected() throws Exception {
+        final RemoteLimits limits = storeLimits();
+        final Path root = createStore("links-root", limits);
+        final AttachmentStore store = new AttachmentStore(root, limits);
+        final Path outside = tempDir.resolve("outside.txt");
+        Files.writeString(outside, "outside");
+
+        boolean symlinkSupported = true;
+        try {
+            Files.createSymbolicLink(root.resolve("link.txt"), outside);
+        } catch (final UnsupportedOperationException | IOException | SecurityException e) {
+            symlinkSupported = false;
+        }
+        if (symlinkSupported) {
+            assertThrows(IOException.class, () -> store.openDownload("link.txt"));
+            assertThrows(IOException.class, () -> store.delete("link.txt"));
+            assertThrows(IOException.class, () -> store.openUpload("link.txt", 1));
+            assertEquals("outside", Files.readString(outside));
+
+            final Path linkRoot = tempDir.resolve("root-link");
+            Files.createSymbolicLink(linkRoot, root);
+            assertThrows(IOException.class, () -> new AttachmentStore(linkRoot, limits).ensureRoot());
+        }
+
+        Files.createDirectory(root.resolve("folder"));
+        assertThrows(IOException.class, () -> store.openDownload("folder"));
+        assertThrows(IOException.class, () -> store.delete("folder"));
+        assertThrows(IOException.class, () -> store.openUpload("folder", 1));
+        assertTrue(Files.isDirectory(root.resolve("folder")));
+        assertNoTempFiles(root);
+    }
+
+    private final class RawAttachmentSession implements AutoCloseable {
+        private final RemoteSecurityTestSupport.RawTlsClient raw;
+        private final String sessionId;
+        private long sequence;
+
+        private RawAttachmentSession(final RemoteSecurityTestSupport.Identity identity) throws Exception {
+            Thread.sleep(10L);
+            raw = new RemoteSecurityTestSupport.RawTlsClient("localhost", port,
+                    support.sslContext(identity, support.clientTrustStore, "TLSv1.3"));
+            raw.send(RemoteProtocol.encodeHello(RemoteChannel.ATTACHMENT, RemoteProtocol.newToken()));
+            final String welcome = raw.readLine();
+            assertNotNull(welcome);
+            sessionId = RemoteProtocol.parseWelcome(welcome).sessionId();
+        }
+
+        private void send(final String opcode, final String payload) throws Exception {
+            sequence++;
+            raw.send(RemoteProtocol.encodeFrame(new RemoteFrame('C', RemoteChannel.ATTACHMENT, sessionId,
+                    sequence, opcode, RemoteProtocol.payloadUtf8(payload)), serverLimits.maxMessageBytes()));
+        }
+
+        private RemoteFrame readFrame() throws Exception {
+            final String line = raw.readLine();
+            assertNotNull(line, "expected a server frame");
+            return RemoteProtocol.decodeFrame(line, serverLimits.maxFrameBytes(), serverLimits.maxMessageBytes());
+        }
+
+        private String readPayload(final String expectedOpcode) throws Exception {
+            final RemoteFrame frame = readFrame();
+            assertEquals(expectedOpcode, frame.opcode());
+            return RemoteProtocol.decodeUtf8(frame.payload(), serverLimits.maxMessageBytes());
+        }
+
+        @Override
+        public void close() {
+            raw.close();
+        }
+    }
+
+    @Test
+    void secureClientManagerRoundTripUploadDownloadAndDelete() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-roundtrip");
+
+        final Path source = tempDir.resolve("wire.txt");
+        Files.writeString(source, "wire-content");
+
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", port,
+                clientSecurity(support.fullClient, limits));
+        try {
+            assertTrue(manager.connectToServer());
+            assertTrue(manager.addAttachment(source, true));
+
+            final Path serverFile = attachmentRoot.resolve("wire.txt");
+            assertTrue(Files.exists(serverFile));
+            assertEquals("wire-content", Files.readString(serverFile));
+            if (Files.getFileStore(attachmentRoot).supportsFileAttributeView(PosixFileAttributeView.class)) {
+                assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(serverFile)));
+            }
+            awaitNoTempFiles(attachmentRoot);
+
+            final Path cachedUpload = manager.getAttachment("wire.txt").get(5, TimeUnit.SECONDS);
+            assertNotNull(cachedUpload);
+            assertEquals("wire-content", Files.readString(cachedUpload));
+
+            // Download a file that only exists on the server side
+            final Path serverOnly = attachmentRoot.resolve("download.txt");
+            Files.writeString(serverOnly, "from-server");
+            final Future<Path> future = manager.getAttachment("download.txt");
+            final Path cached = future.get(5, TimeUnit.SECONDS);
+            assertNotNull(cached);
+            assertEquals("from-server", Files.readString(cached));
+            assertNotEquals(serverOnly, cached);
+            if (Files.getFileStore(cached).supportsFileAttributeView(PosixFileAttributeView.class)) {
+                assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(cached)));
+            }
+
+            assertTrue(manager.removeAttachment("wire.txt"));
+            assertFalse(Files.exists(serverFile));
+            assertFalse(Files.exists(cachedUpload));
+            assertNull(manager.getAttachment("wire.txt").get(5, TimeUnit.SECONDS));
+
+            assertTrue(manager.removeAttachment("download.txt"));
+            assertFalse(Files.exists(serverOnly));
+            assertFalse(Files.exists(cached));
+            assertNull(manager.getAttachment("download.txt").get(5, TimeUnit.SECONDS));
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void rawWireUploadDownloadDeleteAndDeleteSafetyChecks() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-raw");
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.attachmentOnlyClient)) {
+            final String name = "raw.txt";
+            final byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url(name) + " " + data.length);
+            final String[] ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ");
+            assertEquals(2, ready.length);
+            assertEquals("req-1", ready[0]);
+            final String transferId = ready[1];
+
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString(data));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            assertEquals(transferId + " OK", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertEquals("hello", Files.readString(attachmentRoot.resolve(name)));
+            awaitNoTempFiles(attachmentRoot);
+
+            session.send(RemoteOpcodes.ATTACH_DOWNLOAD,
+                    "req-2 " + RemoteProtocol.encodeBase64Url(name));
+            assertEquals("req-2 5", session.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_BEGIN));
+            final String chunk = session.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_CHUNK);
+            final String[] chunkFields = chunk.split(" ");
+            assertEquals(2, chunkFields.length);
+            assertEquals("req-2", chunkFields[0]);
+            assertEquals("hello", new String(Base64.getDecoder().decode(chunkFields[1]), StandardCharsets.UTF_8));
+            assertEquals("req-2", session.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_END));
+
+            session.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-3 " + RemoteProtocol.encodeBase64Url(name));
+            assertEquals("req-3 OK", session.readPayload(RemoteOpcodes.ATTACH_DELETE_DONE));
+            assertFalse(Files.exists(attachmentRoot.resolve(name)));
+
+            // Path traversal, oversize, and size mismatch are rejected without writing targets
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-4 " + RemoteProtocol.encodeBase64Url("../escape.txt") + " 4");
+            final String[] traversal = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_ERROR).split(" ");
+            assertEquals("req-4", traversal[0]);
+            assertEquals("INVALID", traversal[1]);
+            assertFalse(Files.exists(tempDir.resolve("escape.txt")));
+
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-5 " + RemoteProtocol.encodeBase64Url("big.txt") + " " + (limits.maxAttachmentBytes() + 1));
+            final String[] tooLarge = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_ERROR).split(" ");
+            assertEquals("req-5", tooLarge[0]);
+            assertEquals("TOO_LARGE", tooLarge[1]);
+
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-6 " + RemoteProtocol.encodeBase64Url("mismatch.txt") + " 5");
+            final String[] mismatchReady = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ");
+            final String mismatchId = mismatchReady[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    mismatchId + " " + Base64.getEncoder().encodeToString("abc".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, mismatchId);
+            assertEquals(mismatchId + " ERROR", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertFalse(Files.exists(attachmentRoot.resolve("mismatch.txt")));
+            awaitNoTempFiles(attachmentRoot);
+
+            session.send(RemoteOpcodes.ATTACH_DOWNLOAD,
+                    "req-7 " + RemoteProtocol.encodeBase64Url("../outside.txt"));
+            final String downloadError = session.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_ERROR);
+            assertTrue(downloadError.startsWith("req-7 "));
+
+            session.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-8 " + RemoteProtocol.encodeBase64Url("../outside.txt"));
+            assertEquals("req-8 ERROR", session.readPayload(RemoteOpcodes.ATTACH_DELETE_DONE));
+
+            Files.createDirectory(attachmentRoot.resolve("folder"));
+            session.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-9 " + RemoteProtocol.encodeBase64Url("folder"));
+            assertEquals("req-9 ERROR", session.readPayload(RemoteOpcodes.ATTACH_DELETE_DONE));
+            assertTrue(Files.isDirectory(attachmentRoot.resolve("folder")));
+
+            final Path outside = tempDir.resolve("outside.txt");
+            Files.writeString(outside, "outside");
+            boolean symlinkSupported = true;
+            try {
+                Files.createSymbolicLink(attachmentRoot.resolve("link.txt"), outside);
+            } catch (final UnsupportedOperationException | IOException | SecurityException e) {
+                symlinkSupported = false;
+            }
+            if (symlinkSupported) {
+                session.send(RemoteOpcodes.ATTACH_DELETE,
+                        "req-10 " + RemoteProtocol.encodeBase64Url("link.txt"));
+                assertEquals("req-10 ERROR", session.readPayload(RemoteOpcodes.ATTACH_DELETE_DONE));
+                assertTrue(Files.isSymbolicLink(attachmentRoot.resolve("link.txt")));
+
+                session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                        "req-11 " + RemoteProtocol.encodeBase64Url("link.txt") + " 1");
+                final String[] linkUpload = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_ERROR).split(" ");
+                assertEquals("req-11", linkUpload[0]);
+                assertEquals("INVALID", linkUpload[1]);
+                assertEquals("outside", Files.readString(outside));
+            }
+        }
+    }
+
+    @Test
+    void concurrentTransfersAreBoundedAndDisconnectCleansTempFiles() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-concurrent");
+
+        try (RawAttachmentSession first = new RawAttachmentSession(support.attachmentOnlyClient);
+             RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("hold.txt") + " 4");
+            final String transferId = first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("second.txt") + " 4");
+            assertEquals("req-2 BUSY", second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_ERROR));
+
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString("abcd".getBytes(StandardCharsets.UTF_8)));
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            assertEquals(transferId + " OK", first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertEquals("abcd", Files.readString(attachmentRoot.resolve("hold.txt")));
+
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-3 " + RemoteProtocol.encodeBase64Url("second.txt") + " 4");
+            second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            assertTrue(hasTempFiles(attachmentRoot));
+            second.close();
+        }
+        awaitNoTempFiles(attachmentRoot);
+        assertFalse(Files.exists(attachmentRoot.resolve("second.txt")));
+    }
+
+    @Test
+    void uploadTimeoutCleansTempFileAndReleasesPermit() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(250)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-timeout");
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.attachmentOnlyClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("slow.txt") + " 4");
+            final String transferId = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            assertEquals(transferId + " ERROR", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertFalse(Files.exists(attachmentRoot.resolve("slow.txt")));
+            awaitNoTempFiles(attachmentRoot);
+
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("after.txt") + " 4");
+            final String nextId = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    nextId + " " + Base64.getEncoder().encodeToString("next".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, nextId);
+            assertEquals(nextId + " OK", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertEquals("next", Files.readString(attachmentRoot.resolve("after.txt")));
+        }
+    }
+
+    @Test
+    void attachmentChannelRequiresAttachmentCapability() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-capability");
+
+        final DistributedAttachmentManager denied = new DistributedAttachmentManager("localhost", port,
+                clientSecurity(support.dataOnlyClient, limits));
+        try {
+            assertFalse(denied.connectToServer());
+        } finally {
+            denied.disconnectFromServer();
+        }
+
+        final DistributedAttachmentManager allowed = new DistributedAttachmentManager("localhost", port,
+                clientSecurity(support.attachmentOnlyClient, limits));
+        try {
+            assertTrue(allowed.connectToServer());
+        } finally {
+            allowed.disconnectFromServer();
+        }
+    }
+}

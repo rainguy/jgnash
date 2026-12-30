@@ -1,10 +1,10 @@
 # 0005: Treat legacy remote mode as provisional until all channels are secured
 
-- Status: Accepted
+- Status: Superseded
 - Date: 2026-08-07
 - Work items: `BASE-02`, `SEC-02` through `SEC-05`, `DEP-07`
 - Supersedes: none
-- Superseded by: none
+- Superseded by: [0009](0009-secure-remote-mode.md)
 
 ## Context
 

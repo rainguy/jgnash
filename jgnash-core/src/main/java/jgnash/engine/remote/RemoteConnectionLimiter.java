@@ -1,0 +1,216 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.remote;
+
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Pre-TLS connection limits, bounded unauthenticated handshake quota, and per-IP failed
+ * authentication/backoff state shared by every server channel.
+ */
+public final class RemoteConnectionLimiter {
+
+    private static final int FAILED_AUTH_BLOCK_THRESHOLD = 8;
+
+    private final RemoteLimits limits;
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Map<RemoteChannel, Integer> activePerChannel = new EnumMap<>(RemoteChannel.class);
+    private final Map<String, Integer> activePerIp = new HashMap<>();
+    private final Map<String, FailureState> failures = new HashMap<>();
+
+    private int activeTotal;
+    private int activeUnauthenticated;
+
+    private static final class FailureState {
+        int consecutiveFailures;
+        long nextAllowedNanos;
+        long blockedUntilNanos;
+    }
+
+    public RemoteConnectionLimiter(final RemoteLimits limits) {
+        this.limits = limits;
+    }
+
+    public Reservation tryAcquire(final RemoteChannel channel, final String ip) {
+        lock.lock();
+        try {
+            final long now = System.nanoTime();
+            if (isBlockedLocked(ip, now)) {
+                return null;
+            }
+            if (activeTotal >= limits.maxConnectionsTotal()
+                    || activePerChannel.getOrDefault(channel, 0) >= limits.maxConnectionsPerChannel()
+                    || activePerIp.getOrDefault(ip, 0) >= limits.maxConnectionsPerIp()
+                    || activeUnauthenticated >= limits.maxUnauthenticatedHandshakes()) {
+                return null;
+            }
+            activeTotal++;
+            activeUnauthenticated++;
+            activePerChannel.merge(channel, 1, Integer::sum);
+            activePerIp.merge(ip, 1, Integer::sum);
+            return new Reservation(this, channel, ip);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean isBlocked(final String ip) {
+        lock.lock();
+        try {
+            return isBlockedLocked(ip, System.nanoTime());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean isBlockedLocked(final String ip, final long now) {
+        final FailureState state = failures.get(ip);
+        if (state == null) {
+            return false;
+        }
+        if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
+            state.blockedUntilNanos = 0;
+            state.consecutiveFailures = 0;
+            if (state.nextAllowedNanos > now) {
+                state.nextAllowedNanos = now;
+            }
+        }
+        return now < state.nextAllowedNanos || now < state.blockedUntilNanos;
+    }
+
+    public void recordFailure(final String ip) {
+        lock.lock();
+        try {
+            final long now = System.nanoTime();
+            final FailureState state = failures.computeIfAbsent(ip, k -> new FailureState());
+            if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
+                state.blockedUntilNanos = 0;
+                state.consecutiveFailures = 0;
+            }
+            state.consecutiveFailures = Math.min(state.consecutiveFailures + 1, 31);
+            final int shift = Math.min(state.consecutiveFailures - 1, 20);
+            final long base = limits.failedAuthBackoffBaseMillis();
+            final long max = limits.failedAuthBackoffMaxMillis();
+            final long delayMillis = Math.min(max, base * (1L << shift));
+            state.nextAllowedNanos = Math.max(state.nextAllowedNanos,
+                    now + TimeUnit.MILLISECONDS.toNanos(delayMillis));
+            if (state.consecutiveFailures >= FAILED_AUTH_BLOCK_THRESHOLD) {
+                state.blockedUntilNanos = Math.max(state.blockedUntilNanos,
+                        now + TimeUnit.MILLISECONDS.toNanos(limits.failedAuthBlockDurationMillis()));
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void recordSuccess(final String ip) {
+        lock.lock();
+        try {
+            failures.remove(ip);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void markAuthenticated(final Reservation reservation) {
+        lock.lock();
+        try {
+            if (!reservation.released && !reservation.authenticated) {
+                reservation.authenticated = true;
+                activeUnauthenticated = Math.max(0, activeUnauthenticated - 1);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void release(final Reservation reservation) {
+        lock.lock();
+        try {
+            if (reservation.released) {
+                return;
+            }
+            reservation.released = true;
+            activeTotal = Math.max(0, activeTotal - 1);
+            if (!reservation.authenticated) {
+                activeUnauthenticated = Math.max(0, activeUnauthenticated - 1);
+            }
+            decrement(activePerChannel, reservation.channel);
+            decrement(activePerIp, reservation.ip);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static <K> void decrement(final Map<K, Integer> map, final K key) {
+        final Integer value = map.get(key);
+        if (value == null || value <= 1) {
+            map.remove(key);
+        } else {
+            map.put(key, value - 1);
+        }
+    }
+
+    public int activeTotal() {
+        lock.lock();
+        try {
+            return activeTotal;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public int activeUnauthenticated() {
+        lock.lock();
+        try {
+            return activeUnauthenticated;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public static final class Reservation {
+        private final RemoteConnectionLimiter limiter;
+        private final RemoteChannel channel;
+        private final String ip;
+        private final AtomicBoolean authenticatedFlag = new AtomicBoolean(false);
+        private boolean authenticated;
+        private boolean released;
+
+        private Reservation(final RemoteConnectionLimiter limiter, final RemoteChannel channel, final String ip) {
+            this.limiter = limiter;
+            this.channel = channel;
+            this.ip = ip;
+        }
+
+        public void markAuthenticated() {
+            if (authenticatedFlag.compareAndSet(false, true)) {
+                limiter.markAuthenticated(this);
+            }
+        }
+
+        public void release() {
+            limiter.release(this);
+        }
+    }
+}

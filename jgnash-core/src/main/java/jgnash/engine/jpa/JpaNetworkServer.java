@@ -8,9 +8,9 @@
  * (at your option) any later version.
  *
  *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
@@ -18,12 +18,14 @@
 package jgnash.engine.jpa;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -36,6 +38,7 @@ import javax.persistence.EntityManager;
 import javax.persistence.EntityManagerFactory;
 import javax.persistence.Persistence;
 
+import jgnash.engine.attachment.AttachmentManager;
 import jgnash.engine.AttachmentUtils;
 import jgnash.engine.DataStoreType;
 import jgnash.engine.Engine;
@@ -43,25 +46,33 @@ import jgnash.engine.EngineException;
 import jgnash.engine.EngineFactory;
 import jgnash.engine.StoredObject;
 import jgnash.engine.attachment.AttachmentTransferServer;
-import jgnash.engine.attachment.DistributedAttachmentManager;
-import jgnash.engine.concurrent.DistributedLockManager;
 import jgnash.engine.concurrent.DistributedLockServer;
+import jgnash.engine.concurrent.LockManager;
 import jgnash.engine.message.LocalServerListener;
 import jgnash.engine.message.MessageBusServer;
+import jgnash.engine.remote.RemoteConnectionLimiter;
+import jgnash.engine.remote.RemoteDatabaseAttemptThrottle;
+import jgnash.engine.remote.RemoteJdbcGateway;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.util.DefaultDaemonThreadFactory;
-import jgnash.util.FileMagic;
 import jgnash.util.DiagnosticRedactor;
+import jgnash.util.FileMagic;
 import jgnash.util.FileUtils;
 import jgnash.util.LogUtil;
 
 /**
- * JPA network server.
+ * Secure JPA network server.
+ *
+ * <p>Starts an internal loopback-only database backend, exposes only the TLS 1.3 mutually
+ * authenticated JDBC gateway on the configured client port, and requires complete remote
+ * security configuration (key store, trust store, and authorization policy) before starting.
  *
  * @author Craig Cavanaugh
  */
 public class JpaNetworkServer {
-
-    public static final String STOP_SERVER_MESSAGE = "<STOP_SERVER>";
 
     public static final int MESSAGE_SERVER_INCREMENT = 1;
 
@@ -69,9 +80,17 @@ public class JpaNetworkServer {
 
     static final int TRANSFER_SERVER_INCREMENT = 3;
 
-    private final CountDownLatch stopLatch = new CountDownLatch(1);
-
     private static final int BACKUP_PERIOD = 2;
+
+    private static final String SERVER_ENGINE = "server";
+
+    private static final String LOOPBACK = "127.0.0.1";
+
+    public static final int DEFAULT_PORT = 5300;
+
+    private static final Logger logger = Logger.getLogger(JpaNetworkServer.class.getName());
+
+    private volatile CountDownLatch stopLatch = new CountDownLatch(1);
 
     private volatile boolean dirty = false;
 
@@ -79,19 +98,58 @@ public class JpaNetworkServer {
 
     private EntityManagerFactory factory;
 
-    private DistributedLockManager distributedLockManager;
+    private Engine serverEngine;
 
-    private DistributedAttachmentManager distributedAttachmentManager;
+    private DatabaseBackend databaseBackend;
 
-    public static final int DEFAULT_PORT = 5300;
+    private RemoteJdbcGateway jdbcGateway;
 
-    private static final String SERVER_ENGINE = "server";
+    private DistributedLockServer distributedLockServer;
 
-    private static final Logger logger = Logger.getLogger(JpaNetworkServer.class.getName());
+    private AttachmentTransferServer attachmentTransferServer;
 
-    private Runnable runningCallback = null;
+    private MessageBusServer messageBusServer;
 
-    public synchronized void startServer(final String fileName, final int port, final char[] password) throws EngineException {
+    private ScheduledExecutorService backupExecutor;
+
+    private LocalServerListener localListener;
+
+    private volatile Runnable runningCallback = null;
+
+    private volatile boolean stopping = false;
+
+    /**
+     * Starts the secure network server and blocks until it is stopped.
+     *
+     * @param fileName database file name
+     * @param port external client port (TLS JDBC gateway)
+     * @param password database password
+     * @param securityConfig server remote security configuration (required)
+     * @throws EngineException thrown if the server or engine cannot be created
+     */
+    public void startServer(final String fileName, final int port, final char[] password,
+                            final RemoteSecurityConfig securityConfig) throws EngineException {
+        startServer(fileName, port, password, securityConfig, null);
+    }
+
+    public void startServer(final String fileName, final int port, final char[] password,
+                            final RemoteSecurityConfig securityConfig, final Runnable callback)
+            throws EngineException {
+        if (securityConfig == null) {
+            throw new EngineException("Remote security configuration is required to start the server");
+        }
+        if (securityConfig.role() != RemoteSecurityConfig.Role.SERVER) {
+            throw new EngineException("Server remote security configuration is required to start the server");
+        }
+        final RemoteSecurityContext security;
+        try {
+            security = RemoteSecurityContext.server(securityConfig);
+        } catch (final RemoteSecurityException e) {
+            throw new EngineException("Invalid remote security configuration: " + e.getMessage());
+        }
+        if (password == null) {
+            throw new EngineException("Database password is required");
+        }
 
         final Path file = Paths.get(fileName);
 
@@ -102,232 +160,286 @@ public class JpaNetworkServer {
             if (parent != null && !Files.exists(parent)) {
                 try {
                     Files.createDirectories(parent);
-                } catch (IOException e) {
+                } catch (final IOException e) {
                     throw new EngineException("Could not create directory for file: " + parent);
                 }
             }
         }
 
         final FileMagic.FileType type = FileMagic.magic(Paths.get(fileName));
-
+        final DataStoreType dataStoreType;
         switch (type) {
             case h2:
+                dataStoreType = DataStoreType.H2_DATABASE;
+                break;
             case h2mv:
-                runH2Server(fileName, port, password);
+                dataStoreType = DataStoreType.H2MV_DATABASE;
                 break;
             case hsql:
-                runHsqldbServer(fileName, port, password);
+                dataStoreType = DataStoreType.HSQL_DATABASE;
                 break;
             default:
-                logger.severe("Not a valid file type for server usage");
+                throw new EngineException("Not a valid file type for server usage");
         }
 
-        System.exit(0); // force exit
-    }
-
-    public synchronized void startServer(final String fileName, final int port, final char[] password,
-                                         final Runnable callback) throws EngineException {
         this.runningCallback = callback;
-        this.startServer(fileName, port, password);
+        stopLatch = new CountDownLatch(1);
+        stopping = false;
+        run(dataStoreType, fileName, port, password, security);
     }
 
     /**
-     * Starts the server and blocks until it is stopped
-     *
-     * @param dataStoreType datastore type
-     * @param fileName      database file name
-     * @param port          port
-     * @param password      password*
-     * @throws EngineException thrown if engine or buss cannot be created
+     * Starts the server and blocks until it is stopped.
      */
-    private synchronized void run(final DataStoreType dataStoreType, final String fileName, final int port,
-                                  final char[] password) throws EngineException {
+    private void run(final DataStoreType dataStoreType, final String fileName, final int port,
+                     final char[] password, final RemoteSecurityContext security) throws EngineException {
+        final RemoteLimits limits = security.limits();
 
-        final DistributedLockServer distributedLockServer = new DistributedLockServer(port + LOCK_SERVER_INCREMENT);
-        final boolean lockServerStarted = distributedLockServer.startServer(password);
+        try {
+            databaseBackend = startDatabaseBackend(dataStoreType, fileName);
 
-        final AttachmentTransferServer attachmentTransferServer
-                = new AttachmentTransferServer(port + TRANSFER_SERVER_INCREMENT,
-                AttachmentUtils.getAttachmentDirectory(Paths.get(fileName)));
-        final boolean attachmentServerStarted = attachmentTransferServer.startServer(password);
+            final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(limits);
+            final RemoteDatabaseAttemptThrottle throttle = new RemoteDatabaseAttemptThrottle(limits);
 
-        if (attachmentServerStarted && lockServerStarted) {
-            final Engine engine = createEngine(dataStoreType, fileName, port, password);
+            jdbcGateway = new RemoteJdbcGateway(port, LOOPBACK, databaseBackend.port(), security, limiter, throttle);
+            jdbcGateway.start();
 
-            if (engine != null) {
+            distributedLockServer = new DistributedLockServer(port + LOCK_SERVER_INCREMENT, security, limiter);
+            if (!distributedLockServer.startServer()) {
+                throw new EngineException("Failed to start the secure lock server");
+            }
 
-                // Start the message bus and pass the file name so it can be reported to the client
-                final MessageBusServer messageBusServer = new MessageBusServer(port + MESSAGE_SERVER_INCREMENT);
+            attachmentTransferServer = new AttachmentTransferServer(port + TRANSFER_SERVER_INCREMENT,
+                    AttachmentUtils.getAttachmentDirectory(Paths.get(fileName)), security, limiter);
+            if (!attachmentTransferServer.startServer()) {
+                throw new EngineException("Failed to start the secure attachment server");
+            }
 
-                // don't continue if the server is not started successfully
-                if (messageBusServer.startServer(dataStoreType, fileName, password)) {
-                    // Start the backup thread that ensures an XML backup is created at set intervals
-                    final ScheduledExecutorService backupExecutor
-                            = Executors.newSingleThreadScheduledExecutor(
-                            new DefaultDaemonThreadFactory("JPA Network Server Executor"));
+            messageBusServer = new MessageBusServer(port + MESSAGE_SERVER_INCREMENT, security, limiter);
+            messageBusServer.setShutdownHandler(this::stopServer);
+            if (!messageBusServer.startServer(dataStoreType, fileName)) {
+                throw new EngineException("Failed to start the secure Message Bus");
+            }
 
-                    // run commit every backup period after startup
-                    backupExecutor.scheduleWithFixedDelay(() -> {
-                        if (dirty) {
-                            exportXML(engine, fileName);
-                            EngineFactory.removeOldCompressedXML(fileName, engine.getRetainedBackupLimit());
-                            dirty = false;
-                        }
-                    }, BACKUP_PERIOD, BACKUP_PERIOD, TimeUnit.HOURS);
+            final LockManager inProcessLockManager = distributedLockServer.getInProcessLockManager();
+            final AttachmentManager attachmentManager = attachmentTransferServer.getAttachmentManager();
 
-                    final LocalServerListener listener = event -> {
-
-                        // look for a remote request to stop the server
-                        if (event.startsWith(STOP_SERVER_MESSAGE)) {
-                            logger.info("Remote shutdown request was received");
-                            stopServer();
-                        }
-
-                        dirty = true;
-                    };
-
-                    messageBusServer.addLocalListener(listener);
-
-                    // if a callback has been registered, call it
-                    if (runningCallback != null) {
-                        runningCallback.run();
-                    }
-
-                    // wait here forever
-                    try {
-                        while (stopLatch.getCount() != 0) { // check for condition, handle a spurious wake up
-                            stopLatch.await();   // wait forever from stopServer()
-                        }
-                    } catch (final InterruptedException ex) {
-                        logger.log(Level.SEVERE, ex.getLocalizedMessage(), ex);
-                        Thread.currentThread().interrupt();
-                    }
-
-                    messageBusServer.removeLocalListener(listener);
-
-                    backupExecutor.shutdown();
-
-                    exportXML(engine, fileName);
-
-                    messageBusServer.stopServer();
-
-                    EngineFactory.closeEngine(SERVER_ENGINE);
-
-                    EngineFactory.removeOldCompressedXML(fileName, engine.getRetainedBackupLimit());
-
-                    distributedLockManager.disconnectFromServer();
-                    distributedAttachmentManager.disconnectFromServer();
-
-                    distributedLockServer.stopServer();
-                    attachmentTransferServer.stopServer();
-
-                    em.close();
-
-                    factory.close();
-                } else {
-                    throw new EngineException("Failed to start the Message Bus");
-                }
-            } else {
+            serverEngine = createEngine(dataStoreType, databaseBackend.port(), password,
+                    inProcessLockManager, attachmentManager);
+            if (serverEngine == null) {
                 throw new EngineException("Failed to create the engine");
             }
-        } else {
-            if (lockServerStarted) {
-                distributedLockServer.stopServer();
+
+            localListener = event -> dirty = true;
+            messageBusServer.addLocalListener(localListener);
+
+            final Engine engine = serverEngine;
+            backupExecutor = Executors.newSingleThreadScheduledExecutor(
+                    new DefaultDaemonThreadFactory("JPA Network Server Executor"));
+            backupExecutor.scheduleWithFixedDelay(() -> {
+                if (dirty) {
+                    exportXML(engine, fileName);
+                    EngineFactory.removeOldCompressedXML(fileName, engine.getRetainedBackupLimit());
+                    dirty = false;
+                }
+            }, BACKUP_PERIOD, BACKUP_PERIOD, TimeUnit.HOURS);
+
+            if (runningCallback != null) {
+                runningCallback.run();
             }
 
-            if (attachmentServerStarted) {
-                attachmentTransferServer.stopServer();
+            try {
+                final CountDownLatch latch = stopLatch;
+                while (latch.getCount() != 0) {
+                    latch.await();
+                }
+            } catch (final InterruptedException ex) {
+                logger.log(Level.SEVERE, ex.getLocalizedMessage(), ex);
+                Thread.currentThread().interrupt();
             }
+        } catch (final RemoteSecurityException e) {
+            cleanup(fileName);
+            throw new EngineException("Invalid remote security configuration: " + e.getMessage());
+        } catch (final EngineException e) {
+            cleanup(fileName);
+            throw e;
+        } catch (final RuntimeException e) {
+            cleanup(fileName);
+            throw e;
+        }
+
+        cleanup(fileName);
+    }
+
+    private void cleanup(final String fileName) {
+        if (backupExecutor != null) {
+            backupExecutor.shutdownNow();
+            backupExecutor = null;
+        }
+        if (messageBusServer != null && localListener != null) {
+            messageBusServer.removeLocalListener(localListener);
+        }
+        localListener = null;
+        if (serverEngine != null) {
+            try {
+                exportXML(serverEngine, fileName);
+                EngineFactory.removeOldCompressedXML(fileName, serverEngine.getRetainedBackupLimit());
+            } catch (final RuntimeException e) {
+                logger.log(Level.WARNING, "Unable to export a final XML backup", e);
+            }
+        }
+        if (messageBusServer != null) {
+            messageBusServer.setShutdownHandler(null);
+            messageBusServer.stopServer();
+            messageBusServer = null;
+        }
+        serverEngine = null;
+        if (em != null) {
+            try {
+                em.close();
+            } catch (final RuntimeException e) {
+                logger.log(Level.FINE, "Error closing the server EntityManager", e);
+            }
+            em = null;
+        }
+        if (factory != null) {
+            try {
+                factory.close();
+            } catch (final RuntimeException e) {
+                logger.log(Level.FINE, "Error closing the server EntityManagerFactory", e);
+            }
+            factory = null;
+        }
+        if (attachmentTransferServer != null) {
+            attachmentTransferServer.stopServer();
+            attachmentTransferServer = null;
+        }
+        if (distributedLockServer != null) {
+            distributedLockServer.stopServer();
+            distributedLockServer = null;
+        }
+        if (jdbcGateway != null) {
+            jdbcGateway.stop();
+            jdbcGateway = null;
+        }
+        if (databaseBackend != null) {
+            databaseBackend.stop();
+            databaseBackend = null;
+        }
+        runningCallback = null;
+        dirty = false;
+        logger.info("Secure network server stopped");
+    }
+
+    private DatabaseBackend startDatabaseBackend(final DataStoreType dataStoreType, final String fileName)
+            throws EngineException {
+        final Path databaseFile = Paths.get(fileName).toAbsolutePath().normalize();
+        final String basePath = FileUtils.stripFileExtension(databaseFile.toString());
+
+        switch (dataStoreType) {
+            case H2_DATABASE:
+            case H2MV_DATABASE:
+                try {
+                    final String[] arguments = {
+                            "-tcpPort", "0",
+                            "-tcpDaemon",
+                            "-ifNotExists",
+                            "-key", JpaConfiguration.UNIT_NAME, basePath
+                    };
+                    final org.h2.tools.Server h2Server =
+                            org.h2.tools.Server.createTcpServer(arguments).start();
+                    final int backendPort = h2Server.getPort();
+                    if (backendPort <= 0) {
+                        h2Server.stop();
+                        throw new EngineException("Unable to start the internal H2 database backend");
+                    }
+                    logger.log(Level.INFO, "Internal loopback H2 backend started on port: {0}", backendPort);
+                    return new DatabaseBackend(backendPort, h2Server, null);
+                } catch (final SQLException e) {
+                    logger.log(Level.SEVERE, "Could not start the database server",
+                            DiagnosticRedactor.databaseFailure(e));
+                    throw new EngineException("Could not start the database server");
+                }
+            case HSQL_DATABASE:
+                try {
+                    final int backendPort = allocateLoopbackPort();
+                    final org.hsqldb.server.Server hsqlServer = new org.hsqldb.server.Server();
+                    hsqlServer.setAddress(LOOPBACK);
+                    hsqlServer.setPort(backendPort);
+                    hsqlServer.setDaemon(true);
+                    hsqlServer.setNoSystemExit(true);
+                    hsqlServer.setSilent(true);
+                    hsqlServer.setDatabaseName(0, JpaConfiguration.UNIT_NAME);
+                    hsqlServer.setDatabasePath(0, "file:" + basePath);
+                    hsqlServer.start();
+                    waitForHsqlOnline(hsqlServer);
+                    logger.log(Level.INFO,
+                            "Internal loopback HSQLDB backend started on port: {0}", backendPort);
+                    return new DatabaseBackend(backendPort, null, hsqlServer);
+                } catch (final IOException e) {
+                    logger.log(Level.SEVERE, "Could not allocate a loopback database port", e);
+                    throw new EngineException("Could not allocate a loopback database port");
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new EngineException("Interrupted starting the database server");
+                }
+            default:
+                throw new EngineException("Unsupported database type for server usage");
         }
     }
 
-    private void runH2Server(final String fileName, final int port, final char[] password) {
-        org.h2.tools.Server server = null;
-
-        try {
-            final List<String> serverArgs = new ArrayList<>();
-
-            serverArgs.add("-tcpPort");
-            serverArgs.add(String.valueOf(port));
-            serverArgs.add("-tcpAllowOthers");
-
-            /*boolean useSSL = Boolean.parseBoolean(System.getProperties().getProperty(EncryptionManager.ENCRYPTION_FLAG));
-
-            if (useSSL) {
-                serverArgs.add("-tcpSSL");
-            }*/
-
-            server = org.h2.tools.Server.createTcpServer(serverArgs.toArray(new String[0]));
-            server.start();
-
-        } catch (final SQLException e) {
-            logger.log(Level.SEVERE, "Could not start the database server", DiagnosticRedactor.databaseFailure(e));
-        }
-
-        // Start the message server and engine, this should block until closed
-        try {
-            run(DataStoreType.H2_DATABASE, fileName, port, password);
-        } catch (final EngineException e) {
-            LogUtil.logSevere(JpaNetworkServer.class, e);
-        }
-
-        if (server != null) {
-            server.stop();
+    private static int allocateLoopbackPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(InetAddress.getByName(LOOPBACK), 0), 1);
+            return socket.getLocalPort();
         }
     }
 
-    private void runHsqldbServer(final String fileName, final int port, final char[] password) {
-        org.hsqldb.server.Server hsqlServer = new org.hsqldb.server.Server();
-
-        hsqlServer.setPort(port);
-        hsqlServer.setDatabaseName(0, JpaConfiguration.UNIT_NAME);    // the alias
-        hsqlServer.setDatabasePath(0, "file:" + FileUtils.stripFileExtension(fileName));
-
-        hsqlServer.start();
-
-        // Start the message server and engine, this should block until closed
-        try {
-            run(DataStoreType.HSQL_DATABASE, fileName, port, password);
-        } catch (final EngineException e) {
-            LogUtil.logSevere(JpaNetworkServer.class, e);
+    private static void waitForHsqlOnline(final org.hsqldb.server.Server hsqlServer)
+            throws InterruptedException, EngineException {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            final int state = hsqlServer.getState();
+            if (state == org.hsqldb.server.ServerConstants.SERVER_STATE_ONLINE) {
+                return;
+            }
+            if (state == org.hsqldb.server.ServerConstants.SERVER_STATE_SHUTDOWN) {
+                break;
+            }
+            Thread.sleep(25L);
         }
-
         hsqlServer.stop();
+        throw new EngineException("HSQLDB backend did not start");
     }
 
     /**
-     * stops this server.
+     * Stops this server and waits for the startup method to finish cleanup.
      */
-    private synchronized void stopServer() {
-        stopLatch.countDown();  // will result in zero which will trigger a stop
+    public void stopServer() {
+        if (!stopping) {
+            stopping = true;
+            stopLatch.countDown();
+        }
     }
 
-    private Engine createEngine(final DataStoreType dataStoreType, final String fileName, final int port,
-                                final char[] password) {
+    private Engine createEngine(final DataStoreType dataStoreType, final int backendPort,
+                                final char[] password, final LockManager lockManager,
+                                final AttachmentManager attachmentManager) {
 
-        final Properties properties = JpaConfiguration.getClientProperties(dataStoreType, fileName, EngineFactory.LOCALHOST, port,
-                password);
+        final Properties properties = JpaConfiguration.getInternalProperties(dataStoreType, backendPort, password);
 
         Engine engine = null;
 
         try {
             // An exception will be thrown if the password is not correct, or the database did not have a password
             if (SqlUtils.isConnectionValid(properties)) {
-
-                /* specifies the unit name and properties.  Unit name can be used to specify a different persistence
-                   unit defined in persistence.xml */
                 factory = Persistence.createEntityManagerFactory(JpaConfiguration.UNIT_NAME, properties);
                 em = factory.createEntityManager();
 
-                distributedLockManager = new DistributedLockManager(EngineFactory.LOCALHOST, port + LOCK_SERVER_INCREMENT);
-                distributedLockManager.connectToServer(password);
+                logger.info("Created secure local JPA container and engine");
 
-                distributedAttachmentManager = new DistributedAttachmentManager(EngineFactory.LOCALHOST, port + TRANSFER_SERVER_INCREMENT);
-                distributedAttachmentManager.connectToServer(password);
-
-                logger.info("Created local JPA container and engine");
-
-                engine = new Engine(new JpaEngineDAO(em, true), distributedLockManager, distributedAttachmentManager,
+                engine = new Engine(new JpaEngineDAO(em, true), lockManager, attachmentManager,
                         SERVER_ENGINE); // treat as a remote engine
             }
         } catch (final Exception e) {
@@ -341,5 +453,40 @@ public class JpaNetworkServer {
         ArrayList<StoredObject> list = new ArrayList<>(engine.getStoredObjects());
 
         EngineFactory.exportCompressedXML(fileName, list);
+    }
+
+    private static final class DatabaseBackend {
+
+        private final int port;
+        private final org.h2.tools.Server h2Server;
+        private final org.hsqldb.server.Server hsqlServer;
+
+        private DatabaseBackend(final int port, final org.h2.tools.Server h2Server,
+                                final org.hsqldb.server.Server hsqlServer) {
+            this.port = port;
+            this.h2Server = h2Server;
+            this.hsqlServer = hsqlServer;
+        }
+
+        private int port() {
+            return port;
+        }
+
+        private void stop() {
+            if (h2Server != null) {
+                try {
+                    h2Server.stop();
+                } catch (final RuntimeException e) {
+                    logger.log(Level.FINE, "Error stopping the H2 backend", e);
+                }
+            }
+            if (hsqlServer != null) {
+                try {
+                    hsqlServer.stop();
+                } catch (final RuntimeException e) {
+                    logger.log(Level.FINE, "Error stopping the HSQLDB backend", e);
+                }
+            }
+        }
     }
 }

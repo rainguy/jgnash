@@ -9,15 +9,17 @@ import java.util.List;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
+import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -81,9 +83,13 @@ public final class AttachmentTransferServer {
     private final RemoteConnectionLimiter limiter;
     private final RemoteLimits limits;
     private final AttachmentManager attachmentManager;
+    private final int cleanupThreads;
+    private final int maxCleanupQueue;
     private final ChannelGroup channelGroup = new DefaultChannelGroup("attachment-server", GlobalEventExecutor.INSTANCE);
     private final Set<AttachmentServerDelegate> delegates = ConcurrentHashMap.newKeySet();
     private final AtomicInteger pendingCleanups = new AtomicInteger();
+    private final Queue<Runnable> deferredCleanups = new ConcurrentLinkedQueue<>();
+    private final Object cleanupShutdownLock = new Object();
 
     private Channel serverChannel;
     private EventLoopGroup bossGroup;
@@ -91,6 +97,7 @@ public final class AttachmentTransferServer {
     private ScheduledExecutorService scheduler;
     private ExecutorService cleanupExecutor;
     private Semaphore transferPermits;
+    private Semaphore cleanupSlots;
 
     public AttachmentTransferServer(final int port, final Path attachmentPath,
                                     final RemoteSecurityContext security) {
@@ -100,16 +107,28 @@ public final class AttachmentTransferServer {
     public AttachmentTransferServer(final int port, final Path attachmentPath,
                                     final RemoteSecurityContext security,
                                     final RemoteConnectionLimiter limiter) {
-        this(port, security, limiter, new AttachmentStore(attachmentPath, security.limits()));
+        this(port, security, limiter, new AttachmentStore(attachmentPath, security.limits()),
+                CLEANUP_THREADS, MAX_CLEANUP_QUEUE);
     }
 
     AttachmentTransferServer(final int port, final RemoteSecurityContext security,
                              final RemoteConnectionLimiter limiter, final AttachmentStore store) {
+        this(port, security, limiter, store, CLEANUP_THREADS, MAX_CLEANUP_QUEUE);
+    }
+
+    AttachmentTransferServer(final int port, final RemoteSecurityContext security,
+                             final RemoteConnectionLimiter limiter, final AttachmentStore store,
+                             final int cleanupThreads, final int maxCleanupQueue) {
+        if (cleanupThreads < 1 || maxCleanupQueue < 1) {
+            throw new IllegalArgumentException("Attachment cleanup capacity must be positive");
+        }
         this.port = port;
         this.security = security;
         this.limiter = limiter;
         this.limits = security.limits();
         this.store = store;
+        this.cleanupThreads = cleanupThreads;
+        this.maxCleanupQueue = maxCleanupQueue;
         this.attachmentManager = new StoreAttachmentManager(store);
     }
 
@@ -136,11 +155,12 @@ public final class AttachmentTransferServer {
 
         scheduler = Executors.newSingleThreadScheduledExecutor(
                 new DefaultDaemonThreadFactory("jGnash Attachment Scheduler"));
-        cleanupExecutor = new ThreadPoolExecutor(CLEANUP_THREADS, CLEANUP_THREADS, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(MAX_CLEANUP_QUEUE),
+        cleanupExecutor = new ThreadPoolExecutor(cleanupThreads, cleanupThreads, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(maxCleanupQueue),
                 new DefaultDaemonThreadFactory("jGnash Attachment Cleanup"),
                 new ThreadPoolExecutor.AbortPolicy());
         transferPermits = new Semaphore(limits.maxConcurrentAttachmentTransfers());
+        cleanupSlots = new Semaphore(cleanupThreads + maxCleanupQueue);
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
 
@@ -196,11 +216,6 @@ public final class AttachmentTransferServer {
             scheduler.shutdownNow();
             scheduler = null;
         }
-        if (cleanupExecutor != null) {
-            cleanupExecutor.shutdownNow();
-            cleanupExecutor = null;
-        }
-        store.cleanupTemporaryFiles();
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             bossGroup = null;
@@ -209,7 +224,103 @@ public final class AttachmentTransferServer {
             workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             workerGroup = null;
         }
+        shutdownCleanupExecutor();
+        store.cleanupTemporaryFiles();
         logger.info("Secure attachment server stopped");
+    }
+
+    private void shutdownCleanupExecutor() {
+        final ExecutorService current;
+        synchronized (cleanupShutdownLock) {
+            current = cleanupExecutor;
+            cleanupExecutor = null;
+        }
+        if (current instanceof ThreadPoolExecutor pool) {
+            pool.shutdown();
+            try {
+                if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+                    final List<Runnable> abandoned = pool.shutdownNow();
+                    for (final Runnable task : abandoned) {
+                        runCleanupTask(task);
+                    }
+                    if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+                        logger.warning("Attachment cleanup executor did not terminate cleanly");
+                    }
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                for (final Runnable task : pool.shutdownNow()) {
+                    runCleanupTask(task);
+                }
+            }
+        } else if (current != null) {
+            for (final Runnable task : current.shutdownNow()) {
+                runCleanupTask(task);
+            }
+        }
+        drainDeferredCleanups();
+    }
+
+    private boolean tryAcquireCleanupSlot() {
+        final Semaphore slots = cleanupSlots;
+        return slots != null && slots.tryAcquire();
+    }
+
+    private void releaseCleanupSlot() {
+        final Semaphore slots = cleanupSlots;
+        if (slots != null) {
+            slots.release();
+        }
+    }
+
+    private void runCleanupTask(final Runnable task) {
+        try {
+            task.run();
+        } catch (final RuntimeException e) {
+            logger.log(Level.WARNING, "Attachment cleanup task failed", e);
+        }
+    }
+
+    private void drainDeferredCleanups() {
+        Runnable task;
+        while ((task = deferredCleanups.poll()) != null) {
+            runCleanupTask(task);
+        }
+    }
+
+    private boolean submitCleanup(final Runnable task) {
+        pendingCleanups.incrementAndGet();
+        final Runnable wrapped = () -> {
+            try {
+                task.run();
+            } finally {
+                pendingCleanups.decrementAndGet();
+            }
+        };
+        boolean runInline = false;
+        boolean queued = false;
+        synchronized (cleanupShutdownLock) {
+            final ExecutorService executor = cleanupExecutor;
+            if (executor == null) {
+                runInline = true;
+            } else {
+                try {
+                    executor.execute(wrapped);
+                    queued = true;
+                } catch (final RejectedExecutionException e) {
+                    if (executor.isShutdown()) {
+                        runInline = true;
+                    } else {
+                        deferredCleanups.add(wrapped);
+                        logger.warning("Attachment cleanup queue is full; deferred cleanup retained for shutdown drain");
+                    }
+                }
+            }
+        }
+        if (runInline) {
+            runCleanupTask(wrapped);
+        }
+        return queued || runInline;
     }
 
     private final class AttachmentServerDelegate implements RemoteServerDelegate {
@@ -325,6 +436,11 @@ public final class AttachmentTransferServer {
                 send(session, RemoteOpcodes.ATTACH_UPLOAD_ERROR, requestId + " " + BUSY);
                 return;
             }
+            if (!tryAcquireCleanupSlot()) {
+                transferPermits.release();
+                send(session, RemoteOpcodes.ATTACH_UPLOAD_ERROR, requestId + " " + BUSY);
+                return;
+            }
             AttachmentStore.UploadHandle handle = null;
             boolean registered = false;
             try {
@@ -364,7 +480,9 @@ public final class AttachmentTransferServer {
                 if (!registered) {
                     transferPermits.release();
                     if (handle != null) {
-                        abortUploadHandle(handle);
+                        abortUploadHandle(handle, AttachmentTransferServer.this::releaseCleanupSlot);
+                    } else {
+                        releaseCleanupSlot();
                     }
                 }
             }
@@ -440,11 +558,17 @@ public final class AttachmentTransferServer {
                 send(session, RemoteOpcodes.ATTACH_DOWNLOAD_ERROR, requestId + " " + BUSY);
                 return;
             }
+            if (!tryAcquireCleanupSlot()) {
+                transferPermits.release();
+                send(session, RemoteOpcodes.ATTACH_DOWNLOAD_ERROR, requestId + " " + BUSY);
+                return;
+            }
             final AttachmentStore.DownloadHandle handle;
             try {
                 handle = store.openDownload(name);
             } catch (final IOException e) {
                 transferPermits.release();
+                releaseCleanupSlot();
                 final String code = e.getMessage() != null
                         && (e.getMessage().contains("maximum") || e.getMessage().contains("regular")
                         || e.getMessage().contains("symbolic") || e.getMessage().contains("No such"))
@@ -456,7 +580,8 @@ public final class AttachmentTransferServer {
             synchronized (transferLock) {
                 if (closed.get() || !session.isOpen()) {
                     handle.close();
-                    transferPermits.release();
+                    active.releasePermit();
+                    active.releaseCleanupSlot();
                     return;
                 }
                 downloads.put(requestId, active);
@@ -466,7 +591,8 @@ public final class AttachmentTransferServer {
                 } catch (final RejectedExecutionException e) {
                     downloads.remove(requestId, active);
                     handle.close();
-                    transferPermits.release();
+                    active.releasePermit();
+                    active.releaseCleanupSlot();
                     return;
                 }
             }
@@ -568,6 +694,8 @@ public final class AttachmentTransferServer {
                     active.handle.close();
                 } catch (final RuntimeException ignored) {
                     // ignore close failure
+                } finally {
+                    active.releaseCleanupSlot();
                 }
             });
             if (!success && notify) {
@@ -585,7 +713,9 @@ public final class AttachmentTransferServer {
             cancelDeadline(active.deadline);
             active.releasePermit();
             if (!success) {
-                abortUploadHandle(active.handle);
+                abortUploadHandle(active.handle, active::releaseCleanupSlot);
+            } else {
+                active.releaseCleanupSlot();
             }
             if (notify) {
                 sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE,
@@ -593,36 +723,18 @@ public final class AttachmentTransferServer {
             }
         }
 
-        private void abortUploadHandle(final AttachmentStore.UploadHandle handle) {
+        private void abortUploadHandle(final AttachmentStore.UploadHandle handle, final Runnable onDone) {
             submitCleanup(() -> {
                 try {
                     handle.abort();
                 } catch (final RuntimeException ignored) {
                     // ignore cleanup failure
+                } finally {
+                    if (onDone != null) {
+                        onDone.run();
+                    }
                 }
             });
-        }
-
-        private boolean submitCleanup(final Runnable task) {
-            final ExecutorService executor = cleanupExecutor;
-            if (executor == null) {
-                return false;
-            }
-            pendingCleanups.incrementAndGet();
-            try {
-                executor.execute(() -> {
-                    try {
-                        task.run();
-                    } finally {
-                        pendingCleanups.decrementAndGet();
-                    }
-                });
-                return true;
-            } catch (final RejectedExecutionException e) {
-                pendingCleanups.decrementAndGet();
-                logger.warning("Attachment cleanup queue is full; deferring cleanup to shutdown");
-                return false;
-            }
         }
 
         private void send(final RemoteSession session, final String opcode, final String text)
@@ -686,11 +798,18 @@ public final class AttachmentTransferServer {
 
         private abstract class ActiveTransfer {
             private final AtomicBoolean permitReleased = new AtomicBoolean(false);
+            private final AtomicBoolean cleanupSlotReleased = new AtomicBoolean(false);
             volatile ScheduledFuture<?> deadline;
 
             void releasePermit() {
                 if (permitReleased.compareAndSet(false, true)) {
                     transferPermits.release();
+                }
+            }
+
+            void releaseCleanupSlot() {
+                if (cleanupSlotReleased.compareAndSet(false, true)) {
+                    AttachmentTransferServer.this.releaseCleanupSlot();
                 }
             }
         }

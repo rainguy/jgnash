@@ -17,8 +17,11 @@
  */
 package jgnash.engine.remote;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -143,9 +146,9 @@ class RemoteLimiterAndThrottleTest {
         limiter.recordFailure("10.0.0.30");
         assertTrue(limiter.isBlocked("10.0.0.30"));
         assertEquals(1, limiter.trackedFailureCount());
-        Thread.sleep(80L);
+        Thread.sleep(300L);
         assertFalse(limiter.isBlocked("10.0.0.30"));
-        assertEquals(0, limiter.trackedFailureCount(), "expired backoff state must be released");
+        assertEquals(0, limiter.trackedFailureCount(), "quiet-period expired failure state must be released");
 
         for (int i = 0; i < 8; i++) {
             limiter.recordFailure("10.0.0.31");
@@ -173,6 +176,58 @@ class RemoteLimiterAndThrottleTest {
         assertTrue(bounded.isBlocked(newest), "recent active backoff must remain enforced");
         assertNull(bounded.tryAcquire(RemoteChannel.BUS, newest));
         assertNotNull(bounded.tryAcquire(RemoteChannel.BUS, "10.2.0.1"));
+    }
+
+    @Test
+    void sequentialFailuresEscalateCooldownAcrossAdmittedRetriesAndResetAfterSuccessOrQuietPeriod() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(4)
+                .failedAuthBackoffBaseMillis(100)
+                .failedAuthBackoffMaxMillis(400)
+                .failedAuthBlockDurationMillis(500)
+                .build();
+        final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(limits);
+        final String ip = "10.0.0.41";
+
+        limiter.recordFailure(ip);
+        assertEquals(1, limiter.consecutiveFailureCount(ip));
+        assertEquals(100L, limiter.lastBackoffMillis(ip));
+
+        awaitEligibleRetry(limiter, ip);
+        limiter.recordFailure(ip);
+        assertEquals(2, limiter.consecutiveFailureCount(ip));
+        assertEquals(200L, limiter.lastBackoffMillis(ip), "admitted retry must escalate the cooldown");
+
+        awaitEligibleRetry(limiter, ip);
+        limiter.recordFailure(ip);
+        assertEquals(3, limiter.consecutiveFailureCount(ip));
+        assertEquals(400L, limiter.lastBackoffMillis(ip), "sequential failures must keep doubling");
+
+        awaitEligibleRetry(limiter, ip);
+        limiter.recordFailure(ip);
+        assertEquals(4, limiter.consecutiveFailureCount(ip));
+        assertEquals(400L, limiter.lastBackoffMillis(ip), "backoff must cap at failedAuthBackoffMaxMillis");
+
+        limiter.recordSuccess(ip);
+        assertEquals(0, limiter.consecutiveFailureCount(ip));
+        assertEquals(0, limiter.trackedFailureCount());
+        limiter.recordFailure(ip);
+        assertEquals(1, limiter.consecutiveFailureCount(ip));
+        assertEquals(100L, limiter.lastBackoffMillis(ip), "success must reset backoff escalation");
+
+        Thread.sleep(650L);
+        assertFalse(limiter.isBlocked(ip));
+        assertEquals(0, limiter.trackedFailureCount(), "quiet period must expire the failure streak");
+        limiter.recordFailure(ip);
+        assertEquals(1, limiter.consecutiveFailureCount(ip), "failure after quiet period must restart the streak");
+        assertEquals(100L, limiter.lastBackoffMillis(ip), "failure after quiet period must use the base cooldown");
+    }
+
+    private static void awaitEligibleRetry(final RemoteConnectionLimiter limiter, final String ip) {
+        await().atMost(3, TimeUnit.SECONDS).until(() -> !limiter.isBlocked(ip));
+        final RemoteConnectionLimiter.Reservation reservation = limiter.tryAcquire(RemoteChannel.BUS, ip);
+        assertNotNull(reservation, "eligible address must be admitted for the retry");
+        reservation.release();
     }
 
     @Test

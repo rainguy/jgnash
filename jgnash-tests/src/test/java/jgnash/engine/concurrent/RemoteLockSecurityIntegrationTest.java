@@ -18,15 +18,23 @@
 package jgnash.engine.concurrent;
 
 import java.nio.file.Path;
+import java.security.cert.X509Certificate;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+import jgnash.engine.remote.RemoteCapability;
 import jgnash.engine.remote.RemoteChannel;
 import jgnash.engine.remote.RemoteFrame;
 import jgnash.engine.remote.RemoteLimits;
 import jgnash.engine.remote.RemoteOpcodes;
 import jgnash.engine.remote.RemoteProtocol;
 import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.engine.remote.RemoteSecurityTestSupport;
+import jgnash.engine.remote.RemoteSession;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -34,6 +42,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -226,6 +235,164 @@ class RemoteLockSecurityIntegrationTest {
             assertTrue(allowed.connectToServer());
         } finally {
             allowed.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void undeliverableGrantReplyIsRolledBackWithoutWaitingForSessionDisconnect() throws Exception {
+        final CountDownLatch firstClosed = new CountDownLatch(1);
+        final RejectedGrantSession failing = new RejectedGrantSession("failing-grant-session", firstClosed);
+        server.processFrame(failing, lockFrame("req-1", "LOCK", "grant-lock", "1", "WRITE"));
+        assertTrue(firstClosed.await(5, TimeUnit.SECONDS),
+                "failed grant reply must close the session instead of leaving it open");
+
+        final CollectingLockSession second = new CollectingLockSession("second-grant-session");
+        server.processFrame(second, lockFrame("req-2", "LOCK", "grant-lock", "1", "WRITE"));
+        await().atMost(5, TimeUnit.SECONDS).until(() -> second.reply.get() != null);
+        assertEquals("req-2 OK", second.reply.get(),
+                "rolled-back grant must let another owner acquire without waiting for client disconnect");
+
+        second.reply.set(null);
+        server.processFrame(second, lockFrame("req-3", "UNLOCK", "grant-lock", "1", "WRITE"));
+        await().atMost(5, TimeUnit.SECONDS).until(() -> second.reply.get() != null);
+        assertEquals("req-3 OK", second.reply.get());
+    }
+
+    private static RemoteFrame lockFrame(final String requestId, final String action, final String lockId,
+                                         final String threadId, final String type) {
+        final String payload = requestId + ' ' + action + ' ' + RemoteProtocol.encodeBase64Url(lockId)
+                + ' ' + threadId + ' ' + type;
+        return new RemoteFrame('C', RemoteChannel.LOCK, "client-session", 1L, RemoteOpcodes.LOCK,
+                RemoteProtocol.payloadUtf8(payload));
+    }
+
+    private static final class RejectedGrantSession implements RemoteSession {
+        private final String sessionId;
+        private final CountDownLatch closed;
+
+        private RejectedGrantSession(final String sessionId, final CountDownLatch closed) {
+            this.sessionId = sessionId;
+            this.closed = closed;
+        }
+
+        @Override
+        public String getSessionId() {
+            return sessionId;
+        }
+
+        @Override
+        public String getPrincipal() {
+            return "LOCK_CLIENT";
+        }
+
+        @Override
+        public Set<RemoteCapability> getCapabilities() {
+            return Set.of(RemoteCapability.LOCK);
+        }
+
+        @Override
+        public X509Certificate getPeerCertificate() {
+            return null;
+        }
+
+        @Override
+        public RemoteChannel getChannel() {
+            return RemoteChannel.LOCK;
+        }
+
+        @Override
+        public String getRemoteAddress() {
+            return "127.0.0.1";
+        }
+
+        @Override
+        public boolean isOpen() {
+            return closed.getCount() > 0;
+        }
+
+        @Override
+        public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
+            throw new RemoteSecurityException("Outbound remote frame queue is full");
+        }
+
+        @Override
+        public void requireCapability(final RemoteCapability capability) {
+            // fake session is pre-authorized
+        }
+
+        @Override
+        public void failProtocol(final String reason) {
+            // no-op
+        }
+
+        @Override
+        public void close() {
+            closed.countDown();
+        }
+    }
+
+    private static final class CollectingLockSession implements RemoteSession {
+        private final String sessionId;
+        private final AtomicReference<String> reply = new AtomicReference<>();
+
+        private CollectingLockSession(final String sessionId) {
+            this.sessionId = sessionId;
+        }
+
+        @Override
+        public String getSessionId() {
+            return sessionId;
+        }
+
+        @Override
+        public String getPrincipal() {
+            return "LOCK_CLIENT";
+        }
+
+        @Override
+        public Set<RemoteCapability> getCapabilities() {
+            return Set.of(RemoteCapability.LOCK);
+        }
+
+        @Override
+        public X509Certificate getPeerCertificate() {
+            return null;
+        }
+
+        @Override
+        public RemoteChannel getChannel() {
+            return RemoteChannel.LOCK;
+        }
+
+        @Override
+        public String getRemoteAddress() {
+            return "127.0.0.1";
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
+            assertEquals(RemoteOpcodes.LOCK_RESULT, opcode);
+            reply.set(RemoteProtocol.decodeUtf8(payload, limits.maxMessageBytes()));
+        }
+
+        @Override
+        public void requireCapability(final RemoteCapability capability) {
+            // fake session is pre-authorized
+        }
+
+        @Override
+        public void failProtocol(final String reason) {
+            // no-op
+        }
+
+        @Override
+        public void close() {
+            // no-op
         }
     }
 

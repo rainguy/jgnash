@@ -199,11 +199,108 @@ public class DistributedLockServer {
         logger.info("Distributed Lock Server Stopped");
     }
 
-    private void sendResult(final RemoteSession session, final String requestId, final String status) {
+    private boolean sendResult(final RemoteSession session, final String requestId, final String status) {
         try {
             session.send(RemoteOpcodes.LOCK_RESULT, RemoteProtocol.payloadUtf8(requestId + ' ' + status));
+            return true;
         } catch (final RemoteSecurityException e) {
             logger.log(Level.FINE, "Unable to send lock result", e);
+            return false;
+        }
+    }
+
+    void processFrame(final RemoteSession session, final RemoteFrame frame) {
+        try {
+            session.requireCapability(RemoteCapability.LOCK);
+            if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
+                return;
+            }
+            if (!RemoteOpcodes.LOCK.equals(frame.opcode())) {
+                throw new RemoteSecurityException("Unsupported lock opcode");
+            }
+
+            final String text = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+            final String[] fields = RemoteProtocol.strictFields(text, 5);
+            final String requestId = fields[0];
+            RemoteProtocol.validateRequestId(requestId);
+            final String action = fields[1];
+            if (!LOCK.equals(action) && !UNLOCK.equals(action)) {
+                throw new RemoteSecurityException("Unsupported lock action");
+            }
+            final String lockId = RemoteProtocol.decodeBase64Url(fields[2], MAX_LOCK_ID_BYTES);
+            validateLockId(lockId);
+            final String threadId = fields[3];
+            if (!THREAD_ID_PATTERN.matcher(threadId).matches()) {
+                throw new RemoteSecurityException("Invalid remote lock thread identifier");
+            }
+            final String type = fields[4];
+            final boolean write;
+            if (LOCK_TYPE_WRITE.equals(type)) {
+                write = true;
+            } else if (LOCK_TYPE_READ.equals(type)) {
+                write = false;
+            } else {
+                throw new RemoteSecurityException("Invalid remote lock type");
+            }
+
+            final String owner = session.getSessionId() + ':' + threadId;
+            final ExecutorService executor = requestExecutor;
+            final Semaphore pending = pendingRequests;
+            if (executor == null || pending == null) {
+                sendResult(session, requestId, "BUSY");
+                return;
+            }
+
+            if (UNLOCK.equals(action)) {
+                try {
+                    executor.execute(() -> sendResult(session, requestId,
+                            registry.release(lockId, owner, write) ? "OK" : "ERROR"));
+                } catch (final RejectedExecutionException e) {
+                    sendResult(session, requestId, "BUSY");
+                }
+                return;
+            }
+
+            if (!pending.tryAcquire()) {
+                sendResult(session, requestId, "BUSY");
+                return;
+            }
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
+            final String sessionId = session.getSessionId();
+            final Set<AtomicBoolean> sessionPending =
+                    pendingBySession.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet());
+            sessionPending.add(cancelled);
+            try {
+                executor.execute(() -> {
+                    try {
+                        final LockRegistry.Result result = registry.acquire(lockId, owner, write,
+                                limits.maxLockWaitSeconds() * 1000L, cancelled::get);
+                        final String reply = cancelled.get() ? "ERROR" : switch (result) {
+                            case OK -> "OK";
+                            case TIMEOUT -> "TIMEOUT";
+                            case ERROR -> "ERROR";
+                        };
+                        if (!sendResult(session, requestId, reply)) {
+                            if ("OK".equals(reply)) {
+                                registry.release(lockId, owner, write);
+                                logger.warning("Rolled back undeliverable lock grant after reply failure");
+                            }
+                            session.close();
+                        }
+                    } finally {
+                        sessionPending.remove(cancelled);
+                        pending.release();
+                    }
+                });
+            } catch (final RejectedExecutionException e) {
+                sessionPending.remove(cancelled);
+                pending.release();
+                sendResult(session, requestId, "BUSY");
+            }
+        } catch (final RemoteSecurityException e) {
+            session.failProtocol(e.getMessage());
+        } catch (final RuntimeException e) {
+            session.failProtocol("Malformed remote lock request");
         }
     }
 
@@ -217,92 +314,7 @@ public class DistributedLockServer {
 
         @Override
         public void onFrame(final RemoteSession session, final RemoteFrame frame) {
-            try {
-                session.requireCapability(RemoteCapability.LOCK);
-                if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
-                    return;
-                }
-                if (!RemoteOpcodes.LOCK.equals(frame.opcode())) {
-                    throw new RemoteSecurityException("Unsupported lock opcode");
-                }
-
-                final String text = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
-                final String[] fields = RemoteProtocol.strictFields(text, 5);
-                final String requestId = fields[0];
-                RemoteProtocol.validateRequestId(requestId);
-                final String action = fields[1];
-                if (!LOCK.equals(action) && !UNLOCK.equals(action)) {
-                    throw new RemoteSecurityException("Unsupported lock action");
-                }
-                final String lockId = RemoteProtocol.decodeBase64Url(fields[2], MAX_LOCK_ID_BYTES);
-                validateLockId(lockId);
-                final String threadId = fields[3];
-                if (!THREAD_ID_PATTERN.matcher(threadId).matches()) {
-                    throw new RemoteSecurityException("Invalid remote lock thread identifier");
-                }
-                final String type = fields[4];
-                final boolean write;
-                if (LOCK_TYPE_WRITE.equals(type)) {
-                    write = true;
-                } else if (LOCK_TYPE_READ.equals(type)) {
-                    write = false;
-                } else {
-                    throw new RemoteSecurityException("Invalid remote lock type");
-                }
-
-                final String owner = session.getSessionId() + ':' + threadId;
-                final ExecutorService executor = requestExecutor;
-                final Semaphore pending = pendingRequests;
-                if (executor == null || pending == null) {
-                    sendResult(session, requestId, "BUSY");
-                    return;
-                }
-
-                if (UNLOCK.equals(action)) {
-                    try {
-                        executor.execute(() -> sendResult(session, requestId,
-                                registry.release(lockId, owner, write) ? "OK" : "ERROR"));
-                    } catch (final RejectedExecutionException e) {
-                        sendResult(session, requestId, "BUSY");
-                    }
-                    return;
-                }
-
-                if (!pending.tryAcquire()) {
-                    sendResult(session, requestId, "BUSY");
-                    return;
-                }
-                final AtomicBoolean cancelled = new AtomicBoolean(false);
-                final String sessionId = session.getSessionId();
-                final Set<AtomicBoolean> sessionPending =
-                        pendingBySession.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet());
-                sessionPending.add(cancelled);
-                try {
-                    executor.execute(() -> {
-                        try {
-                            final LockRegistry.Result result = registry.acquire(lockId, owner, write,
-                                    limits.maxLockWaitSeconds() * 1000L, cancelled::get);
-                            final String reply = cancelled.get() ? "ERROR" : switch (result) {
-                                case OK -> "OK";
-                                case TIMEOUT -> "TIMEOUT";
-                                case ERROR -> "ERROR";
-                            };
-                            sendResult(session, requestId, reply);
-                        } finally {
-                            sessionPending.remove(cancelled);
-                            pending.release();
-                        }
-                    });
-                } catch (final RejectedExecutionException e) {
-                    sessionPending.remove(cancelled);
-                    pending.release();
-                    sendResult(session, requestId, "BUSY");
-                }
-            } catch (final RemoteSecurityException e) {
-                session.failProtocol(e.getMessage());
-            } catch (final RuntimeException e) {
-                session.failProtocol("Malformed remote lock request");
-            }
+            processFrame(session, frame);
         }
 
         @Override

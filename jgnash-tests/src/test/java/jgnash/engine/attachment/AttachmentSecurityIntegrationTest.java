@@ -30,9 +30,11 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
@@ -109,13 +111,20 @@ class AttachmentSecurityIntegrationTest {
 
     private void startAttachmentServer(final RemoteLimits limits, final String rootName,
                                        final AttachmentStore store) throws Exception {
+        startAttachmentServer(limits, rootName, store, 2, 64);
+    }
+
+    private void startAttachmentServer(final RemoteLimits limits, final String rootName,
+                                       final AttachmentStore store,
+                                       final int cleanupThreads, final int maxCleanupQueue) throws Exception {
         serverLimits = limits;
         attachmentRoot = tempDir.resolve(rootName);
         final RemoteSecurityContext serverSecurity =
                 RemoteSecurityContext.server(support.serverConfig(limits, support.attachmentPolicy()));
         port = RemoteSecurityTestSupport.freePort();
         server = new AttachmentTransferServer(port, serverSecurity,
-                new jgnash.engine.remote.RemoteConnectionLimiter(limits), store);
+                new jgnash.engine.remote.RemoteConnectionLimiter(limits), store,
+                cleanupThreads, maxCleanupQueue);
         assertTrue(server.startServer());
     }
 
@@ -382,6 +391,121 @@ class AttachmentSecurityIntegrationTest {
         } finally {
             manager.disconnectFromServer();
         }
+    }
+
+    @Test
+    void productionClientStreamsLargeUploadAndDownloadByteExact() throws Exception {
+        final int size = 8 * 1024 * 1024;
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(16L * 1024 * 1024)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-large-production");
+
+        final byte[] uploadData = new byte[size];
+        for (int i = 0; i < size; i++) {
+            uploadData[i] = (byte) (i * 31 + 7);
+        }
+        final Path source = tempDir.resolve("large-production.bin");
+        Files.write(source, uploadData);
+
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", port,
+                clientSecurity(support.fullClient, limits));
+        try {
+            assertTrue(manager.connectToServer());
+            assertTrue(manager.addAttachment(source, true));
+            assertArrayEquals(uploadData, Files.readAllBytes(attachmentRoot.resolve("large-production.bin")),
+                    "large upload through the production client must match byte-for-byte");
+            final Path cachedUpload = manager.getAttachment("large-production.bin").get(10, TimeUnit.SECONDS);
+            assertNotNull(cachedUpload);
+            assertArrayEquals(uploadData, Files.readAllBytes(cachedUpload));
+
+            final byte[] downloadData = new byte[size];
+            for (int i = 0; i < size; i++) {
+                downloadData[i] = (byte) (i * 17 + 3);
+            }
+            final Path serverOnly = attachmentRoot.resolve("large-download.bin");
+            Files.write(serverOnly, downloadData);
+            final Path downloaded = manager.getAttachment("large-download.bin").get(15, TimeUnit.SECONDS);
+            assertNotNull(downloaded);
+            assertArrayEquals(downloadData, Files.readAllBytes(downloaded),
+                    "large download through the production client must match byte-for-byte");
+            awaitNoTempFiles(attachmentRoot);
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void cleanupSaturationRejectsBeforeOpeningAndShutdownDrainsOutstandingCleanups() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-cleanup-saturation"), limits, true);
+        startAttachmentServer(limits, "wire-cleanup-saturation", store, 1, 1);
+
+        try (RawAttachmentSession first = new RawAttachmentSession(support.fullClient)) {
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("slot-one.bin") + " 4");
+            assertTrue(first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).startsWith("req-1 "));
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(() -> store.cleanupCloseEntered.getCount() == 0);
+
+        try (RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("slot-two.bin") + " 4");
+            assertTrue(second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).startsWith("req-2 "));
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 2);
+        assertEquals(2, store.createdUploads.get());
+
+        try (RawAttachmentSession third = new RawAttachmentSession(support.fullClient)) {
+            third.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-3 " + RemoteProtocol.encodeBase64Url("slot-three.bin") + " 4");
+            assertEquals("req-3 BUSY", third.readPayload(RemoteOpcodes.ATTACH_UPLOAD_ERROR));
+        }
+        assertEquals(2, store.createdUploads.get(),
+                "saturated physical cleanup capacity must reject before opening a new handle");
+
+        final AttachmentTransferServer stopping = server;
+        server = null;
+        final CountDownLatch stopReturned = new CountDownLatch(1);
+        final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+        final Thread stopper = new Thread(() -> {
+            try {
+                stopping.stopServer();
+            } catch (final Throwable t) {
+                stopFailure.set(t);
+            } finally {
+                stopReturned.countDown();
+            }
+        }, "attachment-stop-test");
+        stopper.start();
+        Thread.sleep(200L);
+        store.releaseCleanupClose.countDown();
+        assertTrue(stopReturned.await(15, TimeUnit.SECONDS),
+                "shutdown must drain outstanding attachment cleanups");
+        assertNull(stopFailure.get());
+        assertEquals(0, stopping.pendingCleanups());
+        assertEquals(2, store.uploads().size());
+        assertTrue(store.uploads().stream().allMatch(StallingUploadHandle::isChannelClosed),
+                "shutdown drain must close every outstanding upload handle");
+        assertNoTempFiles(attachmentRoot);
+
+        final AttachmentStore.UploadHandle reuseTwo = store.openUpload("slot-two.bin", 4);
+        reuseTwo.abort();
+        final AttachmentStore.UploadHandle reuseOne = store.openUpload("slot-one.bin", 4);
+        reuseOne.abort();
+        assertNoTempFiles(attachmentRoot);
     }
 
     @Test
@@ -1088,31 +1212,54 @@ class AttachmentSecurityIntegrationTest {
         private final AtomicBoolean stallForceOnce = new AtomicBoolean(false);
         private final AtomicBoolean stallCloseOnce = new AtomicBoolean(false);
         private final AtomicBoolean stallMoveOnce = new AtomicBoolean(false);
+        private final AtomicBoolean stallEveryClose = new AtomicBoolean(false);
+        private final AtomicInteger createdUploads = new AtomicInteger();
+        private final List<StallingUploadHandle> uploads = new CopyOnWriteArrayList<>();
         private final CountDownLatch forceEntered = new CountDownLatch(1);
         private final CountDownLatch releaseForce = new CountDownLatch(1);
         private final CountDownLatch closeEntered = new CountDownLatch(1);
         private final CountDownLatch releaseClose = new CountDownLatch(1);
         private final CountDownLatch moveEntered = new CountDownLatch(1);
         private final CountDownLatch releaseMove = new CountDownLatch(1);
+        private final CountDownLatch cleanupCloseEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseCleanupClose = new CountDownLatch(1);
 
         private StallingAttachmentStore(final Path root, final RemoteLimits limits) {
+            this(root, limits, false);
+        }
+
+        private StallingAttachmentStore(final Path root, final RemoteLimits limits, final boolean stallAllCloses) {
             super(root, limits);
+            stallEveryClose.set(stallAllCloses);
         }
 
         @Override
         protected UploadHandle createUploadHandle(final String name, final Path tempPath, final FileChannel channel,
                                                   final long declaredSize) {
-            return new StallingUploadHandle(this, name, tempPath, channel, declaredSize);
+            createdUploads.incrementAndGet();
+            final StallingUploadHandle handle =
+                    new StallingUploadHandle(this, name, tempPath, channel, declaredSize);
+            uploads.add(handle);
+            return handle;
+        }
+
+        private List<StallingUploadHandle> uploads() {
+            return uploads;
         }
     }
 
     private static final class StallingUploadHandle extends AttachmentStore.UploadHandle {
         private final StallingAttachmentStore stallingStore;
+        private volatile boolean channelClosed;
 
         private StallingUploadHandle(final StallingAttachmentStore store, final String name, final Path tempPath,
                                      final FileChannel channel, final long declaredSize) {
             super(store, name, tempPath, channel, declaredSize);
             this.stallingStore = store;
+        }
+
+        private boolean isChannelClosed() {
+            return channelClosed;
         }
 
         @Override
@@ -1126,11 +1273,16 @@ class AttachmentSecurityIntegrationTest {
 
         @Override
         protected void closeChannel() throws IOException {
+            if (stallingStore.stallEveryClose.get()) {
+                stallingStore.cleanupCloseEntered.countDown();
+                awaitLatch(stallingStore.releaseCleanupClose);
+            }
             if (stallingStore.stallCloseOnce.compareAndSet(true, false)) {
                 stallingStore.closeEntered.countDown();
                 awaitLatch(stallingStore.releaseClose);
             }
             super.closeChannel();
+            channelClosed = true;
         }
 
         @Override

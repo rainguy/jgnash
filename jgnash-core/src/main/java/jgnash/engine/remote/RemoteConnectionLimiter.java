@@ -42,6 +42,7 @@ public final class RemoteConnectionLimiter {
     private final Map<String, Integer> activePerIp = new HashMap<>();
     private final LinkedHashMap<String, FailureState> failures = new LinkedHashMap<>();
     private final int maxTrackedFailures;
+    private final long quietPeriodNanos;
 
     private int activeTotal;
     private int activeUnauthenticated;
@@ -50,16 +51,21 @@ public final class RemoteConnectionLimiter {
         int consecutiveFailures;
         long nextAllowedNanos;
         long blockedUntilNanos;
+        long streakExpiresNanos;
+        long lastDelayMillis;
     }
 
     public RemoteConnectionLimiter(final RemoteLimits limits) {
         this.limits = limits;
         this.maxTrackedFailures = Math.max(MIN_TRACKED_FAILURES,
                 Math.min(MAX_TRACKED_FAILURES, limits.maxConnectionsTotal() * 8));
+        final long quietMillis = Math.max(limits.failedAuthBackoffMaxMillis(),
+                limits.failedAuthBlockDurationMillis());
+        this.quietPeriodNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1L, quietMillis));
     }
 
     private static boolean isExpired(final FailureState state, final long now) {
-        return state.blockedUntilNanos <= now && state.nextAllowedNanos <= now;
+        return state.streakExpiresNanos <= now;
     }
 
     public Reservation tryAcquire(final RemoteChannel channel, final String ip) {
@@ -99,15 +105,8 @@ public final class RemoteConnectionLimiter {
         if (state == null) {
             return false;
         }
-        if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
-            state.blockedUntilNanos = 0;
-            state.consecutiveFailures = 0;
-            if (state.nextAllowedNanos > now) {
-                state.nextAllowedNanos = now;
-            }
-        }
         if (isExpired(state, now)) {
-            failures.remove(ip);
+            failures.remove(ip, state);
             return false;
         }
         return now < state.nextAllowedNanos || now < state.blockedUntilNanos;
@@ -118,28 +117,25 @@ public final class RemoteConnectionLimiter {
         try {
             final long now = System.nanoTime();
             FailureState state = failures.remove(ip);
+            if (state != null && isExpired(state, now)) {
+                state = null;
+            }
             if (state == null) {
                 state = new FailureState();
-            } else {
-                if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
-                    state.blockedUntilNanos = 0;
-                    state.consecutiveFailures = 0;
-                }
-                if (isExpired(state, now)) {
-                    state = new FailureState();
-                }
             }
             state.consecutiveFailures = Math.min(state.consecutiveFailures + 1, 31);
             final int shift = Math.min(state.consecutiveFailures - 1, 20);
             final long base = limits.failedAuthBackoffBaseMillis();
             final long max = limits.failedAuthBackoffMaxMillis();
             final long delayMillis = Math.min(max, base * (1L << shift));
+            state.lastDelayMillis = delayMillis;
             state.nextAllowedNanos = Math.max(state.nextAllowedNanos,
                     now + TimeUnit.MILLISECONDS.toNanos(delayMillis));
             if (state.consecutiveFailures >= FAILED_AUTH_BLOCK_THRESHOLD) {
                 state.blockedUntilNanos = Math.max(state.blockedUntilNanos,
                         now + TimeUnit.MILLISECONDS.toNanos(limits.failedAuthBlockDurationMillis()));
             }
+            state.streakExpiresNanos = now + quietPeriodNanos;
             failures.put(ip, state);
             if (failures.size() > maxTrackedFailures) {
                 pruneFailuresLocked(now);
@@ -177,6 +173,26 @@ public final class RemoteConnectionLimiter {
 
     int maxTrackedFailureCount() {
         return maxTrackedFailures;
+    }
+
+    int consecutiveFailureCount(final String ip) {
+        lock.lock();
+        try {
+            final FailureState state = failures.get(ip);
+            return state == null || isExpired(state, System.nanoTime()) ? 0 : state.consecutiveFailures;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    long lastBackoffMillis(final String ip) {
+        lock.lock();
+        try {
+            final FailureState state = failures.get(ip);
+            return state == null || isExpired(state, System.nanoTime()) ? 0L : state.lastDelayMillis;
+        } finally {
+            lock.unlock();
+        }
     }
 
     public void recordSuccess(final String ip) {

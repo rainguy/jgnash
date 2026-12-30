@@ -116,36 +116,63 @@ final class AttachmentTransferClient {
         if (size > limits.maxAttachmentBytes()) {
             throw new IOException("Attachment exceeds the configured maximum size");
         }
+        final long deadlineNanos = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(limits.attachmentTransferTimeoutMillis());
         final String requestId = nextRequestId();
         final CompletableFuture<String> beginFuture = new CompletableFuture<>();
         uploadBegins.put(requestId, beginFuture);
         try {
-            current.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
-                    RemoteProtocol.payloadUtf8(requestId + " " + RemoteProtocol.encodeBase64Url(name) + " " + size));
+            if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    RemoteProtocol.payloadUtf8(requestId + " " + RemoteProtocol.encodeBase64Url(name) + " " + size),
+                    remainingMillis(deadlineNanos), () -> !current.isConnected())) {
+                throw new IOException("Attachment upload timed out before the server accepted it");
+            }
             final String transferId = await(beginFuture, "Attachment upload was rejected",
-                    limits.attachmentTransferTimeoutMillis());
+                    remainingMillis(deadlineNanos));
             final CompletableFuture<Boolean> doneFuture = new CompletableFuture<>();
             uploadDones.put(transferId, doneFuture);
-            try (InputStream inputStream = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                final byte[] buffer = new byte[RemoteProtocol.ATTACHMENT_CHUNK_SIZE];
-                int read;
-                while ((read = inputStream.read(buffer)) >= 0) {
-                    if (read > 0) {
-                        final String encoded = Base64.getEncoder()
-                                .encodeToString(java.util.Arrays.copyOf(buffer, read));
-                        current.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
-                                RemoteProtocol.payloadUtf8(transferId + " " + encoded));
-                    }
-                }
-            } catch (final IOException | RemoteSecurityException e) {
-                failAll(new IOException("Attachment upload was interrupted", e));
-                current.close();
-                throw new IOException("Attachment upload failed", e);
-            }
             try {
-                current.send(RemoteOpcodes.ATTACH_UPLOAD_END, RemoteProtocol.payloadUtf8(transferId));
+                try (InputStream inputStream = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                    final byte[] buffer = new byte[RemoteProtocol.ATTACHMENT_CHUNK_SIZE];
+                    int read;
+                    while ((read = inputStream.read(buffer)) >= 0 && !doneFuture.isDone()) {
+                        if (read > 0) {
+                            final String encoded = Base64.getEncoder()
+                                    .encodeToString(java.util.Arrays.copyOf(buffer, read));
+                            if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                                    RemoteProtocol.payloadUtf8(transferId + " " + encoded),
+                                    remainingMillis(deadlineNanos),
+                                    () -> doneFuture.isDone() || !current.isConnected())) {
+                                if (doneFuture.isDone()) {
+                                    break;
+                                }
+                                throw new IOException("Attachment upload timed out or was cancelled");
+                            }
+                        }
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failAll(new IOException("Attachment upload was interrupted", e));
+                    current.close();
+                    throw new IOException("Attachment upload failed", e);
+                } catch (final IOException | RemoteSecurityException e) {
+                    failAll(new IOException("Attachment upload was interrupted", e));
+                    current.close();
+                    throw new IOException("Attachment upload failed", e);
+                }
+                if (doneFuture.isDone()) {
+                    throw new IOException("Attachment upload was rejected");
+                }
+                if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_END,
+                        RemoteProtocol.payloadUtf8(transferId), remainingMillis(deadlineNanos),
+                        () -> doneFuture.isDone() || !current.isConnected())) {
+                    if (doneFuture.isDone()) {
+                        throw new IOException("Attachment upload was rejected");
+                    }
+                    throw new IOException("Attachment upload timed out before finalization");
+                }
                 final Boolean ok = await(doneFuture, "Attachment upload was rejected",
-                        limits.attachmentTransferTimeoutMillis());
+                        remainingMillis(deadlineNanos));
                 if (!Boolean.TRUE.equals(ok)) {
                     throw new IOException("Attachment upload was rejected");
                 }
@@ -155,6 +182,9 @@ final class AttachmentTransferClient {
             }
         } catch (final RemoteSecurityException e) {
             throw new IOException("Attachment upload failed", e);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Attachment upload was interrupted", e);
         } finally {
             uploadBegins.remove(requestId, beginFuture);
         }
@@ -478,9 +508,9 @@ final class AttachmentTransferClient {
     }
 
     private static <T> T await(final CompletableFuture<T> future, final String errorMessage,
-                               final int timeoutMillis) throws IOException {
+                               final long timeoutMillis) throws IOException {
         try {
-            return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            return future.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(errorMessage, e);
@@ -492,6 +522,14 @@ final class AttachmentTransferClient {
             }
             throw new IOException(errorMessage, e.getCause());
         }
+    }
+
+    private static long remainingMillis(final long deadlineNanos) throws IOException {
+        final long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            throw new IOException("Attachment upload timed out");
+        }
+        return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
     }
 
     void disconnectFromServer() {

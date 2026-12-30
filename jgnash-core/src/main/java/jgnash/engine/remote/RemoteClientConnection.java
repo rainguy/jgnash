@@ -136,6 +136,16 @@ public final class RemoteClientConnection {
         current.send(opcode, payload);
     }
 
+    public boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
+                                      final java.util.function.BooleanSupplier cancelled)
+            throws RemoteSecurityException, InterruptedException {
+        final RemoteSession current = session;
+        if (current == null || !current.isOpen()) {
+            throw new RemoteSecurityException("Remote " + channel + " connection is not open");
+        }
+        return current.sendFlowControlled(opcode, payload, timeoutMillis, cancelled);
+    }
+
     public RemoteSession getSession() {
         return session;
     }

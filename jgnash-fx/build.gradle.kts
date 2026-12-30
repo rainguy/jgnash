@@ -152,9 +152,11 @@ if (nativePlatform == null) {
     val nativeImageReport = layout.buildDirectory.file(
         "reports/native-image/${nativePlatform.id}.json",
     ).get().asFile
-    val java21Home = java21Launcher.get().metadata.installationPath.asFile
-    val jpackageToolchain = providers.provider {
-        JpackageToolchain.identity(java21Home, nativePlatform.jpackageExecutable)
+    // Resolve the Java 21 toolchain only when packaging or verification needs it,
+    // so unrelated tasks can still report verifyJava21Toolchain guidance.
+    val java21Home = java21Launcher.map { it.metadata.installationPath.asFile }
+    val jpackageToolchain = java21Home.map { home ->
+        JpackageToolchain.identity(home, nativePlatform.jpackageExecutable)
     }
 
     val stageNativeImageInput = tasks.register<Sync>("stageNativeImageInput") {
@@ -182,13 +184,18 @@ if (nativePlatform == null) {
         inputs.property("nativePlatform", nativePlatform.id)
         inputs.property("applicationVersion", jGnashVersion)
         inputs.property("jpackageToolchain", jpackageToolchain)
+        inputs.dir(java21Home.map { it.resolve("jmods") })
+            .withPropertyName("jpackageJmods")
         outputs.dir(nativeImageDirectory)
         doFirst {
             nativeImageDirectory.deleteRecursively()
         }
         doLast {
-            JpackageToolchain.identity(java21Home, nativePlatform.jpackageExecutable)
-            val jpackage = java21Home.resolve(nativePlatform.jpackageExecutable)
+            val javaHome = java21Home.get()
+            val jpackage = javaHome.resolve(nativePlatform.jpackageExecutable)
+            if (!jpackage.isFile) {
+                throw GradleException("jpackage was not found in the Java 21 toolchain: $jpackage")
+            }
             nativeImageOutput.mkdirs()
             val jpackageOutput = providers.exec {
                 workingDir = projectDir
@@ -260,27 +267,28 @@ if (nativePlatform == null) {
         dependsOn("packageNativeImage", rootProject.tasks.named("testNativeImageVerifier"))
         val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
         val script = rootProject.file("gradle/verify-native-image.py")
-        val javaHome = java21Home.absolutePath
         inputs.file(script)
-        commandLine(
-            pythonCommand,
-            script.absolutePath,
-            "--image", nativeImageDirectory.absolutePath,
-            "--target", nativePlatform.id,
-            "--version", jGnashVersion,
-            "--javafx-version", libs.versions.javafx.get(),
-            "--launcher", nativePlatform.launcher,
-            "--app-jars", nativePlatform.appJarsDirectory,
-            "--plugin-dir", nativePlatform.pluginDirectory,
-            "--plugin-jar", "mt940-$jGnashVersion.jar",
-            "--docs-dir", nativePlatform.docsDirectory,
-            "--runtime-dir", nativePlatform.runtimeDirectory,
-            "--runtime-home", nativePlatform.runtimeHomeDirectory,
-            "--fx-classifier", nativePlatform.fxClassifier,
-            "--glass-entry", nativePlatform.glassLibraryEntry,
-            "--java-home", javaHome,
-            "--report", nativeImageReport.absolutePath,
-        )
+        doFirst {
+            commandLine(
+                pythonCommand,
+                script.absolutePath,
+                "--image", nativeImageDirectory.absolutePath,
+                "--target", nativePlatform.id,
+                "--version", jGnashVersion,
+                "--javafx-version", libs.versions.javafx.get(),
+                "--launcher", nativePlatform.launcher,
+                "--app-jars", nativePlatform.appJarsDirectory,
+                "--plugin-dir", nativePlatform.pluginDirectory,
+                "--plugin-jar", "mt940-$jGnashVersion.jar",
+                "--docs-dir", nativePlatform.docsDirectory,
+                "--runtime-dir", nativePlatform.runtimeDirectory,
+                "--runtime-home", nativePlatform.runtimeHomeDirectory,
+                "--fx-classifier", nativePlatform.fxClassifier,
+                "--glass-entry", nativePlatform.glassLibraryEntry,
+                "--java-home", java21Home.get().absolutePath,
+                "--report", nativeImageReport.absolutePath,
+            )
+        }
     }
 }
 

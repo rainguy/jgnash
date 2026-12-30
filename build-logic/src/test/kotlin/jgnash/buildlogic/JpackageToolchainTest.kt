@@ -30,12 +30,17 @@ class JpackageToolchainTest {
         val firstJpackage = Files.createDirectories(firstHome.resolve("bin")).resolve("jpackage")
         Files.writeString(firstJpackage, "#!/bin/sh\n")
         val firstJlink = Files.writeString(firstHome.resolve("bin/jlink"), "#!/bin/sh\n")
+        val firstJmods = Files.createDirectories(firstHome.resolve("jmods"))
+        val firstBaseJmod = Files.writeString(firstJmods.resolve("java.base.jmod"), "base")
         Files.writeString(firstHome.resolve("release"), "JAVA_VERSION=\"21.0.1\"\n")
 
         val secondHome = Files.createDirectories(directory.resolve("jdk2"))
         val secondJpackage = Files.createDirectories(secondHome.resolve("bin")).resolve("jpackage")
         Files.writeString(secondJpackage, "#!/bin/sh\n")
         Files.writeString(secondHome.resolve("bin/jlink"), "#!/bin/sh\n")
+        Files.createDirectories(secondHome.resolve("jmods")).resolve("java.base.jmod").also {
+            Files.writeString(it, "base")
+        }
         Files.writeString(secondHome.resolve("release"), "JAVA_VERSION=\"21.0.1\"\n")
 
         val firstIdentity = JpackageToolchain.identity(firstHome.toFile(), "bin/jpackage")
@@ -53,5 +58,9 @@ class JpackageToolchainTest {
         Files.writeString(firstJlink, "#!/bin/sh\n# updated\n")
         val updatedJlinkIdentity = JpackageToolchain.identity(firstHome.toFile(), "bin/jpackage")
         assertNotEquals(updatedJpackageIdentity, updatedJlinkIdentity)
+
+        Files.delete(firstBaseJmod)
+        val updatedJmodsIdentity = JpackageToolchain.identity(firstHome.toFile(), "bin/jpackage")
+        assertNotEquals(updatedJlinkIdentity, updatedJmodsIdentity)
     }
 }

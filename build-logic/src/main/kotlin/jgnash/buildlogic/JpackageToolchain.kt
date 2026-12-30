@@ -25,10 +25,30 @@ object JpackageToolchain {
             sha256(executable),
             if (jlink.isFile) sha256(jlink) else "missing",
             if (release.isFile) sha256(release) else "missing",
+            directoryDigest(javaHome.resolve("jmods")),
         ).joinToString("|")
     }
 
-    private fun sha256(file: File): String {
+    private fun directoryDigest(directory: File): String {
+        if (!directory.isDirectory) return "missing"
+        val digest = MessageDigest.getInstance("SHA-256")
+        val files = directory.walkTopDown()
+            .filter { it.isFile }
+            .sortedBy { it.relativeTo(directory).invariantSeparatorsPath }
+            .toList()
+        digest.update("jmods:${files.size}\n".toByteArray(Charsets.UTF_8))
+        for (file in files) {
+            digest.update(file.relativeTo(directory).invariantSeparatorsPath.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            digest.update(sha256Bytes(file))
+            digest.update(0)
+        }
+        return HexFormat.of().formatHex(digest.digest())
+    }
+
+    private fun sha256(file: File): String = HexFormat.of().formatHex(sha256Bytes(file))
+
+    private fun sha256Bytes(file: File): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered().use { stream ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -38,6 +58,6 @@ object JpackageToolchain {
                 digest.update(buffer, 0, read)
             }
         }
-        return HexFormat.of().formatHex(digest.digest())
+        return digest.digest()
     }
 }

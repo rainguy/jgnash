@@ -146,7 +146,7 @@ class RemoteLimiterAndThrottleTest {
         limiter.recordFailure("10.0.0.30");
         assertTrue(limiter.isBlocked("10.0.0.30"));
         assertEquals(1, limiter.trackedFailureCount());
-        Thread.sleep(300L);
+        Thread.sleep(350L);
         assertFalse(limiter.isBlocked("10.0.0.30"));
         assertEquals(0, limiter.trackedFailureCount(), "quiet-period expired failure state must be released");
 
@@ -154,7 +154,7 @@ class RemoteLimiterAndThrottleTest {
             limiter.recordFailure("10.0.0.31");
         }
         assertTrue(limiter.isBlocked("10.0.0.31"));
-        Thread.sleep(320L);
+        Thread.sleep(650L);
         assertFalse(limiter.isBlocked("10.0.0.31"));
         assertEquals(0, limiter.trackedFailureCount(), "expired block state must be released");
 
@@ -215,7 +215,7 @@ class RemoteLimiterAndThrottleTest {
         assertEquals(1, limiter.consecutiveFailureCount(ip));
         assertEquals(100L, limiter.lastBackoffMillis(ip), "success must reset backoff escalation");
 
-        Thread.sleep(650L);
+        Thread.sleep(750L);
         assertFalse(limiter.isBlocked(ip));
         assertEquals(0, limiter.trackedFailureCount(), "quiet period must expire the failure streak");
         limiter.recordFailure(ip);
@@ -224,10 +224,37 @@ class RemoteLimiterAndThrottleTest {
     }
 
     private static void awaitEligibleRetry(final RemoteConnectionLimiter limiter, final String ip) {
-        await().atMost(3, TimeUnit.SECONDS).until(() -> !limiter.isBlocked(ip));
+        await().pollInterval(5, TimeUnit.MILLISECONDS).atMost(3, TimeUnit.SECONDS)
+                .until(() -> !limiter.isBlocked(ip));
         final RemoteConnectionLimiter.Reservation reservation = limiter.tryAcquire(RemoteChannel.BUS, ip);
         assertNotNull(reservation, "eligible address must be admitted for the retry");
         reservation.release();
+    }
+
+    @Test
+    void cappedBackoffEqualToBlockDurationRetainsStreakAcrossAdmittedRetries() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(4)
+                .failedAuthBackoffBaseMillis(100)
+                .failedAuthBackoffMaxMillis(200)
+                .failedAuthBlockDurationMillis(200)
+                .build();
+        final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(limits);
+        final String ip = "10.0.0.42";
+
+        limiter.recordFailure(ip);
+        assertEquals(1, limiter.consecutiveFailureCount(ip));
+        assertEquals(100L, limiter.lastBackoffMillis(ip));
+
+        for (int failures = 2; failures <= 8; failures++) {
+            awaitEligibleRetry(limiter, ip);
+            limiter.recordFailure(ip);
+            assertEquals(failures, limiter.consecutiveFailureCount(ip),
+                    "streak must survive eligibility when the cooldown cap equals the block duration");
+            assertEquals(200L, limiter.lastBackoffMillis(ip), "capped cooldown must stay at the maximum");
+        }
+        assertTrue(limiter.isBlocked(ip),
+                "sequential admitted failures must still reach the consecutive-failure block");
     }
 
     @Test

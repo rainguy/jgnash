@@ -96,6 +96,7 @@ public class DistributedLockServer {
     private Channel serverChannel;
     private ExecutorService requestExecutor;
     private Semaphore pendingRequests;
+    private Semaphore pendingReleases;
     private volatile boolean started;
 
     public DistributedLockServer(final int port, final RemoteSecurityContext security) {
@@ -130,6 +131,7 @@ public class DistributedLockServer {
         }
 
         pendingRequests = new Semaphore(limits.maxLockPendingRequests());
+        pendingReleases = new Semaphore(limits.maxLockPendingRequests());
         requestExecutor = Executors.newVirtualThreadPerTaskExecutor();
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
@@ -196,6 +198,7 @@ public class DistributedLockServer {
             requestExecutor = null;
         }
         pendingRequests = null;
+        pendingReleases = null;
         logger.info("Distributed Lock Server Stopped");
     }
 
@@ -245,23 +248,35 @@ public class DistributedLockServer {
 
             final String owner = session.getSessionId() + ':' + threadId;
             final ExecutorService executor = requestExecutor;
-            final Semaphore pending = pendingRequests;
-            if (executor == null || pending == null) {
+            if (executor == null) {
                 sendResult(session, requestId, "BUSY");
                 return;
             }
 
             if (UNLOCK.equals(action)) {
+                final Semaphore releases = pendingReleases;
+                if (releases == null || !releases.tryAcquire()) {
+                    sendResult(session, requestId, "BUSY");
+                    return;
+                }
                 try {
-                    executor.execute(() -> sendResult(session, requestId,
-                            registry.release(lockId, owner, write) ? "OK" : "ERROR"));
+                    executor.execute(() -> {
+                        try {
+                            sendResult(session, requestId,
+                                    registry.release(lockId, owner, write) ? "OK" : "ERROR");
+                        } finally {
+                            releases.release();
+                        }
+                    });
                 } catch (final RejectedExecutionException e) {
+                    releases.release();
                     sendResult(session, requestId, "BUSY");
                 }
                 return;
             }
 
-            if (!pending.tryAcquire()) {
+            final Semaphore pending = pendingRequests;
+            if (pending == null || !pending.tryAcquire()) {
                 sendResult(session, requestId, "BUSY");
                 return;
             }

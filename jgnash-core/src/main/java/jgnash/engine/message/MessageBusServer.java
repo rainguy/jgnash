@@ -24,6 +24,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -81,6 +82,7 @@ public class MessageBusServer {
     private final RemoteSecurityContext security;
     private final RemoteConnectionLimiter limiter;
     private final RemoteLimits limits;
+    private final Semaphore shutdownAcknowledgements;
 
     private final Set<LocalServerListener> listeners = ConcurrentHashMap.newKeySet();
     private final Map<String, RemoteSession> sessions = new ConcurrentHashMap<>();
@@ -112,6 +114,7 @@ public class MessageBusServer {
         this.security = Objects.requireNonNull(security, "security");
         this.limiter = Objects.requireNonNull(limiter, "limiter");
         this.limits = security.limits();
+        this.shutdownAcknowledgements = new Semaphore(Math.max(1, limits.maxConnectionsTotal()));
     }
 
     public synchronized boolean startServer(final DataStoreType dataStoreType, final String dataBasePath) {
@@ -248,86 +251,120 @@ public class MessageBusServer {
 
         @Override
         public void onFrame(final RemoteSession session, final RemoteFrame frame) {
-            try {
-                session.requireCapability(RemoteCapability.BUS);
-                if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
-                    return;
-                }
-                switch (frame.opcode()) {
-                    case RemoteOpcodes.BUS_MESSAGE -> handleMessage(session, frame);
-                    case RemoteOpcodes.BUS_SHUTDOWN -> handleShutdown(session);
-                    default -> throw new RemoteSecurityException("Unsupported message bus opcode");
-                }
-            } catch (final RemoteSecurityException e) {
-                session.failProtocol(e.getMessage());
-            } catch (final RuntimeException e) {
-                session.failProtocol("Malformed message bus request");
-            }
-        }
-
-        private void handleMessage(final RemoteSession session, final RemoteFrame frame)
-                throws RemoteSecurityException {
-            final String xml = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
-            RemoteMessageXmlValidator.validateMessageXml(xml);
-            final byte[] broadcastPayload =
-                    RemoteProtocol.payloadUtf8(session.getSessionId() + ' ' + xml);
-            if (broadcastPayload.length > limits.maxMessageBytes()) {
-                throw new RemoteSecurityException("Message bus payload exceeds the broadcast maximum");
-            }
-            final ExecutorService executor = executorService;
-            if (executor == null) {
-                return;
-            }
-            try {
-                executor.execute(() -> {
-                    broadcast(RemoteOpcodes.BUS_MESSAGE, broadcastPayload);
-                    for (final LocalServerListener listener : listeners) {
-                        listener.messagePosted(xml);
-                    }
-                    logger.log(Level.FINE, "Broadcast secure message from session {0}",
-                            session.getSessionId());
-                });
-            } catch (final RejectedExecutionException e) {
-                session.failProtocol("Message bus server is overloaded");
-            }
-        }
-
-        private void handleShutdown(final RemoteSession session) {
-            boolean permitted = false;
-            try {
-                session.requireCapability(RemoteCapability.SHUTDOWN);
-                permitted = true;
-            } catch (final RemoteSecurityException e) {
-                logger.warning("Remote shutdown request denied for principal: " + session.getPrincipal());
-            }
-            try {
-                session.send(RemoteOpcodes.BUS_SHUTDOWN_ACK,
-                        RemoteProtocol.payloadUtf8(permitted ? "OK" : "DENIED"));
-                if (!permitted) {
-                    return;
-                }
-                broadcast(RemoteOpcodes.BUS_SHUTTING_DOWN, new byte[0]);
-            } catch (final RemoteSecurityException e) {
-                logger.log(Level.FINE, "Unable to send shutdown response", e);
-            }
-            if (permitted && shutdownRequested.compareAndSet(false, true)) {
-                Thread.ofVirtual().name("jGnash MessageBus Shutdown").start(() -> {
-                    try {
-                        Thread.sleep(100L);
-                    } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                    final Runnable handler = shutdownHandler;
-                    if (handler != null) {
-                        handler.run();
-                    }
-                });
-            }
+            processFrame(session, frame);
         }
 
         @Override
         public void onClosed(final RemoteSession session) {
             sessions.remove(session.getSessionId());
+        }
+    }
+
+    void processFrame(final RemoteSession session, final RemoteFrame frame) {
+        try {
+            session.requireCapability(RemoteCapability.BUS);
+            if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
+                return;
+            }
+            switch (frame.opcode()) {
+                case RemoteOpcodes.BUS_MESSAGE -> handleMessage(session, frame);
+                case RemoteOpcodes.BUS_SHUTDOWN -> handleShutdown(session);
+                default -> throw new RemoteSecurityException("Unsupported message bus opcode");
+            }
+        } catch (final RemoteSecurityException e) {
+            session.failProtocol(e.getMessage());
+        } catch (final RuntimeException e) {
+            session.failProtocol("Malformed message bus request");
+        }
+    }
+
+    private void handleMessage(final RemoteSession session, final RemoteFrame frame)
+            throws RemoteSecurityException {
+        final String xml = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
+        RemoteMessageXmlValidator.validateMessageXml(xml);
+        final byte[] broadcastPayload =
+                RemoteProtocol.payloadUtf8(session.getSessionId() + ' ' + xml);
+        if (broadcastPayload.length > limits.maxMessageBytes()) {
+            throw new RemoteSecurityException("Message bus payload exceeds the broadcast maximum");
+        }
+        final ExecutorService executor = executorService;
+        if (executor == null) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                broadcast(RemoteOpcodes.BUS_MESSAGE, broadcastPayload);
+                for (final LocalServerListener listener : listeners) {
+                    listener.messagePosted(xml);
+                }
+                logger.log(Level.FINE, "Broadcast secure message from session {0}",
+                        session.getSessionId());
+            });
+        } catch (final RejectedExecutionException e) {
+            session.failProtocol("Message bus server is overloaded");
+        }
+    }
+
+    private void handleShutdown(final RemoteSession session) {
+        boolean permitted = false;
+        try {
+            session.requireCapability(RemoteCapability.SHUTDOWN);
+            permitted = true;
+        } catch (final RemoteSecurityException e) {
+            logger.warning("Remote shutdown request denied for principal: " + session.getPrincipal());
+        }
+        final boolean allowed = permitted;
+        if (!shutdownAcknowledgements.tryAcquire()) {
+            logger.warning("Remote shutdown request deferred because acknowledgement capacity is exhausted");
+            return;
+        }
+        try {
+            Thread.ofVirtual().name("jGnash MessageBus Shutdown").start(
+                    () -> confirmShutdownAcknowledgement(session, allowed));
+        } catch (final RuntimeException e) {
+            shutdownAcknowledgements.release();
+            logger.log(Level.WARNING, "Unable to schedule remote shutdown acknowledgement", e);
+        }
+    }
+
+    private void confirmShutdownAcknowledgement(final RemoteSession session, final boolean permitted) {
+        boolean acknowledged;
+        try {
+            acknowledged = session.sendFlowControlled(RemoteOpcodes.BUS_SHUTDOWN_ACK,
+                    RemoteProtocol.payloadUtf8(permitted ? "OK" : "DENIED"),
+                    limits.handshakeTimeoutMillis(), () -> !session.isOpen());
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.FINE, "Unable to send shutdown response", e);
+            acknowledged = false;
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.log(Level.FINE, "Interrupted sending shutdown response", e);
+            acknowledged = false;
+        } finally {
+            shutdownAcknowledgements.release();
+        }
+        if (!acknowledged) {
+            if (permitted) {
+                logger.warning("Remote shutdown aborted because acknowledgement write was not confirmed");
+            }
+            return;
+        }
+        if (!permitted) {
+            return;
+        }
+        broadcast(RemoteOpcodes.BUS_SHUTTING_DOWN, new byte[0]);
+        if (shutdownRequested.compareAndSet(false, true)) {
+            // The acknowledgement write is already confirmed; this short delay only lets the
+            // shutdown broadcast flush before the shutdown handler stops the server.
+            try {
+                Thread.sleep(100L);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            final Runnable handler = shutdownHandler;
+            if (handler != null) {
+                handler.run();
+            }
         }
     }
 }

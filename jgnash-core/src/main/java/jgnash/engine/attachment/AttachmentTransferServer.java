@@ -87,6 +87,7 @@ public final class AttachmentTransferServer {
     private final int maxCleanupQueue;
     private final ChannelGroup channelGroup = new DefaultChannelGroup("attachment-server", GlobalEventExecutor.INSTANCE);
     private final Set<AttachmentServerDelegate> delegates = ConcurrentHashMap.newKeySet();
+    private final Set<ThreadPoolExecutor> sessionExecutors = ConcurrentHashMap.newKeySet();
     private final AtomicInteger pendingCleanups = new AtomicInteger();
     private final Queue<Runnable> deferredCleanups = new ConcurrentLinkedQueue<>();
     private final Object cleanupShutdownLock = new Object();
@@ -224,9 +225,30 @@ public final class AttachmentTransferServer {
             workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             workerGroup = null;
         }
+        drainSessionExecutors();
         shutdownCleanupExecutor();
         store.cleanupTemporaryFiles();
         logger.info("Secure attachment server stopped");
+    }
+
+    private void drainSessionExecutors() {
+        final List<ThreadPoolExecutor> executors = new ArrayList<>(sessionExecutors);
+        for (final ThreadPoolExecutor executor : executors) {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+                    logger.warning("Attachment session executor did not finish before shutdown deadline");
+                    executor.shutdownNow();
+                    if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                        logger.warning("Attachment session executor did not terminate cleanly");
+                    }
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                executor.shutdownNow();
+            }
+            sessionExecutors.remove(executor);
+        }
     }
 
     private void shutdownCleanupExecutor() {
@@ -362,6 +384,7 @@ public final class AttachmentTransferServer {
                 }
                 executor = newExecutor;
                 this.session = session;
+                sessionExecutors.add(newExecutor);
             }
             delegates.add(this);
         }
@@ -791,7 +814,7 @@ public final class AttachmentTransferServer {
             final ExecutorService current = executor;
             executor = null;
             if (current != null) {
-                current.shutdownNow();
+                current.shutdown();
             }
             delegates.remove(this);
         }

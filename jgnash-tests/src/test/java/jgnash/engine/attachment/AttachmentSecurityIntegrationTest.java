@@ -440,6 +440,119 @@ class AttachmentSecurityIntegrationTest {
     }
 
     @Test
+    void failedFinalizationKeepsCleanupSlotAndNameUntilStalledCloseSettles() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(400)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-failed-finalize-stall"), limits, false);
+        store.stallCloseOnce.set(true);
+        startAttachmentServer(limits, "wire-failed-finalize-stall", store, 1, 1);
+
+        try {
+            try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+                session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                        "req-1 " + RemoteProtocol.encodeBase64Url("failed-finalize.bin") + " 10");
+                final String ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+                final String transferId = ready.split(" ")[1];
+                session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                        + Base64.getEncoder().encodeToString(new byte[]{1, 2, 3, 4}));
+                session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+                assertTrue(store.closeEntered.await(5, TimeUnit.SECONDS),
+                        "failed finalization must enter close cleanup");
+                assertEquals(transferId + " ERROR",
+                        session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+                await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 1);
+                assertEquals(1, availableCleanupSlots(),
+                        "cleanup slot must stay held until the stalled close and temp cleanup settle");
+                assertFalse(store.uploads().get(0).isChannelClosed(),
+                        "upload channel must remain open while close is stalled");
+                assertThrows(IOException.class, () -> store.openUpload("failed-finalize.bin", 10),
+                        "name registration must remain until physical cleanup settles");
+            } finally {
+                store.releaseClose.countDown();
+            }
+            await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 0);
+            assertEquals(2, availableCleanupSlots());
+            assertTrue(store.uploads().get(0).isChannelClosed());
+            assertNoTempFiles(attachmentRoot);
+            final AttachmentStore.UploadHandle reuse = store.openUpload("failed-finalize.bin", 10);
+            reuse.abort();
+            assertNoTempFiles(attachmentRoot);
+        } finally {
+            store.releaseClose.countDown();
+        }
+    }
+
+    @Test
+    void shutdownWaitsForCommittedFinalizerBeforeSweepingStagingFile() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-shutdown-committed-move"), limits);
+        store.stallMoveOnce.set(true);
+        startAttachmentServer(limits, "wire-shutdown-committed-move", store);
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("shutdown-move.bin") + " 4");
+            final String ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            final String transferId = ready.split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                    + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.moveEntered.getCount() == 0);
+            final Path staged;
+            try (Stream<Path> stream = Files.list(attachmentRoot)) {
+                staged = stream.filter(path -> path.getFileName().toString().startsWith(TEMP_PREFIX))
+                        .findFirst().orElseThrow();
+            }
+            assertTrue(Files.exists(staged), "staging file must exist while the move is held");
+
+            final AttachmentTransferServer stopping = server;
+            server = null;
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-shutdown-move-test");
+            stopper.start();
+            try {
+                Thread.sleep(300L);
+                assertTrue(Files.exists(staged),
+                        "shutdown must not sweep a committed finalizer's staging file");
+                assertEquals(1L, stopped.getCount(),
+                        "stopServer must not report drained while the committed move is in progress");
+                store.releaseMove.countDown();
+                assertTrue(stopped.await(15, TimeUnit.SECONDS),
+                        "stopServer must finish after the committed move settles");
+                assertNull(stopFailure.get());
+                assertEquals("data", Files.readString(attachmentRoot.resolve("shutdown-move.bin")));
+                assertNoTempFiles(attachmentRoot);
+            } finally {
+                store.releaseMove.countDown();
+            }
+        }
+    }
+
+    @Test
     void cleanupSaturationRejectsBeforeOpeningAndShutdownDrainsOutstandingCleanups() throws Exception {
         final RemoteLimits limits = RemoteLimits.builder()
                 .maxAttachmentBytes(1024)
@@ -1340,6 +1453,16 @@ class AttachmentSecurityIntegrationTest {
             final Field permitsField = AttachmentTransferServer.class.getDeclaredField("transferPermits");
             permitsField.setAccessible(true);
             return ((Semaphore) permitsField.get(server)).availablePermits();
+        } catch (final ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private int availableCleanupSlots() {
+        try {
+            final Field slotsField = AttachmentTransferServer.class.getDeclaredField("cleanupSlots");
+            slotsField.setAccessible(true);
+            return ((Semaphore) slotsField.get(server)).availablePermits();
         } catch (final ReflectiveOperationException e) {
             throw new AssertionError(e);
         }

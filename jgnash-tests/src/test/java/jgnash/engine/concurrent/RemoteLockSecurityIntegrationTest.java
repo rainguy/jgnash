@@ -17,10 +17,12 @@
  */
 package jgnash.engine.concurrent;
 
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -236,6 +238,67 @@ class RemoteLockSecurityIntegrationTest {
         } finally {
             allowed.disconnectFromServer();
         }
+    }
+
+    @Test
+    void releasesUseSeparateBoundedPathAndProgressWhenAcquisitionsAreSaturated() throws Exception {
+        try (RawLockSession holder = new RawLockSession(support.lockOnlyClient);
+             RawLockSession other = new RawLockSession(support.lockOnlyClient)) {
+            assertEquals("req-1 OK",
+                    holder.sendLock("req-1", "LOCK", "release-progress", "1", "WRITE"));
+            final Semaphore acquireSlots = semaphoreField("pendingRequests");
+            final Semaphore releaseSlots = semaphoreField("pendingReleases");
+            int heldAcquire = 0;
+            while (acquireSlots.tryAcquire()) {
+                heldAcquire++;
+            }
+            int heldRelease = 0;
+            try {
+                assertEquals("req-2 BUSY",
+                        other.sendLock("req-2", "LOCK", "other-lock", "1", "WRITE"),
+                        "exhausted acquisition permits must reject new LOCK work");
+
+                while (releaseSlots.tryAcquire()) {
+                    heldRelease++;
+                }
+                assertEquals("req-3 BUSY",
+                        holder.sendLock("req-3", "UNLOCK", "release-progress", "1", "WRITE"),
+                        "exhausted release permits must bound UNLOCK work");
+                final LockRegistry registry = registryField();
+                assertEquals(LockRegistry.Result.TIMEOUT,
+                        registry.acquire("release-progress", "probe", true, 0L),
+                        "rejected UNLOCK must not release the held lock");
+
+                releaseSlots.release();
+                heldRelease--;
+                assertEquals("req-4 OK",
+                        holder.sendLock("req-4", "UNLOCK", "release-progress", "1", "WRITE"),
+                        "UNLOCK must progress with release capacity while acquisitions remain exhausted");
+                assertEquals(LockRegistry.Result.OK,
+                        registry.acquire("release-progress", "probe", true, 0L),
+                        "successful release must free the lock");
+                assertTrue(registry.release("release-progress", "probe", true));
+            } finally {
+                if (heldRelease > 0) {
+                    releaseSlots.release(heldRelease);
+                }
+                if (heldAcquire > 0) {
+                    acquireSlots.release(heldAcquire);
+                }
+            }
+        }
+    }
+
+    private Semaphore semaphoreField(final String name) throws Exception {
+        final Field field = DistributedLockServer.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return (Semaphore) field.get(server);
+    }
+
+    private LockRegistry registryField() throws Exception {
+        final Field field = DistributedLockServer.class.getDeclaredField("registry");
+        field.setAccessible(true);
+        return (LockRegistry) field.get(server);
     }
 
     @Test

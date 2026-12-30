@@ -135,7 +135,8 @@ public final class RemoteConnectionLimiter {
                 state.blockedUntilNanos = Math.max(state.blockedUntilNanos,
                         now + TimeUnit.MILLISECONDS.toNanos(limits.failedAuthBlockDurationMillis()));
             }
-            state.streakExpiresNanos = now + quietPeriodNanos;
+            final long eligibilityEnd = Math.max(state.nextAllowedNanos, state.blockedUntilNanos);
+            state.streakExpiresNanos = eligibilityEnd + quietPeriodNanos;
             failures.put(ip, state);
             if (failures.size() > maxTrackedFailures) {
                 pruneFailuresLocked(now);

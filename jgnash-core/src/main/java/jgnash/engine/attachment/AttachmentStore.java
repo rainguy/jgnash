@@ -346,6 +346,10 @@ public class AttachmentStore {
         private final long declaredSize;
         private final java.util.concurrent.atomic.AtomicInteger state =
                 new java.util.concurrent.atomic.AtomicInteger(STATE_ACTIVE);
+        private final java.util.concurrent.atomic.AtomicBoolean physicalCleanupStarted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        private final java.util.concurrent.CountDownLatch physicalCleanupDone =
+                new java.util.concurrent.CountDownLatch(1);
         private long written;
 
         protected UploadHandle(final AttachmentStore store, final String name, final Path tempPath,
@@ -390,6 +394,7 @@ public class AttachmentStore {
             if (!state.compareAndSet(STATE_ACTIVE, STATE_FINALIZING)) {
                 throw new IOException("Attachment upload is not active");
             }
+            boolean finished = false;
             try {
                 if (written != declaredSize) {
                     throw new IOException("Attachment upload size does not match the declared size");
@@ -413,15 +418,19 @@ public class AttachmentStore {
                 }
                 moveTempToTarget(target);
                 store.setOwnerOnlyFile(target);
+                finished = true;
                 return target;
             } catch (final IOException | RuntimeException e) {
                 state.compareAndSet(STATE_FINALIZING, STATE_ABORTED);
                 state.compareAndSet(STATE_FINISHED, STATE_ABORTED);
-                closeChannelQuietly();
-                cleanupTemp();
+                runPhysicalCleanup();
                 throw e;
             } finally {
-                store.removeActiveUpload(name, this);
+                if (finished) {
+                    store.removeActiveUpload(name, this);
+                    physicalCleanupStarted.set(true);
+                    physicalCleanupDone.countDown();
+                }
             }
         }
 
@@ -445,22 +454,55 @@ public class AttachmentStore {
         public void abort() {
             while (true) {
                 final int current = state.get();
-                if (current == STATE_FINISHED || current == STATE_ABORTED) {
-                    break;
+                if (current == STATE_FINISHED) {
+                    awaitPhysicalCleanupDone();
+                    store.removeActiveUpload(name, this);
+                    return;
+                }
+                if (current == STATE_ABORTED) {
+                    runPhysicalCleanup();
+                    return;
                 }
                 if (state.compareAndSet(current, STATE_ABORTED)) {
-                    closeChannelQuietly();
-                    cleanupTemp();
-                    break;
+                    runPhysicalCleanup();
+                    return;
                 }
             }
-            store.removeActiveUpload(name, this);
+        }
+
+        private void runPhysicalCleanup() {
+            if (!physicalCleanupStarted.compareAndSet(false, true)) {
+                awaitPhysicalCleanupDone();
+                return;
+            }
+            try {
+                closeChannelQuietly();
+                cleanupTemp();
+            } finally {
+                store.removeActiveUpload(name, this);
+                physicalCleanupDone.countDown();
+            }
+        }
+
+        private void awaitPhysicalCleanupDone() {
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    physicalCleanupDone.await();
+                    break;
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         private void closeChannelQuietly() {
             try {
                 closeChannel();
-            } catch (final IOException ignored) {
+            } catch (final IOException | RuntimeException ignored) {
                 // ignore
             }
         }

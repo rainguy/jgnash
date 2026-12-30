@@ -49,4 +49,33 @@ public interface RemoteSession {
 
     default void setReadsPaused(boolean paused) {
     }
+
+    /**
+     * Sends a frame after waiting for bounded outbound capacity and waits until the transport
+     * reports the frame written, the timeout elapses, cancellation is observed, or the session closes.
+     *
+     * @param opcode frame opcode
+     * @param payload frame payload
+     * @param timeoutMillis maximum time to wait for capacity and write completion
+     * @param cancelled cancellation predicate checked while waiting
+     * @return {@code true} when the frame was accepted and its write completed; {@code false} when
+     * cancelled, timed out, or closed first
+     */
+    default boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
+                                       final java.util.function.BooleanSupplier cancelled)
+            throws RemoteSecurityException, InterruptedException {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return false;
+        }
+        send(opcode, payload);
+        return true;
+    }
+
+    default long pendingOutboundBytes() {
+        return 0L;
+    }
+
+    default long maxPendingOutboundBytes() {
+        return Long.MAX_VALUE;
+    }
 }

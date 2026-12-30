@@ -19,24 +19,29 @@ package jgnash.engine.remote;
 
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Pre-TLS connection limits, bounded unauthenticated handshake quota, and per-IP failed
- * authentication/backoff state shared by every server channel.
+ * Pre-TLS connection limits, bounded unauthenticated handshake quota, and bounded expiring
+ * per-IP failed authentication/backoff state shared by every server channel.
  */
 public final class RemoteConnectionLimiter {
 
     private static final int FAILED_AUTH_BLOCK_THRESHOLD = 8;
+    private static final int MIN_TRACKED_FAILURES = 256;
+    private static final int MAX_TRACKED_FAILURES = 4096;
 
     private final RemoteLimits limits;
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<RemoteChannel, Integer> activePerChannel = new EnumMap<>(RemoteChannel.class);
     private final Map<String, Integer> activePerIp = new HashMap<>();
-    private final Map<String, FailureState> failures = new HashMap<>();
+    private final LinkedHashMap<String, FailureState> failures = new LinkedHashMap<>();
+    private final int maxTrackedFailures;
 
     private int activeTotal;
     private int activeUnauthenticated;
@@ -49,6 +54,12 @@ public final class RemoteConnectionLimiter {
 
     public RemoteConnectionLimiter(final RemoteLimits limits) {
         this.limits = limits;
+        this.maxTrackedFailures = Math.max(MIN_TRACKED_FAILURES,
+                Math.min(MAX_TRACKED_FAILURES, limits.maxConnectionsTotal() * 8));
+    }
+
+    private static boolean isExpired(final FailureState state, final long now) {
+        return state.blockedUntilNanos <= now && state.nextAllowedNanos <= now;
     }
 
     public Reservation tryAcquire(final RemoteChannel channel, final String ip) {
@@ -95,6 +106,10 @@ public final class RemoteConnectionLimiter {
                 state.nextAllowedNanos = now;
             }
         }
+        if (isExpired(state, now)) {
+            failures.remove(ip);
+            return false;
+        }
         return now < state.nextAllowedNanos || now < state.blockedUntilNanos;
     }
 
@@ -102,10 +117,17 @@ public final class RemoteConnectionLimiter {
         lock.lock();
         try {
             final long now = System.nanoTime();
-            final FailureState state = failures.computeIfAbsent(ip, k -> new FailureState());
-            if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
-                state.blockedUntilNanos = 0;
-                state.consecutiveFailures = 0;
+            FailureState state = failures.remove(ip);
+            if (state == null) {
+                state = new FailureState();
+            } else {
+                if (state.blockedUntilNanos != 0 && now >= state.blockedUntilNanos) {
+                    state.blockedUntilNanos = 0;
+                    state.consecutiveFailures = 0;
+                }
+                if (isExpired(state, now)) {
+                    state = new FailureState();
+                }
             }
             state.consecutiveFailures = Math.min(state.consecutiveFailures + 1, 31);
             final int shift = Math.min(state.consecutiveFailures - 1, 20);
@@ -118,9 +140,43 @@ public final class RemoteConnectionLimiter {
                 state.blockedUntilNanos = Math.max(state.blockedUntilNanos,
                         now + TimeUnit.MILLISECONDS.toNanos(limits.failedAuthBlockDurationMillis()));
             }
+            failures.put(ip, state);
+            if (failures.size() > maxTrackedFailures) {
+                pruneFailuresLocked(now);
+            }
         } finally {
             lock.unlock();
         }
+    }
+
+    private void pruneFailuresLocked(final long now) {
+        final Iterator<Map.Entry<String, FailureState>> iterator = failures.entrySet().iterator();
+        while (iterator.hasNext()) {
+            if (isExpired(iterator.next().getValue(), now)) {
+                iterator.remove();
+            }
+        }
+        while (failures.size() > maxTrackedFailures) {
+            final Iterator<Map.Entry<String, FailureState>> oldest = failures.entrySet().iterator();
+            if (!oldest.hasNext()) {
+                break;
+            }
+            oldest.next();
+            oldest.remove();
+        }
+    }
+
+    int trackedFailureCount() {
+        lock.lock();
+        try {
+            return failures.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    int maxTrackedFailureCount() {
+        return maxTrackedFailures;
     }
 
     public void recordSuccess(final String ip) {

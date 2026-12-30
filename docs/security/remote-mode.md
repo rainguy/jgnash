@@ -13,7 +13,7 @@ This document describes the shared security posture for jGnash remote multi-user
 | Database service | External TCP port (TLS 1.3 JDBC gateway) and loopback-only internal database backend | Financial data, SQL execution, database password | TLS 1.3 mutual authentication, `DATA` capability, endpoint validation, per-identity/IP connection-attempt throttle, loopback-only backend, bounded relay queue |
 | Message bus | External TCP port (TLS 1.3) | Change notifications, database metadata, shutdown requests | TLS 1.3 mutual authentication, `BUS` capability, server-only metadata opcodes, validated XML, authenticated origin broadcast, `SHUTDOWN` capability for shutdown |
 | Distributed locks | External TCP port (TLS 1.3) | Cross-client lock ownership and progress | TLS 1.3 mutual authentication, `LOCK` capability, session-bound owner tokens, bounded pending requests and waits, stale-lock cleanup on disconnect |
-| Attachment transfer | External TCP port (TLS 1.3) and server attachment directory | User files, filesystem integrity, disk space | TLS 1.3 mutual authentication, `ATTACHMENT` capability, path-safe store, symlink refusal, atomic finalization, bounded sizes/concurrency/timeouts, owner-only permissions where supported |
+| Attachment transfer | External TCP port (TLS 1.3) and server attachment directory | User files, filesystem integrity, disk space, memory | TLS 1.3 mutual authentication, `ATTACHMENT` capability, path-safe store, symlink refusal, atomic finalization, bounded sizes/concurrency/timeouts, bounded outbound byte budget and flow-controlled downloads, bounded off-event-loop cleanup, owner-only permissions where supported |
 | Authentication and authorization | Every external connection | Identities and capabilities | Explicit PKCS#12 identity and trust stores, strict certificate validation, explicit fingerprint policy, default deny, per-operation authorization |
 | Remote shutdown | Message bus channel | Server lifecycle | Authenticated `BUS`/`SHUTDOWN` capability, explicit acknowledgement (`OK`/`DENIED`), broadcast notification, delayed shutdown callback to flush acknowledgement |
 | Replay, downgrade, tampering, truncation, brute force | All channels | Session integrity and availability | TLS 1.3 only, no plaintext/TLS 1.2 fallback, versioned protocol envelope, monotonic sequence checks, direction/channel/session/opcode checks, frame and payload bounds, connection limits, unauthenticated handshake quota, failed-authentication backoff, database attempt throttle |
@@ -25,7 +25,7 @@ This document describes the shared security posture for jGnash remote multi-user
 - Authentication uses the configured PKCS#12 key and trust stores only. System trust stores are not consulted.
 - Authorization is an explicit fingerprint policy with capabilities `DATA`, `BUS`, `LOCK`, `ATTACHMENT`, and `SHUTDOWN`. Unknown certificates are denied. Capabilities are checked at handshake and again for each operation.
 - Protocol version negotiation is strict: `JGNASH-REMOTE/1` and `JGNASH-FRAME/1` only. Unsupported versions, malformed frames, replayed or out-of-order sequences, wrong directions/channels/sessions, and direction-forbidden opcodes terminate the connection.
-- All services share connection limits, unauthenticated handshake quotas, frame/message bounds, handshake/heartbeat timeouts, and per-IP failed-authentication exponential backoff. Database connection attempts also have a gateway-side token-bucket throttle independent of JDBC authentication outcome.
+- All services share connection limits, unauthenticated handshake quotas, frame/message bounds, handshake/heartbeat timeouts, and per-IP failed-authentication exponential backoff. Failed-authentication tracking is bounded and removes expired backoff/block entries; active backoff and blocking are preserved. Database connection attempts also have a gateway-side token-bucket throttle independent of JDBC authentication outcome.
 - Secrets are not logged. Database passwords are supplied separately from JDBC URLs and are not included in configuration `toString()` output or diagnostics.
 
 ## TLS and certificate validation
@@ -91,10 +91,13 @@ JGNASH-FRAME/1 <C|S> <channel> <sessionId> <sequence> <opcode> <base64-payload>
 - Chunks reference the transfer id and are bounded; data is written to a temporary file created with create-new/no-follow semantics inside the real attachment root.
 - Finalization (`ATTACH_UPLOAD_END`) succeeds only when the received size exactly matches the declared size and the maximum configured size is respected. The file is published with an atomic move; temporary files are removed on mismatch, error, timeout, or disconnect without touching an existing target.
 - Downloads are streamed in bounded chunks to a client temp file created owner-only in the client cache, with exact size verification before atomic publication.
+- The Netty session enforces a finite outbound byte budget derived from limits (`max(maxFrameBytes * 2, 128 KiB)`). Regular sends fail with a security error when the budget is full; attachment downloads send one flow-controlled frame at a time and wait for write completion (polling cancellation/deadline at most every 100 ms) before producing the next chunk. The transfer admission permit and download registration remain held until the final download frame write settles or the transfer times out.
+- Upload cancellation and completion are logically decoupled from slow storage I/O. Deadlines/timeouts, disconnect handling, session close, and permit release never wait for file force/close/move or temporary-file deletion; those run on a bounded cleanup executor (2 threads, queue depth 64) off the Netty event loop, with accepted tasks tracked and rejected cleanup tasks deferred to shutdown cleanup. Stalled storage I/O therefore cannot block unrelated sessions or delay timeout cancellation.
+- The upload deadline ends at the commit boundary immediately before the atomic move. If timeout or disconnect wins before that boundary, the temporary file is aborted and never published. Once committed, the deadline and admission permit are released and the atomic move outcome determines `OK` or `ERROR`.
 - Delete accepts only a plain file name and refuses directories and symbolic links.
 - Server-side storage validates file names as a single path component, rejects both slash directions, absolute paths, drive/colon, NUL/control characters, `..`, and reserved temporary prefixes; verifies lexical and real-path containment; refuses symbolic links and non-regular files; serializes uploads per file name; and serializes access under a real root directory.
 - POSIX systems use owner-only (`0700` directories and `0600` files) permissions. On Windows, operators must apply equivalent restrictive ACLs to the attachment directory and its parent.
-- Concurrent transfers and transfer lifetimes are bounded with permits and deadlines; upload timeouts clean temporary files and release permits.
+- Concurrent transfers and transfer lifetimes are bounded with permits and deadlines; upload timeouts schedule temporary-file cleanup and release permits without blocking on storage I/O.
 
 ### Database service
 
@@ -123,8 +126,11 @@ Defaults are defined by `RemoteLimits` and can be overridden in configuration fi
 | Maximum attachment path bytes | 4,096 |
 | Concurrent attachment transfers | 4 |
 | Attachment transfer timeout | 120,000 ms |
+| Attachment outbound queue byte budget | `max(maxFrameBytes * 2, 128 KiB)` per session |
+| Attachment cleanup executor | 2 threads, queue depth 64 (rejected cleanup deferred to shutdown) |
 | Failed-auth backoff base / maximum | 250 ms / 30,000 ms |
 | Failed-auth block threshold / duration | 8 consecutive failures / 60,000 ms |
+| Tracked failed-auth IP entries | `clamp(maxConnectionsTotal * 8, 256, 4096)`, expired entries removed on access |
 | Database attempt burst | 24 |
 | Database attempt refill | 1,000 ms |
 | Concurrent database attempts | 16 |
@@ -241,7 +247,7 @@ openssl x509 -in client.crt -outform DER | sha256sum | cut -d' ' -f1
 ### CLI and UI behavior
 
 - Server: pass `--server` with `--remoteSecurity <server-config>`; a server started without a server security configuration reports an error and exits.
-- Client: pass `--remoteSecurity <client-config>` or provide the default client configuration. Automatic reconnect to the last remote server occurs only when a client configuration is available; otherwise jGnash opens local data.
+- Client: pass `--remoteSecurity <client-config>` or provide the default client configuration. If the last remembered session was a passwordless remote server and client security configuration is missing, jGnash keeps the remote target, reports an actionable configuration error, and does not open a local ledger or overwrite stored preferences. Local files continue to work when explicitly chosen.
 - Shutdown: remote shutdown uses the configured client identity and requires `BUS` and `SHUTDOWN`; an unauthorized or unacknowledged request displays an error.
 
 ## Migration and compatibility
@@ -271,6 +277,7 @@ Automated coverage includes:
 - `RemoteBusSecurityIntegrationTest` — server-authenticated broadcast origin, XML validation, client inability to inject metadata, capability checks, denied and authorized shutdown acknowledgement/broadcast, message bus facade metadata and authenticated shutdown.
 - `RemoteLockSecurityIntegrationTest` — cross-session unlock rejection, session-bound ownership, session-close cleanup, shared in-process lock registry, capability denial, malformed lock payload rejection.
 - `RemoteJdbcGatewaySecurityIntegrationTest` — wrong database password fails remote client boot, password never appears in captured logs, loopback-only client tunnel, database attempt throttle burst rejection and refill recovery, plaintext gateway rejection, clean tunnel close.
-- `AttachmentSecurityIntegrationTest` — path traversal and unsafe filename rejection, owner-only permissions, atomic size-matched finalization and temp cleanup, concurrent upload serialization, symlink/directory refusal, wire upload/download/delete, traversal/oversize/mismatch/refusal handling, bounded concurrency, timeout cleanup, capability denial.
-- `RemoteLimiterAndThrottleTest` and `LockRegistryTest` — connection caps, unauthenticated quota, per-IP backoff/blocking, database throttle burst/refill/concurrency/isolation, lock fairness/reentrancy/session release.
+- `AttachmentSecurityIntegrationTest` — path traversal and unsafe filename rejection, owner-only permissions, atomic size-matched finalization and temp cleanup, commit-gate rejection, commit-boundary permit/deadline release during a stalled atomic move, stalled force/close cleanup isolated off the event loop with bounded accounting, slow-receiver download byte budget and permit/registration lifetime until final write settlement, concurrent upload serialization, symlink/directory refusal, wire upload/download/delete, traversal/oversize/mismatch/refusal handling, bounded concurrency, timeout cleanup, capability denial.
+- `RemoteLimiterAndThrottleTest` and `LockRegistryTest` — connection caps, unauthenticated quota, pre-admission refusal accounting, per-IP backoff/blocking with bounded expiring tracking and eviction, database throttle burst/refill/concurrency/isolation, lock fairness/reentrancy/session release.
+- `jgnash-fx` `BootEngineTaskTest` — remembered passwordless remote session without client security configuration selects remote, surfaces an actionable error, and leaves preferences and local ledger untouched.
 - Existing `DistributedLockTest` and `FileTransferTest` now exercise secure TLS lock and remote database/attachment paths for H2 and HSQL databases.

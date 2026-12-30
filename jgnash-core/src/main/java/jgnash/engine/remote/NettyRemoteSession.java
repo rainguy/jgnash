@@ -20,12 +20,19 @@ package jgnash.engine.remote;
 import java.security.cert.X509Certificate;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 
 /**
- * Netty-backed authenticated remote session with monotonic outbound sequence numbers.
+ * Netty-backed authenticated remote session with monotonic outbound sequence numbers and a
+ * bounded pending outbound byte budget.
  */
 final class NettyRemoteSession implements RemoteSession {
 
@@ -39,7 +46,10 @@ final class NettyRemoteSession implements RemoteSession {
     private final RemoteAuthorizationPolicy policy;
     private final RemoteLimits limits;
     private final Consumer<String> protocolFailureHandler;
+    private final long maxPendingOutboundBytes;
+    private final Object outboundLock = new Object();
     private long sequence = 0L;
+    private long pendingOutboundBytes;
     private volatile long lastWriteNanos = System.nanoTime();
 
     NettyRemoteSession(final ChannelHandlerContext context, final RemoteChannel channel, final String sessionId,
@@ -57,6 +67,7 @@ final class NettyRemoteSession implements RemoteSession {
         this.policy = policy;
         this.limits = limits;
         this.protocolFailureHandler = protocolFailureHandler;
+        this.maxPendingOutboundBytes = Math.max(limits.maxFrameBytes() * 2L, 128L * 1024L);
     }
 
     @Override
@@ -96,21 +107,138 @@ final class NettyRemoteSession implements RemoteSession {
 
     @Override
     public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
+        validateOutbound(opcode, payload);
+        final long reservedBytes = estimateFrameBytes(payload);
+        if (!reserveOutbound(reservedBytes)) {
+            throw new RemoteSecurityException("Outbound remote frame queue is full");
+        }
+        try {
+            context.executor().execute(() -> writeFrame(opcode, payload, reservedBytes, null));
+        } catch (final RejectedExecutionException e) {
+            releaseOutbound(reservedBytes);
+            throw new RemoteSecurityException("Remote connection is closed");
+        }
+    }
+
+    @Override
+    public boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
+                                      final BooleanSupplier cancelled) throws RemoteSecurityException,
+            InterruptedException {
+        validateOutbound(opcode, payload);
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return false;
+        }
+        if (!context.channel().isActive()) {
+            return false;
+        }
+        final long reservedBytes = estimateFrameBytes(payload);
+        if (reservedBytes > maxPendingOutboundBytes) {
+            throw new RemoteSecurityException("Remote frame exceeds the outbound queue budget");
+        }
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMillis));
+        synchronized (outboundLock) {
+            while (pendingOutboundBytes + reservedBytes > maxPendingOutboundBytes) {
+                if (!isAwaitable(cancelled)) {
+                    return false;
+                }
+                final long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                outboundLock.wait(Math.max(1L, Math.min(100L, TimeUnit.NANOSECONDS.toMillis(remaining))));
+            }
+            if (!isAwaitable(cancelled)) {
+                return false;
+            }
+            pendingOutboundBytes += reservedBytes;
+        }
+
+        final CompletableFuture<Void> written = new CompletableFuture<>();
+        try {
+            context.executor().execute(() -> writeFrame(opcode, payload, reservedBytes, written));
+        } catch (final RejectedExecutionException e) {
+            releaseOutbound(reservedBytes);
+            throw new RemoteSecurityException("Remote connection is closed");
+        }
+
+        while (!written.isDone()) {
+            if (!isAwaitable(cancelled)) {
+                return false;
+            }
+            final long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0) {
+                return false;
+            }
+            try {
+                written.get(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100L)), TimeUnit.NANOSECONDS);
+            } catch (final TimeoutException ignored) {
+                // poll cancellation and deadline
+            } catch (final ExecutionException e) {
+                throw new RemoteSecurityException("Remote write failed", e.getCause());
+            }
+        }
+        try {
+            written.get();
+            return true;
+        } catch (final ExecutionException e) {
+            throw new RemoteSecurityException("Remote write failed", e.getCause());
+        }
+    }
+
+    private boolean isAwaitable(final BooleanSupplier cancelled) {
+        return context.channel().isActive() && (cancelled == null || !cancelled.getAsBoolean());
+    }
+
+    private void validateOutbound(final String opcode, final byte[] payload) throws RemoteSecurityException {
         if (payload != null && payload.length > limits.maxMessageBytes()) {
             throw new RemoteSecurityException("Remote protocol payload exceeds the configured maximum");
         }
         if (!context.channel().isActive()) {
             throw new RemoteSecurityException("Remote connection is closed");
         }
-        try {
-            context.executor().execute(() -> writeFrame(opcode, payload));
-        } catch (final RejectedExecutionException e) {
-            throw new RemoteSecurityException("Remote connection is closed");
+    }
+
+    private static long estimateFrameBytes(final byte[] payload) {
+        final long payloadBytes = payload == null ? 0L : payload.length;
+        return 128L + ((payloadBytes + 2L) / 3L) * 4L;
+    }
+
+    private boolean reserveOutbound(final long bytes) {
+        synchronized (outboundLock) {
+            if (pendingOutboundBytes + bytes > maxPendingOutboundBytes) {
+                return false;
+            }
+            pendingOutboundBytes += bytes;
+            return true;
         }
     }
 
-    private void writeFrame(final String opcode, final byte[] payload) {
+    private void releaseOutbound(final long bytes) {
+        synchronized (outboundLock) {
+            pendingOutboundBytes = Math.max(0L, pendingOutboundBytes - bytes);
+            outboundLock.notifyAll();
+        }
+    }
+
+    @Override
+    public long pendingOutboundBytes() {
+        synchronized (outboundLock) {
+            return pendingOutboundBytes;
+        }
+    }
+
+    @Override
+    public long maxPendingOutboundBytes() {
+        return maxPendingOutboundBytes;
+    }
+
+    private void writeFrame(final String opcode, final byte[] payload, final long reservedBytes,
+                            final CompletableFuture<Void> completion) {
         if (!context.channel().isActive()) {
+            releaseOutbound(reservedBytes);
+            if (completion != null) {
+                completion.completeExceptionally(new RemoteSecurityException("Remote connection is closed"));
+            }
             return;
         }
         try {
@@ -118,14 +246,25 @@ final class NettyRemoteSession implements RemoteSession {
             final String line = RemoteProtocol.encodeFrame(
                     new RemoteFrame(direction, channel, sessionId, nextSequence, opcode, payload),
                     limits.maxMessageBytes());
-            context.writeAndFlush(line + "\n").addListener(future -> {
-                if (!future.isSuccess()) {
+            final ChannelFuture future = context.writeAndFlush(line + "\n");
+            lastWriteNanos = System.nanoTime();
+            future.addListener(result -> {
+                releaseOutbound(reservedBytes);
+                if (!result.isSuccess()) {
                     context.close();
+                    if (completion != null) {
+                        completion.completeExceptionally(new RemoteSecurityException("Remote write failed"));
+                    }
+                } else if (completion != null) {
+                    completion.complete(null);
                 }
             });
-            lastWriteNanos = System.nanoTime();
-        } catch (final RemoteSecurityException e) {
+        } catch (final RemoteSecurityException | RuntimeException e) {
+            releaseOutbound(reservedBytes);
             context.close();
+            if (completion != null) {
+                completion.completeExceptionally(e);
+            }
         }
     }
 

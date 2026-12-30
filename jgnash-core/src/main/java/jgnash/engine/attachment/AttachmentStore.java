@@ -52,7 +52,7 @@ import jgnash.engine.remote.RemoteLimits;
  * Enforces single-component file names, no symlinks, owner-only permissions where supported,
  * bounded sizes, per-file upload serialization, and atomic finalization.
  */
-public final class AttachmentStore {
+public class AttachmentStore {
 
     private static final Logger logger = Logger.getLogger(AttachmentStore.class.getName());
     private static final String TEMP_PREFIX = ".jgnash-upload-";
@@ -198,12 +198,17 @@ public final class AttachmentStore {
         rejectUnsafeExistingTarget(target);
 
         final Path tempPath = createTempFile(root);
-        final UploadHandle handle = new UploadHandle(this, name, tempPath, openTempChannel(tempPath), declaredSize);
+        final UploadHandle handle = createUploadHandle(name, tempPath, openTempChannel(tempPath), declaredSize);
         if (activeUploads.putIfAbsent(name, handle) != null) {
             handle.abort();
             throw new IOException("Attachment upload is already in progress");
         }
         return handle;
+    }
+
+    protected UploadHandle createUploadHandle(final String name, final Path tempPath, final FileChannel channel,
+                                              final long declaredSize) {
+        return new UploadHandle(this, name, tempPath, channel, declaredSize);
     }
 
     private Path createTempFile(final Path root) throws IOException {
@@ -328,7 +333,7 @@ public final class AttachmentStore {
         activeUploads.remove(name, handle);
     }
 
-    public static final class UploadHandle {
+    public static class UploadHandle {
         private static final int STATE_ACTIVE = 0;
         private static final int STATE_FINALIZING = 1;
         private static final int STATE_FINISHED = 2;
@@ -343,8 +348,8 @@ public final class AttachmentStore {
                 new java.util.concurrent.atomic.AtomicInteger(STATE_ACTIVE);
         private long written;
 
-        private UploadHandle(final AttachmentStore store, final String name, final Path tempPath,
-                             final FileChannel channel, final long declaredSize) {
+        protected UploadHandle(final AttachmentStore store, final String name, final Path tempPath,
+                               final FileChannel channel, final long declaredSize) {
             this.store = store;
             this.name = name;
             this.tempPath = tempPath;
@@ -389,11 +394,11 @@ public final class AttachmentStore {
                 if (written != declaredSize) {
                     throw new IOException("Attachment upload size does not match the declared size");
                 }
-                channel.force(false);
+                forceChannel();
                 if (state.get() != STATE_FINALIZING) {
                     throw new IOException("Attachment upload was aborted during finalization");
                 }
-                channel.close();
+                closeChannel();
                 final Path root = store.realRoot;
                 final Path target = store.resolveTarget(root, name);
                 rejectUnsafeExistingTarget(target);
@@ -406,21 +411,34 @@ public final class AttachmentStore {
                 if (!state.compareAndSet(STATE_FINALIZING, STATE_FINISHED)) {
                     throw new IOException("Attachment upload was aborted during finalization");
                 }
-                try {
-                    Files.move(tempPath, target, StandardCopyOption.ATOMIC_MOVE,
-                            StandardCopyOption.REPLACE_EXISTING);
-                } catch (final AtomicMoveNotSupportedException e) {
-                    throw new IOException("Atomic attachment move is not supported", e);
-                }
+                moveTempToTarget(target);
                 store.setOwnerOnlyFile(target);
                 return target;
             } catch (final IOException | RuntimeException e) {
                 state.compareAndSet(STATE_FINALIZING, STATE_ABORTED);
                 state.compareAndSet(STATE_FINISHED, STATE_ABORTED);
+                closeChannelQuietly();
                 cleanupTemp();
                 throw e;
             } finally {
                 store.removeActiveUpload(name, this);
+            }
+        }
+
+        protected void forceChannel() throws IOException {
+            channel.force(false);
+        }
+
+        protected void closeChannel() throws IOException {
+            channel.close();
+        }
+
+        protected void moveTempToTarget(final Path target) throws IOException {
+            try {
+                Files.move(tempPath, target, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (final AtomicMoveNotSupportedException e) {
+                throw new IOException("Atomic attachment move is not supported", e);
             }
         }
 
@@ -441,14 +459,13 @@ public final class AttachmentStore {
 
         private void closeChannelQuietly() {
             try {
-                channel.close();
+                closeChannel();
             } catch (final IOException ignored) {
                 // ignore
             }
         }
 
         private void cleanupTemp() {
-            closeChannelQuietly();
             try {
                 Files.deleteIfExists(tempPath);
             } catch (final IOException e) {

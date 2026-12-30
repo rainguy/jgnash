@@ -9,8 +9,6 @@ import javafx.concurrent.Task;
 
 import jgnash.engine.EngineException;
 import jgnash.engine.EngineFactory;
-import jgnash.engine.remote.RemoteSecurityConfigLoader;
-import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.resource.util.ResourceUtils;
 import jgnash.uifx.StaticUIMethods;
 import jgnash.uifx.util.JavaFXUtils;
@@ -42,19 +40,23 @@ public class BootEngineTask extends Task<String> {
         this.port = port;
     }
 
-    public static void openLast() {
-        final BootEngineTask bootTask;
+    record BootTarget(boolean remote, String localFile, String serverName, int port) {
+    }
 
-        // must be a remote connection without use of a password and with a configured client security context
-        final boolean secureRemoteAvailable = RemoteSecurityContext.getApplicationClientConfig() != null
-                || RemoteSecurityConfigLoader.defaultClientConfigPath().isPresent();
-        if (EngineFactory.getLastRemote() && !EngineFactory.usedPassword() && secureRemoteAvailable) {
-            bootTask = new BootEngineTask(null, EngineFactory.EMPTY_PASSWORD, true,
-                    EngineFactory.getLastHost(), EngineFactory.getLastPort());
-        } else {
-            bootTask = new BootEngineTask(EngineFactory.getLastDatabase(), EngineFactory.EMPTY_PASSWORD, false,
-                    null, 0);
+    static BootTarget rememberedBootTarget() {
+        // A remembered passwordless remote session must remain a remote session even when its
+        // client security configuration is missing; never fall back to a local ledger silently.
+        if (EngineFactory.getLastRemote() && !EngineFactory.usedPassword()) {
+            return new BootTarget(true, null, EngineFactory.getLastHost(), EngineFactory.getLastPort());
         }
+        return new BootTarget(false, EngineFactory.getLastDatabase(), null, 0);
+    }
+
+    public static void openLast() {
+        final BootTarget target = rememberedBootTarget();
+        final BootEngineTask bootTask = target.remote()
+                ? new BootEngineTask(null, EngineFactory.EMPTY_PASSWORD, true, target.serverName(), target.port())
+                : new BootEngineTask(target.localFile(), EngineFactory.EMPTY_PASSWORD, false, null, 0);
 
         new Thread(bootTask).start();
 

@@ -17,9 +17,11 @@
  */
 package jgnash.engine.attachment;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,9 +32,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -56,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -99,12 +104,18 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private void startAttachmentServer(final RemoteLimits limits, final String rootName) throws Exception {
+        startAttachmentServer(limits, rootName, new AttachmentStore(tempDir.resolve(rootName), limits));
+    }
+
+    private void startAttachmentServer(final RemoteLimits limits, final String rootName,
+                                       final AttachmentStore store) throws Exception {
         serverLimits = limits;
         attachmentRoot = tempDir.resolve(rootName);
         final RemoteSecurityContext serverSecurity =
                 RemoteSecurityContext.server(support.serverConfig(limits, support.attachmentPolicy()));
         port = RemoteSecurityTestSupport.freePort();
-        server = new AttachmentTransferServer(port, attachmentRoot, serverSecurity);
+        server = new AttachmentTransferServer(port, serverSecurity,
+                new jgnash.engine.remote.RemoteConnectionLimiter(limits), store);
         assertTrue(server.startServer());
     }
 
@@ -276,9 +287,15 @@ class AttachmentSecurityIntegrationTest {
         private long sequence;
 
         private RawAttachmentSession(final RemoteSecurityTestSupport.Identity identity) throws Exception {
+            this(identity, 0);
+        }
+
+        private RawAttachmentSession(final RemoteSecurityTestSupport.Identity identity,
+                                     final int receiveBufferSize) throws Exception {
             Thread.sleep(10L);
             raw = new RemoteSecurityTestSupport.RawTlsClient("localhost", port,
-                    support.sslContext(identity, support.clientTrustStore, "TLSv1.3"));
+                    support.sslContext(identity, support.clientTrustStore, "TLSv1.3"), "TLSv1.3",
+                    receiveBufferSize);
             raw.send(RemoteProtocol.encodeHello(RemoteChannel.ATTACHMENT, RemoteProtocol.newToken()));
             final String welcome = raw.readLine();
             assertNotNull(welcome);
@@ -794,6 +811,347 @@ class AttachmentSecurityIntegrationTest {
         assertFalse(Files.exists(attachmentRoot.resolve("finalized.txt")),
                 "timed-out upload must remain unpublished after finalization unblocks");
         awaitNoTempFiles(attachmentRoot);
+    }
+
+    @Test
+    void stalledFinalizationAndClosePreserveTimeoutAndOtherSessionProgress() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(1200)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-stalling-finalization"), limits);
+        store.stallForceOnce.set(true);
+        store.stallCloseOnce.set(true);
+        startAttachmentServer(limits, "wire-stalling-finalization", store);
+
+        try (RawAttachmentSession first = new RawAttachmentSession(support.fullClient);
+             RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("finalized.txt") + " 4");
+            final String transferId = first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+
+            assertTrue(store.forceEntered.await(5, TimeUnit.SECONDS),
+                    "finalization must enter the stalled storage force operation");
+            assertEquals(transferId + " ERROR", first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE),
+                    "timeout must complete without waiting for stalled finalization or close");
+            assertTrue(store.closeEntered.await(5, TimeUnit.SECONDS),
+                    "physical cleanup must enter the stalled close operation");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 1);
+            assertEquals(1, availableTransferPermits(), "timeout must release admission before storage cleanup finishes");
+
+            final ThreadPoolExecutor cleanup = cleanupExecutor();
+            assertEquals(2, cleanup.getMaximumPoolSize(), "cleanup threads must stay bounded");
+            assertTrue(cleanup.getQueue() instanceof ArrayBlockingQueue);
+            assertTrue(((ArrayBlockingQueue<?>) cleanup.getQueue()).remainingCapacity() <= 64,
+                    "cleanup queue must stay bounded independently of transfer admission");
+
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("other.txt") + " 4");
+            final String secondId = second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    secondId + " " + Base64.getEncoder().encodeToString("abcd".getBytes(StandardCharsets.UTF_8)));
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_END, secondId);
+            assertEquals(secondId + " OK", second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE),
+                    "unrelated session must progress while storage cleanup is stalled");
+            assertEquals("abcd", Files.readString(attachmentRoot.resolve("other.txt")));
+            assertTrue(store.releaseForce.getCount() > 0 && store.releaseClose.getCount() > 0,
+                    "both storage stalls must still be active during assertions");
+            assertFalse(Files.exists(attachmentRoot.resolve("finalized.txt")),
+                    "timed-out upload must not publish its target");
+
+            store.releaseForce.countDown();
+            store.releaseClose.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 0);
+            awaitNoTempFiles(attachmentRoot);
+        } finally {
+            store.releaseForce.countDown();
+            store.releaseClose.countDown();
+        }
+        assertFalse(Files.exists(attachmentRoot.resolve("finalized.txt")),
+                "timed-out upload must remain unpublished after storage unblocks");
+        awaitNoTempFiles(attachmentRoot);
+    }
+
+    @Test
+    void disconnectCleanupRunsOffEventLoopWithBoundedAccounting() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-stalling-disconnect"), limits);
+        store.stallCloseOnce.set(true);
+        startAttachmentServer(limits, "wire-stalling-disconnect", store);
+
+        final RawAttachmentSession first = new RawAttachmentSession(support.fullClient);
+        try {
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("stalled.txt") + " 4");
+            first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> delegates().size() == 1);
+            first.close();
+
+            assertTrue(store.closeEntered.await(5, TimeUnit.SECONDS),
+                    "disconnect cleanup must start physical close off the event loop");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 1);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> delegates().isEmpty());
+
+            try (RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+                second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                        "req-2 " + RemoteProtocol.encodeBase64Url("after-disconnect.txt") + " 4");
+                final String secondId = second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+                second.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                        secondId + " " + Base64.getEncoder()
+                                .encodeToString("next".getBytes(StandardCharsets.UTF_8)));
+                second.send(RemoteOpcodes.ATTACH_UPLOAD_END, secondId);
+                assertEquals(secondId + " OK", second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE),
+                        "other connections must progress while disconnect cleanup is stalled");
+                assertEquals("next", Files.readString(attachmentRoot.resolve("after-disconnect.txt")));
+                assertTrue(store.releaseClose.getCount() > 0,
+                        "cleanup close must still be stalled during progress assertions");
+            }
+        } finally {
+            first.close();
+            store.releaseClose.countDown();
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 0);
+        awaitNoTempFiles(attachmentRoot);
+        assertFalse(Files.exists(attachmentRoot.resolve("stalled.txt")));
+    }
+
+    @Test
+    void commitBoundaryReleasesPermitBeforeStalledAtomicMove() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(1500)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-stalling-move"), limits);
+        store.stallMoveOnce.set(true);
+        startAttachmentServer(limits, "wire-stalling-move", store);
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("moved.txt") + " 4");
+            final String transferId = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString("move".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+
+            assertTrue(store.moveEntered.await(5, TimeUnit.SECONDS),
+                    "finalization must reach the filesystem commit boundary");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> availableTransferPermits() == 1);
+            Thread.sleep(1750L);
+            assertTrue(store.releaseMove.getCount() > 0,
+                    "commit boundary deadline must release the permit while the move is stalled");
+            assertFalse(Files.exists(attachmentRoot.resolve("moved.txt")),
+                    "stalled move must not publish before it completes");
+            store.releaseMove.countDown();
+            assertEquals(transferId + " OK", session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertEquals("move", Files.readString(attachmentRoot.resolve("moved.txt")));
+        } finally {
+            store.releaseMove.countDown();
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(() -> server.pendingCleanups() == 0);
+        awaitNoTempFiles(attachmentRoot);
+    }
+
+    @Test
+    void slowReceiverBoundsQueuedDownloadBytesAndRetainsPermitUntilDrain() throws Exception {
+        final int fileSize = 16 * 1024 * 1024;
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(24L * 1024 * 1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-slow-download");
+
+        final byte[] data = new byte[fileSize];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i * 31 + 7);
+        }
+        Files.write(attachmentRoot.resolve("slow.bin"), data);
+
+        try (RawAttachmentSession slow = new RawAttachmentSession(support.fullClient, 4096)) {
+            slow.send(RemoteOpcodes.ATTACH_DOWNLOAD, "req-slow "
+                    + RemoteProtocol.encodeBase64Url("slow.bin"));
+            await().atMost(15, TimeUnit.SECONDS).until(() -> {
+                final RemoteSession session = activeSession();
+                return session != null && session.pendingOutboundBytes() > 0
+                        && activeDownloadCount() > 0 && downloadThreadBlockedInFlowControl();
+            });
+            Thread.sleep(200L);
+            assertTrue(downloadThreadBlockedInFlowControl(),
+                    "slow receiver must block download production at the write bound");
+            final RemoteSession session = activeSession();
+            final long maxPending = session.maxPendingOutboundBytes();
+            assertEquals(Math.max(limits.maxFrameBytes() * 2L, 128L * 1024L), maxPending,
+                    "outbound queue budget must be finite and derived from configured limits");
+            assertTrue(session.pendingOutboundBytes() > 0
+                            && session.pendingOutboundBytes() <= maxPending,
+                    "queued download bytes must stay within the outbound bound");
+            assertEquals(0, availableTransferPermits(),
+                    "download permit must remain held while outbound bytes are queued");
+            assertTrue(activeDownloadCount() > 0, "download must remain registered until its final write settles");
+
+            try (RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+                second.send(RemoteOpcodes.ATTACH_DOWNLOAD, "req-busy "
+                        + RemoteProtocol.encodeBase64Url("slow.bin"));
+                assertEquals("req-busy BUSY", second.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_ERROR),
+                        "no second transfer may be admitted while the slow download holds its permit");
+            }
+
+            assertEquals("req-slow " + fileSize, slow.readPayload(RemoteOpcodes.ATTACH_DOWNLOAD_BEGIN));
+            final ByteArrayOutputStream received = new ByteArrayOutputStream(fileSize);
+            while (true) {
+                final RemoteFrame frame = slow.readFrame();
+                if (RemoteOpcodes.ATTACH_DOWNLOAD_CHUNK.equals(frame.opcode())) {
+                    final String[] fields = RemoteProtocol.decodeUtf8(frame.payload(),
+                            serverLimits.maxMessageBytes()).split(" ");
+                    assertEquals(2, fields.length);
+                    assertEquals("req-slow", fields[0]);
+                    received.write(Base64.getDecoder().decode(fields[1]));
+                } else if (RemoteOpcodes.ATTACH_DOWNLOAD_END.equals(frame.opcode())) {
+                    assertEquals("req-slow", RemoteProtocol.decodeUtf8(frame.payload(),
+                            serverLimits.maxMessageBytes()));
+                    break;
+                } else {
+                    throw new AssertionError("Unexpected download frame: " + frame.opcode());
+                }
+            }
+            assertArrayEquals(data, received.toByteArray(), "drained download must match the requested file");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> availableTransferPermits() == 1);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> activeDownloadCount() == 0);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                final RemoteSession remaining = activeSession();
+                return remaining == null || remaining.pendingOutboundBytes() == 0;
+            });
+        }
+    }
+
+    private ThreadPoolExecutor cleanupExecutor() throws Exception {
+        final Field cleanupField = AttachmentTransferServer.class.getDeclaredField("cleanupExecutor");
+        cleanupField.setAccessible(true);
+        return (ThreadPoolExecutor) cleanupField.get(server);
+    }
+
+    private RemoteSession activeSession() throws Exception {
+        for (final Object delegate : delegates()) {
+            final Field sessionField = delegate.getClass().getDeclaredField("session");
+            sessionField.setAccessible(true);
+            final Object session = sessionField.get(delegate);
+            if (session instanceof RemoteSession remote && remote.isOpen()) {
+                return remote;
+            }
+        }
+        return null;
+    }
+
+    private int activeDownloadCount() throws Exception {
+        int count = 0;
+        for (final Object delegate : delegates()) {
+            final Field downloadsField = delegate.getClass().getDeclaredField("downloads");
+            downloadsField.setAccessible(true);
+            count += ((Map<?, ?>) downloadsField.get(delegate)).size();
+        }
+        return count;
+    }
+
+    private static boolean downloadThreadBlockedInFlowControl() {
+        return Thread.getAllStackTraces().entrySet().stream()
+                .anyMatch(entry -> entry.getKey().getName().contains("Attachment Session")
+                        && Arrays.stream(entry.getValue()).anyMatch(frame ->
+                        frame.getClassName().equals("jgnash.engine.remote.NettyRemoteSession")
+                                && frame.getMethodName().equals("sendFlowControlled")));
+    }
+
+    private static final class StallingAttachmentStore extends AttachmentStore {
+        private final AtomicBoolean stallForceOnce = new AtomicBoolean(false);
+        private final AtomicBoolean stallCloseOnce = new AtomicBoolean(false);
+        private final AtomicBoolean stallMoveOnce = new AtomicBoolean(false);
+        private final CountDownLatch forceEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseForce = new CountDownLatch(1);
+        private final CountDownLatch closeEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseClose = new CountDownLatch(1);
+        private final CountDownLatch moveEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseMove = new CountDownLatch(1);
+
+        private StallingAttachmentStore(final Path root, final RemoteLimits limits) {
+            super(root, limits);
+        }
+
+        @Override
+        protected UploadHandle createUploadHandle(final String name, final Path tempPath, final FileChannel channel,
+                                                  final long declaredSize) {
+            return new StallingUploadHandle(this, name, tempPath, channel, declaredSize);
+        }
+    }
+
+    private static final class StallingUploadHandle extends AttachmentStore.UploadHandle {
+        private final StallingAttachmentStore stallingStore;
+
+        private StallingUploadHandle(final StallingAttachmentStore store, final String name, final Path tempPath,
+                                     final FileChannel channel, final long declaredSize) {
+            super(store, name, tempPath, channel, declaredSize);
+            this.stallingStore = store;
+        }
+
+        @Override
+        protected void forceChannel() throws IOException {
+            if (stallingStore.stallForceOnce.compareAndSet(true, false)) {
+                stallingStore.forceEntered.countDown();
+                awaitLatch(stallingStore.releaseForce);
+            }
+            super.forceChannel();
+        }
+
+        @Override
+        protected void closeChannel() throws IOException {
+            if (stallingStore.stallCloseOnce.compareAndSet(true, false)) {
+                stallingStore.closeEntered.countDown();
+                awaitLatch(stallingStore.releaseClose);
+            }
+            super.closeChannel();
+        }
+
+        @Override
+        protected void moveTempToTarget(final Path target) throws IOException {
+            if (stallingStore.stallMoveOnce.compareAndSet(true, false)) {
+                stallingStore.moveEntered.countDown();
+                awaitLatch(stallingStore.releaseMove);
+            }
+            super.moveTempToTarget(target);
+        }
+
+        private static void awaitLatch(final CountDownLatch latch) throws IOException {
+            try {
+                if (!latch.await(15, TimeUnit.SECONDS)) {
+                    throw new IOException("Timed out waiting to release stalled storage operation");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while stalled in storage operation", e);
+            }
+        }
     }
 
     private static void awaitUploadBlockedIn(final String methodName) throws Exception {

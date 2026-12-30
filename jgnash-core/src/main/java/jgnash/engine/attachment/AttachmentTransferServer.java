@@ -72,6 +72,8 @@ public final class AttachmentTransferServer {
     private static final int UPLOAD_FINALIZING = 1;
     private static final int UPLOAD_COMMITTED = 2;
     private static final int UPLOAD_ABORTED = 3;
+    private static final int CLEANUP_THREADS = 2;
+    private static final int MAX_CLEANUP_QUEUE = 64;
 
     private final int port;
     private final AttachmentStore store;
@@ -81,6 +83,7 @@ public final class AttachmentTransferServer {
     private final AttachmentManager attachmentManager;
     private final ChannelGroup channelGroup = new DefaultChannelGroup("attachment-server", GlobalEventExecutor.INSTANCE);
     private final Set<AttachmentServerDelegate> delegates = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger pendingCleanups = new AtomicInteger();
 
     private Channel serverChannel;
     private EventLoopGroup bossGroup;
@@ -97,16 +100,25 @@ public final class AttachmentTransferServer {
     public AttachmentTransferServer(final int port, final Path attachmentPath,
                                     final RemoteSecurityContext security,
                                     final RemoteConnectionLimiter limiter) {
+        this(port, security, limiter, new AttachmentStore(attachmentPath, security.limits()));
+    }
+
+    AttachmentTransferServer(final int port, final RemoteSecurityContext security,
+                             final RemoteConnectionLimiter limiter, final AttachmentStore store) {
         this.port = port;
         this.security = security;
         this.limiter = limiter;
         this.limits = security.limits();
-        this.store = new AttachmentStore(attachmentPath, limits);
+        this.store = store;
         this.attachmentManager = new StoreAttachmentManager(store);
     }
 
     public AttachmentManager getAttachmentManager() {
         return attachmentManager;
+    }
+
+    int pendingCleanups() {
+        return pendingCleanups.get();
     }
 
     public boolean startServer() {
@@ -124,8 +136,10 @@ public final class AttachmentTransferServer {
 
         scheduler = Executors.newSingleThreadScheduledExecutor(
                 new DefaultDaemonThreadFactory("jGnash Attachment Scheduler"));
-        cleanupExecutor = Executors.newCachedThreadPool(
-                new DefaultDaemonThreadFactory("jGnash Attachment Cleanup"));
+        cleanupExecutor = new ThreadPoolExecutor(CLEANUP_THREADS, CLEANUP_THREADS, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(MAX_CLEANUP_QUEUE),
+                new DefaultDaemonThreadFactory("jGnash Attachment Cleanup"),
+                new ThreadPoolExecutor.AbortPolicy());
         transferPermits = new Semaphore(limits.maxConcurrentAttachmentTransfers());
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
@@ -348,14 +362,10 @@ public final class AttachmentTransferServer {
                 }
             } finally {
                 if (!registered) {
-                    if (handle != null) {
-                        try {
-                            handle.abort();
-                        } catch (final RuntimeException ignored) {
-                            // ignore cleanup failure
-                        }
-                    }
                     transferPermits.release();
+                    if (handle != null) {
+                        abortUploadHandle(handle);
+                    }
                 }
             }
         }
@@ -403,7 +413,16 @@ public final class AttachmentTransferServer {
             }
             boolean success = false;
             try {
-                active.handle.finish(() -> active.state.compareAndSet(UPLOAD_FINALIZING, UPLOAD_COMMITTED));
+                active.handle.finish(() -> {
+                    // Commit boundary: the deadline covers staging and pre-commit finalization and
+                    // ends here, immediately before the atomic rename. Release admission at commit.
+                    if (active.state.compareAndSet(UPLOAD_FINALIZING, UPLOAD_COMMITTED)) {
+                        cancelDeadline(active.deadline);
+                        active.releasePermit();
+                        return true;
+                    }
+                    return false;
+                });
                 success = true;
             } catch (final IOException | RuntimeException e) {
                 active.state.compareAndSet(UPLOAD_FINALIZING, UPLOAD_ABORTED);
@@ -442,7 +461,7 @@ public final class AttachmentTransferServer {
                 }
                 downloads.put(requestId, active);
                 try {
-                    active.deadline = scheduler.schedule(() -> timeoutDownload(active),
+                    active.deadline = scheduler.schedule(() -> timeoutDownload(session, active),
                             limits.attachmentTransferTimeoutMillis(), TimeUnit.MILLISECONDS);
                 } catch (final RejectedExecutionException e) {
                     downloads.remove(requestId, active);
@@ -451,9 +470,11 @@ public final class AttachmentTransferServer {
                     return;
                 }
             }
-            boolean error = false;
             try {
-                send(session, RemoteOpcodes.ATTACH_DOWNLOAD_BEGIN, requestId + " " + handle.size());
+                if (!sendDownloadFrame(session, RemoteOpcodes.ATTACH_DOWNLOAD_BEGIN,
+                        requestId + " " + handle.size(), active)) {
+                    throw new IOException("Attachment download aborted");
+                }
                 final byte[] buffer = new byte[RemoteProtocol.ATTACHMENT_CHUNK_SIZE];
                 long sent = 0;
                 int read;
@@ -463,33 +484,38 @@ public final class AttachmentTransferServer {
                         throw new IOException("Attachment download aborted");
                     }
                     if (read > 0) {
-                        final String encoded = Base64.getEncoder().encodeToString(Arrays.copyOf(buffer, read));
-                        send(session, RemoteOpcodes.ATTACH_DOWNLOAD_CHUNK, requestId + " " + encoded);
                         sent += read;
                         if (sent > handle.size()) {
                             throw new IOException("Attachment download size mismatch");
+                        }
+                        final String encoded = Base64.getEncoder().encodeToString(Arrays.copyOf(buffer, read));
+                        if (!sendDownloadFrame(session, RemoteOpcodes.ATTACH_DOWNLOAD_CHUNK,
+                                requestId + " " + encoded, active)) {
+                            throw new IOException("Attachment download aborted");
                         }
                     }
                 }
                 if (sent != handle.size()) {
                     throw new IOException("Attachment download size mismatch");
                 }
-                send(session, RemoteOpcodes.ATTACH_DOWNLOAD_END, requestId);
-            } catch (final IOException | RemoteSecurityException e) {
-                error = true;
-                if (session.isOpen()) {
-                    sendSafe(session, RemoteOpcodes.ATTACH_DOWNLOAD_ERROR,
-                            requestId + " " + (active.timedOut.get() ? TIMEOUT : INVALID));
+                if (!sendDownloadFrame(session, RemoteOpcodes.ATTACH_DOWNLOAD_END, requestId, active)) {
+                    throw new IOException("Attachment download aborted");
                 }
-            } finally {
-                downloads.remove(requestId, active);
-                cancelDeadline(active.deadline);
-                handle.close();
-                active.releasePermit();
+                completeDownload(session, active, true, true);
+            } catch (final IOException | RemoteSecurityException e) {
+                completeDownload(session, active, false, true);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                completeDownload(session, active, false, true);
             }
-            if (error) {
-                logger.log(Level.FINE, "Attachment download failed for request " + requestId);
-            }
+        }
+
+        private boolean sendDownloadFrame(final RemoteSession session, final String opcode, final String text,
+                                          final ActiveDownload active)
+                throws RemoteSecurityException, InterruptedException {
+            return session.sendFlowControlled(opcode, RemoteProtocol.payloadUtf8(text),
+                    limits.attachmentTransferTimeoutMillis(),
+                    () -> active.timedOut.get() || closed.get() || !session.isOpen());
         }
 
         private void handleDelete(final RemoteSession session, final String text) throws RemoteSecurityException {
@@ -507,7 +533,7 @@ public final class AttachmentTransferServer {
 
         private void timeoutUpload(final RemoteSession session, final ActiveUpload active) {
             if (tryAbortUpload(active)) {
-                submitCleanup(() -> completeUpload(session, active, false, true));
+                completeUpload(session, active, false, true);
             }
         }
 
@@ -523,18 +549,30 @@ public final class AttachmentTransferServer {
             }
         }
 
-        private void timeoutDownload(final ActiveDownload active) {
+        private void timeoutDownload(final RemoteSession session, final ActiveDownload active) {
             if (active.timedOut.compareAndSet(false, true)) {
-                submitCleanup(() -> {
-                    downloads.remove(active.requestId, active);
-                    cancelDeadline(active.deadline);
-                    try {
-                        active.handle.close();
-                    } catch (final RuntimeException ignored) {
-                        // ignore
-                    }
-                    active.releasePermit();
-                });
+                completeDownload(session, active, false, true);
+            }
+        }
+
+        private void completeDownload(final RemoteSession session, final ActiveDownload active,
+                                      final boolean success, final boolean notify) {
+            if (!active.completed.compareAndSet(false, true)) {
+                return;
+            }
+            downloads.remove(active.requestId, active);
+            cancelDeadline(active.deadline);
+            active.releasePermit();
+            submitCleanup(() -> {
+                try {
+                    active.handle.close();
+                } catch (final RuntimeException ignored) {
+                    // ignore close failure
+                }
+            });
+            if (!success && notify) {
+                sendSafe(session, RemoteOpcodes.ATTACH_DOWNLOAD_ERROR,
+                        active.requestId + " " + (active.timedOut.get() ? TIMEOUT : INVALID));
             }
         }
 
@@ -545,16 +583,9 @@ public final class AttachmentTransferServer {
             }
             uploads.remove(active.transferId, active);
             cancelDeadline(active.deadline);
-            try {
-                if (!success) {
-                    try {
-                        active.handle.abort();
-                    } catch (final RuntimeException ignored) {
-                        // ignore cleanup failure
-                    }
-                }
-            } finally {
-                active.releasePermit();
+            active.releasePermit();
+            if (!success) {
+                abortUploadHandle(active.handle);
             }
             if (notify) {
                 sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE,
@@ -562,14 +593,35 @@ public final class AttachmentTransferServer {
             }
         }
 
-        private void submitCleanup(final Runnable task) {
-            if (closed.get()) {
-                return;
+        private void abortUploadHandle(final AttachmentStore.UploadHandle handle) {
+            submitCleanup(() -> {
+                try {
+                    handle.abort();
+                } catch (final RuntimeException ignored) {
+                    // ignore cleanup failure
+                }
+            });
+        }
+
+        private boolean submitCleanup(final Runnable task) {
+            final ExecutorService executor = cleanupExecutor;
+            if (executor == null) {
+                return false;
             }
+            pendingCleanups.incrementAndGet();
             try {
-                cleanupExecutor.execute(task);
-            } catch (final RejectedExecutionException ignored) {
-                // server is stopping; delegate shutdown owns cleanup
+                executor.execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        pendingCleanups.decrementAndGet();
+                    }
+                });
+                return true;
+            } catch (final RejectedExecutionException e) {
+                pendingCleanups.decrementAndGet();
+                logger.warning("Attachment cleanup queue is full; deferring cleanup to shutdown");
+                return false;
             }
         }
 
@@ -613,6 +665,7 @@ public final class AttachmentTransferServer {
             }
             final RemoteSession currentSession = session;
             for (final ActiveUpload active : activeUploads) {
+                cancelDeadline(active.deadline);
                 if (tryAbortUpload(active)) {
                     completeUpload(currentSession, active, false, false);
                 } else if (active.state.get() == UPLOAD_ABORTED) {
@@ -620,9 +673,8 @@ public final class AttachmentTransferServer {
                 }
             }
             for (final ActiveDownload active : activeDownloads) {
-                cancelDeadline(active.deadline);
-                active.handle.close();
-                active.releasePermit();
+                active.timedOut.set(true);
+                completeDownload(currentSession, active, false, false);
             }
             final ExecutorService current = executor;
             executor = null;
@@ -662,6 +714,7 @@ public final class AttachmentTransferServer {
             private final String requestId;
             private final AttachmentStore.DownloadHandle handle;
             private final AtomicBoolean timedOut = new AtomicBoolean(false);
+            private final AtomicBoolean completed = new AtomicBoolean(false);
 
             private ActiveDownload(final String requestId, final AttachmentStore.DownloadHandle handle) {
                 this.requestId = requestId;

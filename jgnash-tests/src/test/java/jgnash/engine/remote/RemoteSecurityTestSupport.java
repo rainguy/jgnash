@@ -383,7 +383,15 @@ public final class RemoteSecurityTestSupport {
 
         public RawTlsClient(final String host, final int port, final SSLContext context, final String protocol)
                 throws Exception {
+            this(host, port, context, protocol, 0);
+        }
+
+        public RawTlsClient(final String host, final int port, final SSLContext context, final String protocol,
+                            final int receiveBufferSize) throws Exception {
             final Socket plain = new Socket();
+            if (receiveBufferSize > 0) {
+                plain.setReceiveBufferSize(receiveBufferSize);
+            }
             plain.connect(new InetSocketAddress(host, port), 3000);
             plain.setSoTimeout(4000);
             socket = (SSLSocket) context.getSocketFactory().createSocket(plain, host, port, true);

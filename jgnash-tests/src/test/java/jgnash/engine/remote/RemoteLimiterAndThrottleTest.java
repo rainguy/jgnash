@@ -137,6 +137,45 @@ class RemoteLimiterAndThrottleTest {
     }
 
     @Test
+    void expiredFailureTrackingIsRemovedAndBounded() throws Exception {
+        final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(connectionLimits());
+
+        limiter.recordFailure("10.0.0.30");
+        assertTrue(limiter.isBlocked("10.0.0.30"));
+        assertEquals(1, limiter.trackedFailureCount());
+        Thread.sleep(80L);
+        assertFalse(limiter.isBlocked("10.0.0.30"));
+        assertEquals(0, limiter.trackedFailureCount(), "expired backoff state must be released");
+
+        for (int i = 0; i < 8; i++) {
+            limiter.recordFailure("10.0.0.31");
+        }
+        assertTrue(limiter.isBlocked("10.0.0.31"));
+        Thread.sleep(320L);
+        assertFalse(limiter.isBlocked("10.0.0.31"));
+        assertEquals(0, limiter.trackedFailureCount(), "expired block state must be released");
+
+        final RemoteLimits boundedLimits = RemoteLimits.builder()
+                .maxConnectionsTotal(4)
+                .failedAuthBackoffBaseMillis(5000)
+                .failedAuthBackoffMaxMillis(5000)
+                .failedAuthBlockDurationMillis(5000)
+                .build();
+        final RemoteConnectionLimiter bounded = new RemoteConnectionLimiter(boundedLimits);
+        final int attempts = bounded.maxTrackedFailureCount() + 64;
+        String newest = null;
+        for (int i = 0; i < attempts; i++) {
+            newest = "10.1." + (i / 250) + "." + (i % 250);
+            bounded.recordFailure(newest);
+        }
+        assertTrue(bounded.trackedFailureCount() <= bounded.maxTrackedFailureCount(),
+                "failure tracking must remain bounded");
+        assertTrue(bounded.isBlocked(newest), "recent active backoff must remain enforced");
+        assertNull(bounded.tryAcquire(RemoteChannel.BUS, newest));
+        assertNotNull(bounded.tryAcquire(RemoteChannel.BUS, "10.2.0.1"));
+    }
+
+    @Test
     void databaseThrottleEnforcesBurstAndRecoversAfterRefill() throws Exception {
         final RemoteLimits limits = RemoteLimits.builder()
                 .maxDatabaseAttemptBurst(2)

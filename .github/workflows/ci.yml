@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
+        uses: gradle/actions/wrapper-validation@1c69ac87f9c5ce976ebcc5b7c5d8e7e85dba8d46 # v6
 
   native-image:
     name: Native image (${{ matrix.os }})

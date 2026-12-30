@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -115,6 +116,13 @@ class RemoteProtocolEnforcementIntegrationTest {
         @Override
         public void close() {
             raw.close();
+        }
+    }
+
+    @Test
+    void openIdleConnectionIsNotMistakenForClosed() throws Exception {
+        try (RawSession session = new RawSession()) {
+            assertFalse(session.raw.isClosedByPeer(), "idle open connection must not report closed");
         }
     }
 

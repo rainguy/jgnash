@@ -20,6 +20,7 @@ package jgnash.engine.remote;
 import java.security.cert.X509Certificate;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import io.netty.channel.ChannelHandlerContext;
 
@@ -38,7 +39,6 @@ final class NettyRemoteSession implements RemoteSession {
     private final RemoteAuthorizationPolicy policy;
     private final RemoteLimits limits;
     private final Consumer<String> protocolFailureHandler;
-    private final Object writeLock = new Object();
     private long sequence = 0L;
     private volatile long lastWriteNanos = System.nanoTime();
 
@@ -96,10 +96,24 @@ final class NettyRemoteSession implements RemoteSession {
 
     @Override
     public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
-        synchronized (writeLock) {
-            if (!context.channel().isActive()) {
-                throw new RemoteSecurityException("Remote connection is closed");
-            }
+        if (payload != null && payload.length > limits.maxMessageBytes()) {
+            throw new RemoteSecurityException("Remote protocol payload exceeds the configured maximum");
+        }
+        if (!context.channel().isActive()) {
+            throw new RemoteSecurityException("Remote connection is closed");
+        }
+        try {
+            context.executor().execute(() -> writeFrame(opcode, payload));
+        } catch (final RejectedExecutionException e) {
+            throw new RemoteSecurityException("Remote connection is closed");
+        }
+    }
+
+    private void writeFrame(final String opcode, final byte[] payload) {
+        if (!context.channel().isActive()) {
+            return;
+        }
+        try {
             final long nextSequence = ++sequence;
             final String line = RemoteProtocol.encodeFrame(
                     new RemoteFrame(direction, channel, sessionId, nextSequence, opcode, payload),
@@ -110,6 +124,24 @@ final class NettyRemoteSession implements RemoteSession {
                 }
             });
             lastWriteNanos = System.nanoTime();
+        } catch (final RemoteSecurityException e) {
+            context.close();
+        }
+    }
+
+    @Override
+    public void setReadsPaused(final boolean paused) {
+        if (!context.channel().isActive()) {
+            return;
+        }
+        try {
+            context.executor().execute(() -> {
+                if (context.channel().isActive() && context.channel().config().isAutoRead() == paused) {
+                    context.channel().config().setAutoRead(!paused);
+                }
+            });
+        } catch (final RejectedExecutionException ignored) {
+            // connection is closing
         }
     }
 

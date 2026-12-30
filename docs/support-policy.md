@@ -92,7 +92,7 @@ Parser permissiveness, decimal precision, locale behavior, date handling, and ex
 
 ## Remote multi-user mode
 
-The modernization line (`master` / 3.7 development) implements secure remote multi-user mode ([ADR 0009](adr/0009-secure-remote-mode.md)). Every remote channel — database gateway, message bus, distributed locks, attachment transfer, and remote shutdown — requires TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy. Legacy password-derived transport and plaintext database paths are removed and there is no downgrade or plaintext fallback.
+The modernization line's 3.7.7 candidate implements secure remote multi-user mode ([ADR 0009](adr/0009-secure-remote-mode.md)). Every remote channel — database gateway, message bus, distributed locks, attachment transfer, and remote shutdown — requires TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy. Legacy password-derived transport and plaintext database paths are removed and there is no downgrade or plaintext fallback. This candidate becomes the published remote-mode posture only after its release is merged and verified.
 
 Operating requirements for the modernization line:
 
@@ -100,6 +100,7 @@ Operating requirements for the modernization line:
 - startup and connection attempts fail closed without a complete security configuration;
 - grant the `DATA` capability only to fully trusted clients, because it permits SQL/DDL execution under the server process identity; run the server under a dedicated low-privilege OS account;
 - provide restrictive directory ACLs for server attachment storage on non-POSIX systems;
+- run remote clients only on trusted single-user hosts or isolate them, because the local loopback JDBC tunnel does not enforce OS user identity;
 - treat certificate revocation as an operational truststore/policy rotation and restart;
 - use network firewalling and least-privilege host configuration as defense in depth.
 

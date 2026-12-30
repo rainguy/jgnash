@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Shared read/write lock state keyed by lock id and owner token.
@@ -44,6 +45,11 @@ public final class LockRegistry {
     private final Map<String, ManagedLock> locks = new ConcurrentHashMap<>();
 
     public Result acquire(final String lockId, final String owner, final boolean write, final long timeoutMillis) {
+        return acquire(lockId, owner, write, timeoutMillis, () -> false);
+    }
+
+    public Result acquire(final String lockId, final String owner, final boolean write, final long timeoutMillis,
+                          final BooleanSupplier cancelled) {
         if (lockId == null || owner == null) {
             return Result.ERROR;
         }
@@ -58,9 +64,15 @@ public final class LockRegistry {
             }
             try {
                 while (true) {
+                    if (cancelled != null && cancelled.getAsBoolean()) {
+                        return Result.ERROR;
+                    }
                     final boolean canGrant = write ? canGrantWrite(managedLock, owner)
                             : canGrantRead(managedLock, owner);
                     if (canGrant) {
+                        if (cancelled != null && cancelled.getAsBoolean()) {
+                            return Result.ERROR;
+                        }
                         if (write) {
                             if (managedLock.writer == null) {
                                 managedLock.writer = owner;
@@ -70,6 +82,24 @@ public final class LockRegistry {
                             }
                         } else {
                             managedLock.readers.merge(owner, 1, Integer::sum);
+                        }
+                        if (cancelled != null && cancelled.getAsBoolean()) {
+                            if (write) {
+                                managedLock.writes--;
+                                if (managedLock.writes <= 0) {
+                                    managedLock.writes = 0;
+                                    managedLock.writer = null;
+                                }
+                            } else {
+                                final Integer count = managedLock.readers.get(owner);
+                                if (count != null && count <= 1) {
+                                    managedLock.readers.remove(owner);
+                                } else if (count != null) {
+                                    managedLock.readers.put(owner, count - 1);
+                                }
+                            }
+                            managedLock.changed.signalAll();
+                            return Result.ERROR;
                         }
                         granted = true;
                         return Result.OK;
@@ -173,6 +203,20 @@ public final class LockRegistry {
             }
         }
         return released;
+    }
+
+    /**
+     * Wakes all lock waiters so cancelled requests can observe cancellation promptly.
+     */
+    public void signalAll() {
+        for (final ManagedLock managedLock : locks.values()) {
+            managedLock.mutex.lock();
+            try {
+                managedLock.changed.signalAll();
+            } finally {
+                managedLock.mutex.unlock();
+            }
+        }
     }
 
     private static boolean canGrantRead(final ManagedLock managedLock, final String owner) {

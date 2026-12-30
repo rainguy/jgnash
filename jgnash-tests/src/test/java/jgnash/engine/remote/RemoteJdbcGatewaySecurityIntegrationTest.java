@@ -19,6 +19,7 @@ package jgnash.engine.remote;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -46,6 +47,7 @@ import jgnash.engine.DataStoreType;
 import jgnash.engine.Engine;
 import jgnash.engine.EngineFactory;
 import jgnash.engine.jpa.JpaH2DataStore;
+import jgnash.engine.jpa.JpaHsqlDataStore;
 import jgnash.engine.jpa.JpaNetworkServer;
 import jgnash.engine.jpa.SqlUtils;
 
@@ -55,6 +57,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -119,6 +122,15 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         EngineFactory.getEngine(EngineFactory.DEFAULT).setCreateBackups(false);
         EngineFactory.closeEngine(EngineFactory.DEFAULT);
         SqlUtils.changePassword(file.toString(), EngineFactory.EMPTY_PASSWORD, password);
+        return file.toString();
+    }
+
+    private String createHsqlDatabase(final String name) throws Exception {
+        final Path file = tempDir.resolve(name + JpaHsqlDataStore.FILE_EXT);
+        EngineFactory.bootLocalEngine(file.toString(), EngineFactory.DEFAULT, EngineFactory.EMPTY_PASSWORD,
+                DataStoreType.HSQL_DATABASE);
+        EngineFactory.getEngine(EngineFactory.DEFAULT).setCreateBackups(false);
+        EngineFactory.closeEngine(EngineFactory.DEFAULT);
         return file.toString();
     }
 
@@ -296,6 +308,191 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
             assertTrue(data.length == 0 || data[0] == 21,
                     "gateway must not serve plaintext application data");
         }
+    }
+
+    @Test
+    void internalDatabaseBackendsBindOnlyToLoopback() throws Exception {
+        final char[] password = "Loopback-DB-Password-123".toCharArray();
+        final String h2File = createH2Database("gateway-h2-loopback", password);
+        final ServerHandle h2Handle = startServer(h2File, password, bootLimits());
+        final Field backendField = JpaNetworkServer.class.getDeclaredField("databaseBackend");
+        backendField.setAccessible(true);
+        final Object h2Backend = backendField.get(h2Handle.networkServer);
+        final Field h2Field = h2Backend.getClass().getDeclaredField("h2Server");
+        h2Field.setAccessible(true);
+        final Object h2Server = h2Field.get(h2Backend);
+        final Object h2Service = h2Server.getClass().getMethod("getService").invoke(h2Server);
+        final Field socketField = Class.forName("org.h2.server.TcpServer").getDeclaredField("serverSocket");
+        socketField.setAccessible(true);
+        final ServerSocket h2Socket = (ServerSocket) socketField.get(h2Service);
+        assertTrue(h2Socket.getInetAddress().isLoopbackAddress(),
+                "internal H2 backend must bind only to loopback");
+        h2Handle.close();
+        serverHandle = null;
+
+        final String hsqlFile = createHsqlDatabase("gateway-hsql-loopback");
+        final ServerHandle hsqlHandle = startServer(hsqlFile, EngineFactory.EMPTY_PASSWORD, bootLimits());
+        final Object hsqlBackend = backendField.get(hsqlHandle.networkServer);
+        final Field hsqlField = hsqlBackend.getClass().getDeclaredField("hsqlServer");
+        hsqlField.setAccessible(true);
+        final Object hsqlServer = hsqlField.get(hsqlBackend);
+        assertEquals("127.0.0.1", hsqlServer.getClass().getMethod("getAddress").invoke(hsqlServer),
+                "internal HSQLDB backend must bind only to loopback");
+    }
+
+    @Test
+    void databaseAttemptPermitIsReleasedAfterConnectionSetup() throws Exception {
+        final char[] password = "Pool-DB-Password-123".toCharArray();
+        final String databaseFile = createH2Database("gateway-pool", password);
+        final RemoteLimits limits = RemoteLimits.builder()
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .maxDatabaseAttemptBurst(10)
+                .databaseAttemptRefillMillis(60000)
+                .maxDatabaseAttemptsInProgress(1)
+                .databaseAttemptBackoffBaseMillis(10)
+                .databaseAttemptBackoffMaxMillis(10)
+                .build();
+        final RemoteSecurityContext clientContext =
+                RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
+        final ServerHandle handle = startServer(databaseFile, password, limits);
+        final RemoteJdbcClientTunnel tunnel =
+                new RemoteJdbcClientTunnel("localhost", handle.port, clientContext);
+        tunnel.start();
+        try (Connection first = connectThroughTunnel(tunnel.getLocalPort(), password);
+             Statement statement = first.createStatement()) {
+            assertTrue(statement.execute("SELECT 1"));
+            try (Connection second = connectThroughTunnel(tunnel.getLocalPort(), password);
+                 Statement secondStatement = second.createStatement()) {
+                assertTrue(secondStatement.execute("SELECT 1"),
+                        "established connection must not consume in-progress attempt capacity");
+                assertTrue(first.isValid(2));
+                assertTrue(second.isValid(2));
+            }
+        } finally {
+            tunnel.close();
+        }
+    }
+
+    @Test
+    void jdbcRelayAppliesBoundedBackpressureInBothDirections() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(limits);
+        final RemoteDatabaseAttemptThrottle throttle = new RemoteDatabaseAttemptThrottle(limits);
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, limiter, throttle);
+            gateway.start();
+            try {
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    final byte[] chunk = new byte[64 * 1024];
+                    final AtomicBoolean completed = new AtomicBoolean(false);
+                    final AtomicReference<Throwable> failure = new AtomicReference<>();
+                    final Thread writer = new Thread(() -> {
+                        try {
+                            for (int i = 0; i < 256; i++) {
+                                client.sendRaw(chunk);
+                            }
+                            completed.set(true);
+                        } catch (final Throwable t) {
+                            failure.set(t);
+                        }
+                    }, "GatewayClientFlood");
+                    writer.setDaemon(true);
+                    writer.start();
+                    Thread.sleep(3000L);
+                    assertFalse(completed.get(),
+                            "gateway must not absorb unbounded client data when the backend stalls");
+                    assertTrue(failure.get() != null || writer.isAlive(),
+                            "client flood must either fail or block under backpressure");
+                    peer.close();
+                    writer.join(TimeUnit.SECONDS.toMillis(5));
+                    if (writer.isAlive()) {
+                        client.close();
+                        writer.join(TimeUnit.SECONDS.toMillis(5));
+                    }
+                    assertFalse(writer.isAlive(), "client flood writer must stop after disconnect");
+                }
+
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    final byte[] chunk = new byte[64 * 1024];
+                    final AtomicBoolean completed = new AtomicBoolean(false);
+                    final AtomicReference<Throwable> failure = new AtomicReference<>();
+                    final Thread writer = new Thread(() -> {
+                        try {
+                            for (int i = 0; i < 256; i++) {
+                                peer.getOutputStream().write(chunk);
+                                peer.getOutputStream().flush();
+                            }
+                            completed.set(true);
+                        } catch (final Throwable t) {
+                            failure.set(t);
+                        }
+                    }, "GatewayBackendFlood");
+                    writer.setDaemon(true);
+                    writer.start();
+                    Thread.sleep(3000L);
+                    assertFalse(completed.get(),
+                            "gateway must not absorb unbounded backend data when the client stalls");
+                    assertTrue(failure.get() != null || writer.isAlive(),
+                            "backend flood must either fail or block under backpressure");
+                    client.close();
+                    writer.join(TimeUnit.SECONDS.toMillis(5));
+                    if (writer.isAlive()) {
+                        peer.close();
+                        writer.join(TimeUnit.SECONDS.toMillis(5));
+                    }
+                    assertFalse(writer.isAlive(), "backend flood writer must stop after disconnect");
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
+    private RemoteSecurityTestSupport.RawTlsClient connectRawGatewayClient(final int gatewayPort) throws Exception {
+        return new RemoteSecurityTestSupport.RawTlsClient("localhost", gatewayPort,
+                support.sslContext(support.fullClient, support.clientTrustStore, "TLSv1.3"));
+    }
+
+    @Test
+    void failedLaterServiceBindRollsBackEarlierListenersAndAllowsRestart() throws Exception {
+        final char[] password = "Bind-Failure-Password-123".toCharArray();
+        final String databaseFile = createH2Database("gateway-bind-failure", password);
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityConfig config = support.serverConfig(limits, support.defaultPolicy());
+        final int base = freePortBlock();
+        final JpaNetworkServer failedServer = new JpaNetworkServer();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (ServerSocket blocker = new ServerSocket()) {
+            blocker.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base + 2));
+            final Thread thread = new Thread(() -> {
+                try {
+                    failedServer.startServer(databaseFile, base, password, config, () -> { });
+                } catch (final Throwable t) {
+                    failure.set(t);
+                }
+            }, "SecureJdbcGatewayBindFailureTest");
+            thread.setDaemon(true);
+            thread.start();
+            thread.join(TimeUnit.SECONDS.toMillis(10));
+            assertNotNull(failure.get(), "occupied lock port must fail server startup");
+            assertFalse(thread.isAlive(), "failed server startup must return");
+            try (ServerSocket freeCheck = new ServerSocket()) {
+                freeCheck.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base));
+            }
+        }
+        final ServerHandle restarted = new ServerHandle(databaseFile, base, password, config);
+        restarted.start();
+        restarted.close();
     }
 
     private static final class ServerHandle implements AutoCloseable {

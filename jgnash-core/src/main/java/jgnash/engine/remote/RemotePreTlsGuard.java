@@ -88,6 +88,9 @@ final class RemotePreTlsGuard extends ChannelInboundHandlerAdapter {
     }
 
     void recordFailure() {
+        if (reservation == null) {
+            return;
+        }
         if (failureRecorded.compareAndSet(false, true)) {
             limiter.recordFailure(ip);
         }

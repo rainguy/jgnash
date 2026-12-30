@@ -18,12 +18,14 @@
 package jgnash.engine.concurrent;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -86,6 +88,7 @@ public class DistributedLockServer {
     private final LockRegistry registry = new LockRegistry();
     private final LockManager inProcessLockManager;
     private final Map<String, RemoteSession> sessions = new ConcurrentHashMap<>();
+    private final Map<String, Set<AtomicBoolean>> pendingBySession = new ConcurrentHashMap<>();
     private final ChannelGroup channelGroup = new DefaultChannelGroup("lock-server", GlobalEventExecutor.INSTANCE);
 
     private EventLoopGroup bossGroup;
@@ -152,18 +155,18 @@ public class DistributedLockServer {
                 });
 
         try {
-            final ChannelFuture future = bootstrap.bind(port).sync();
-            if (future.isDone() && future.isSuccess()) {
+            final ChannelFuture future = bootstrap.bind(port);
+            future.await();
+            if (future.isSuccess()) {
                 serverChannel = future.channel();
                 started = true;
                 logger.info("Secure distributed lock server started on port: " + port);
                 return true;
             }
+            logger.log(Level.SEVERE, "Unable to bind the secure lock server", future.cause());
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             logger.log(Level.SEVERE, "Interrupted starting the secure lock server", e);
-        } catch (final RuntimeException e) {
-            logger.log(Level.SEVERE, "Unable to start the secure lock server", e);
         }
         stopServer();
         return false;
@@ -269,21 +272,29 @@ public class DistributedLockServer {
                     sendResult(session, requestId, "BUSY");
                     return;
                 }
+                final AtomicBoolean cancelled = new AtomicBoolean(false);
+                final String sessionId = session.getSessionId();
+                final Set<AtomicBoolean> sessionPending =
+                        pendingBySession.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet());
+                sessionPending.add(cancelled);
                 try {
                     executor.execute(() -> {
                         try {
                             final LockRegistry.Result result = registry.acquire(lockId, owner, write,
-                                    limits.maxLockWaitSeconds() * 1000L);
-                            sendResult(session, requestId, switch (result) {
+                                    limits.maxLockWaitSeconds() * 1000L, cancelled::get);
+                            final String reply = cancelled.get() ? "ERROR" : switch (result) {
                                 case OK -> "OK";
                                 case TIMEOUT -> "TIMEOUT";
                                 case ERROR -> "ERROR";
-                            });
+                            };
+                            sendResult(session, requestId, reply);
                         } finally {
+                            sessionPending.remove(cancelled);
                             pending.release();
                         }
                     });
                 } catch (final RejectedExecutionException e) {
+                    sessionPending.remove(cancelled);
                     pending.release();
                     sendResult(session, requestId, "BUSY");
                 }
@@ -296,8 +307,16 @@ public class DistributedLockServer {
 
         @Override
         public void onClosed(final RemoteSession session) {
-            sessions.remove(session.getSessionId());
-            final int released = registry.releaseSession(session.getSessionId());
+            final String sessionId = session.getSessionId();
+            sessions.remove(sessionId);
+            final Set<AtomicBoolean> sessionPending = pendingBySession.remove(sessionId);
+            if (sessionPending != null) {
+                for (final AtomicBoolean cancelled : sessionPending) {
+                    cancelled.set(true);
+                }
+            }
+            final int released = registry.releaseSession(sessionId);
+            registry.signalAll();
             if (released > 0) {
                 logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
             }

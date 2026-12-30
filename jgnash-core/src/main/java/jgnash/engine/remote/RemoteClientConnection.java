@@ -100,7 +100,13 @@ public final class RemoteClientConnection {
                 });
 
         try {
-            final ChannelFuture connectFuture = bootstrap.connect(host, port).sync();
+            final ChannelFuture connectFuture = bootstrap.connect(host, port);
+            connectFuture.await();
+            if (!connectFuture.isSuccess()) {
+                logger.warning("Failed to connect to remote " + channel + " server");
+                closeInternal();
+                return false;
+            }
             channelObject = connectFuture.channel();
             session = handler.awaitSession(security.limits().handshakeTimeoutMillis() + 1000L);
             if (session == null) {

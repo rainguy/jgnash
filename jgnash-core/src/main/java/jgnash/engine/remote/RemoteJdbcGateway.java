@@ -22,6 +22,7 @@ import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.Deque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLSession;
@@ -110,7 +111,13 @@ public final class RemoteJdbcGateway {
                 });
 
         try {
-            final ChannelFuture future = bootstrap.bind(listenPort).sync();
+            final ChannelFuture future = bootstrap.bind(listenPort);
+            future.await();
+            if (!future.isSuccess()) {
+                final Throwable cause = future.cause();
+                stop();
+                throw new RemoteSecurityException("Unable to bind secure JDBC gateway", cause);
+            }
             serverChannel = future.channel();
             logger.info("Secure JDBC gateway started on port: " + listenPort);
         } catch (final InterruptedException e) {
@@ -146,6 +153,8 @@ public final class RemoteJdbcGateway {
         private final RemotePreTlsGuard guard;
         private final Object lock = new Object();
         private final Deque<ByteBuf> pending = new ArrayDeque<>();
+        private final AtomicLong frontendToBackendBytes = new AtomicLong();
+        private final AtomicLong backendToFrontendBytes = new AtomicLong();
         private long pendingBytes;
         private ChannelHandlerContext context;
         private volatile boolean failed;
@@ -251,26 +260,41 @@ public final class RemoteJdbcGateway {
             bootstrap.connect(backendHost, backendPort).addListener(future -> {
                 if (future.isSuccess()) {
                     final Channel backend = ((ChannelFuture) future).channel();
+                    final RemoteDatabaseAttemptThrottle.Permit connectedPermit;
                     synchronized (lock) {
+                        connectedPermit = permit;
+                        permit = null;
                         if (failed || cleaned) {
                             backend.close();
-                            return;
+                        } else {
+                            backendChannel = backend;
+                            final long queued = pendingBytes;
+                            pendingBytes = 0;
+                            frontendToBackendBytes.addAndGet(queued);
+                            while (!pending.isEmpty()) {
+                                final ByteBuf buffered = pending.poll();
+                                final int size = buffered.readableBytes();
+                                backend.write(buffered).addListener(writeFuture -> {
+                                    frontendToBackendBytes.addAndGet(-size);
+                                    if (!writeFuture.isSuccess()) {
+                                        closeBoth();
+                                    } else {
+                                        updateFlowControl();
+                                    }
+                                });
+                            }
+                            backend.flush();
                         }
-                        backendChannel = backend;
-                        while (!pending.isEmpty()) {
-                            backend.write(pending.poll());
-                        }
-                        pendingBytes = 0;
-                        backend.flush();
                     }
-                    context.executor().execute(() -> {
-                        if (!failed && !cleaned) {
-                            context.channel().config().setAutoRead(true);
-                        }
-                    });
+                    if (connectedPermit != null) {
+                        connectedPermit.release();
+                    }
+                    if (!failed && backend.isActive()) {
+                        updateFlowControl();
+                    }
                 } else {
                     logger.warning("Database backend connection failed");
-                    context.executor().execute(() -> context.close());
+                    context.executor().execute(this::closeBoth);
                 }
             });
         }
@@ -285,23 +309,37 @@ public final class RemoteJdbcGateway {
                 buffer.release();
                 return;
             }
+            final int bytes = buffer.readableBytes();
             Channel backend;
             synchronized (lock) {
                 if (backendChannel != null && backendChannel.isActive()) {
                     backend = backendChannel;
                 } else {
-                    if (pendingBytes + buffer.readableBytes() > MAX_PENDING_BYTES) {
+                    if (pendingBytes + bytes > MAX_PENDING_BYTES) {
                         buffer.release();
-                        failed = true;
-                        ctx.close();
+                        closeBoth();
                         return;
                     }
                     pending.add(buffer);
-                    pendingBytes += buffer.readableBytes();
+                    pendingBytes += bytes;
                     return;
                 }
             }
-            backend.writeAndFlush(buffer);
+            if (frontendToBackendBytes.addAndGet(bytes) > MAX_PENDING_BYTES) {
+                frontendToBackendBytes.addAndGet(-bytes);
+                buffer.release();
+                closeBoth();
+                return;
+            }
+            backend.writeAndFlush(buffer).addListener(future -> {
+                frontendToBackendBytes.addAndGet(-bytes);
+                if (!future.isSuccess()) {
+                    closeBoth();
+                } else {
+                    updateFlowControl();
+                }
+            });
+            updateFlowControl();
         }
 
         void relayFromBackend(final Object msg) {
@@ -309,11 +347,85 @@ public final class RemoteJdbcGateway {
                 ReferenceCountUtil.release(msg);
                 return;
             }
-            context.writeAndFlush(msg).addListener(future -> {
+            if (!(msg instanceof ByteBuf buffer)) {
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+            final int bytes = buffer.readableBytes();
+            if (backendToFrontendBytes.addAndGet(bytes) > MAX_PENDING_BYTES) {
+                backendToFrontendBytes.addAndGet(-bytes);
+                buffer.release();
+                closeBoth();
+                return;
+            }
+            context.writeAndFlush(buffer).addListener(future -> {
+                backendToFrontendBytes.addAndGet(-bytes);
                 if (!future.isSuccess()) {
-                    context.close();
+                    closeBoth();
+                } else {
+                    updateFlowControl();
                 }
             });
+            updateFlowControl();
+        }
+
+        void updateFlowControl() {
+            final Channel backend;
+            final Channel frontend = context == null ? null : context.channel();
+            synchronized (lock) {
+                backend = backendChannel;
+            }
+            if (failed || backend == null || !backend.isActive() || frontend == null || !frontend.isActive()) {
+                return;
+            }
+            final boolean pauseFrontend = !backend.isWritable()
+                    || frontendToBackendBytes.get() >= MAX_PENDING_BYTES;
+            final boolean pauseBackend = !frontend.isWritable()
+                    || backendToFrontendBytes.get() >= MAX_PENDING_BYTES;
+            setAutoRead(frontend, !pauseFrontend);
+            setAutoRead(backend, !pauseBackend);
+        }
+
+        private static void setAutoRead(final Channel channel, final boolean autoRead) {
+            if (channel == null) {
+                return;
+            }
+            final io.netty.channel.EventLoop eventLoop = channel.eventLoop();
+            if (eventLoop.inEventLoop()) {
+                applyAutoRead(channel, autoRead);
+            } else if (!eventLoop.isShuttingDown()) {
+                try {
+                    eventLoop.execute(() -> applyAutoRead(channel, autoRead));
+                } catch (final java.util.concurrent.RejectedExecutionException ignored) {
+                    // event loop is shutting down
+                }
+            }
+        }
+
+        private static void applyAutoRead(final Channel channel, final boolean autoRead) {
+            if (channel.isActive() && channel.config().isAutoRead() != autoRead) {
+                channel.config().setAutoRead(autoRead);
+            }
+        }
+
+        void closeBoth() {
+            final Channel backend;
+            synchronized (lock) {
+                failed = true;
+                backend = backendChannel;
+            }
+            if (backend != null) {
+                backend.close();
+            }
+            if (context != null) {
+                context.close();
+            }
+        }
+
+        @Override
+        public void channelWritabilityChanged(final ChannelHandlerContext ctx) throws Exception {
+            updateFlowControl();
+            super.channelWritabilityChanged(ctx);
         }
 
         void backendClosed() {
@@ -346,6 +458,8 @@ public final class RemoteJdbcGateway {
                     pendingBytes = 0;
                 }
             }
+            frontendToBackendBytes.set(0);
+            backendToFrontendBytes.set(0);
             if (backend != null) {
                 backend.close();
             }
@@ -373,6 +487,12 @@ public final class RemoteJdbcGateway {
         @Override
         public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
             owner.relayFromBackend(msg);
+        }
+
+        @Override
+        public void channelWritabilityChanged(final ChannelHandlerContext ctx) throws Exception {
+            owner.updateFlowControl();
+            super.channelWritabilityChanged(ctx);
         }
 
         @Override

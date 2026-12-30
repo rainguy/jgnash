@@ -439,6 +439,8 @@ public final class RemoteSecurityTestSupport {
                 socket.setSoTimeout(1500);
                 final int value = input.read();
                 return value < 0;
+            } catch (final java.net.SocketTimeoutException e) {
+                return false;
             } catch (final IOException e) {
                 return true;
             }

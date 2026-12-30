@@ -18,6 +18,7 @@
 package jgnash.engine.jpa;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -258,17 +259,10 @@ public class JpaNetworkServer {
                 Thread.currentThread().interrupt();
             }
         } catch (final RemoteSecurityException e) {
-            cleanup(fileName);
             throw new EngineException("Invalid remote security configuration: " + e.getMessage());
-        } catch (final EngineException e) {
+        } finally {
             cleanup(fileName);
-            throw e;
-        } catch (final RuntimeException e) {
-            cleanup(fileName);
-            throw e;
         }
-
-        cleanup(fileName);
     }
 
     private void cleanup(final String fileName) {
@@ -347,7 +341,7 @@ public class JpaNetworkServer {
                             "-key", JpaConfiguration.UNIT_NAME, basePath
                     };
                     final org.h2.tools.Server h2Server =
-                            org.h2.tools.Server.createTcpServer(arguments).start();
+                            new org.h2.tools.Server(new LoopbackH2TcpServer(), arguments).start();
                     final int backendPort = h2Server.getPort();
                     if (backendPort <= 0) {
                         h2Server.stop();
@@ -453,6 +447,41 @@ public class JpaNetworkServer {
         ArrayList<StoredObject> list = new ArrayList<>(engine.getStoredObjects());
 
         EngineFactory.exportCompressedXML(fileName, list);
+    }
+
+    /**
+     * H2 1.4.200 binds its TCP listener to all interfaces. This subclass replaces the
+     * wildcard socket with a loopback-only socket before H2 starts accepting connections.
+     */
+    private static final class LoopbackH2TcpServer extends org.h2.server.TcpServer {
+
+        @Override
+        public synchronized void start() throws SQLException {
+            super.start();
+            ServerSocket loopbackSocket = null;
+            try {
+                final Field socketField = org.h2.server.TcpServer.class.getDeclaredField("serverSocket");
+                socketField.setAccessible(true);
+                final Field portField = org.h2.server.TcpServer.class.getDeclaredField("port");
+                portField.setAccessible(true);
+                final ServerSocket wildcard = (ServerSocket) socketField.get(this);
+                loopbackSocket = new ServerSocket(0, 50, InetAddress.getByName(LOOPBACK));
+                if (wildcard != null) {
+                    wildcard.close();
+                }
+                socketField.set(this, loopbackSocket);
+                portField.setInt(this, loopbackSocket.getLocalPort());
+            } catch (final Exception e) {
+                if (loopbackSocket != null) {
+                    try {
+                        loopbackSocket.close();
+                    } catch (final IOException ignored) {
+                        // ignore
+                    }
+                }
+                throw new SQLException("Unable to bind the internal H2 backend to loopback", e);
+            }
+        }
     }
 
     private static final class DatabaseBackend {

@@ -46,4 +46,7 @@ public interface RemoteSession {
     void failProtocol(String reason);
 
     void close();
+
+    default void setReadsPaused(boolean paused) {
+    }
 }

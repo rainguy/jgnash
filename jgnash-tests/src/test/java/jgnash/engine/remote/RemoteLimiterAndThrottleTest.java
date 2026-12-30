@@ -99,6 +99,14 @@ class RemoteLimiterAndThrottleTest {
     }
 
     @Test
+    void preAdmissionRefusalDoesNotRecordAuthenticationFailure() {
+        final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(connectionLimits());
+        final RemotePreTlsGuard guard = new RemotePreTlsGuard(limiter, RemoteChannel.BUS, 1000);
+        guard.recordFailure();
+        assertFalse(limiter.isBlocked(guard.ip()), "refusal without an admitted reservation must not backoff");
+    }
+
+    @Test
     void failedAuthenticationBackoffAndBlockAreAppliedPerIp() throws Exception {
         final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(connectionLimits());
 

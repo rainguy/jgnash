@@ -162,18 +162,18 @@ public class MessageBusServer {
                 });
 
         try {
-            final ChannelFuture future = bootstrap.bind(port).sync();
-            if (future.isDone() && future.isSuccess()) {
+            final ChannelFuture future = bootstrap.bind(port);
+            future.await();
+            if (future.isSuccess()) {
                 serverChannel = future.channel();
                 started = true;
                 logger.info("Secure message bus server started successfully");
                 return true;
             }
+            logger.log(Level.SEVERE, "Unable to bind the secure message bus server", future.cause());
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             logger.log(Level.SEVERE, "Interrupted starting the secure message bus server", e);
-        } catch (final RuntimeException e) {
-            logger.log(Level.SEVERE, "Unable to start the secure message bus server", e);
         }
         stopServer();
         return false;

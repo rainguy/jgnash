@@ -18,29 +18,41 @@
 package jgnash.engine.attachment;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.cert.X509Certificate;
 import java.util.Base64;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import jgnash.engine.remote.RemoteCapability;
 import jgnash.engine.remote.RemoteChannel;
 import jgnash.engine.remote.RemoteFrame;
 import jgnash.engine.remote.RemoteLimits;
 import jgnash.engine.remote.RemoteOpcodes;
 import jgnash.engine.remote.RemoteProtocol;
 import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.engine.remote.RemoteSecurityTestSupport;
+import jgnash.engine.remote.RemoteSession;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -150,7 +162,7 @@ class AttachmentSecurityIntegrationTest {
         final Path root = createStore("owner-root", limits);
         final AttachmentStore store = new AttachmentStore(root, limits);
         final Path realRoot = store.ensureRoot();
-        assertEquals(root.toAbsolutePath().normalize(), realRoot);
+        assertEquals(root.toRealPath(), realRoot);
 
         final boolean posix = Files.getFileStore(realRoot)
                 .supportsFileAttributeView(PosixFileAttributeView.class);
@@ -490,6 +502,37 @@ class AttachmentSecurityIntegrationTest {
     }
 
     @Test
+    void disconnectBeforeUploadReadyReleasesPermitAndTempFile() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(100)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-early-disconnect");
+
+        final RawAttachmentSession early = new RawAttachmentSession(support.attachmentOnlyClient);
+        early.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                "req-1 " + RemoteProtocol.encodeBase64Url("early.txt") + " 4");
+        early.close();
+        awaitNoTempFiles(attachmentRoot);
+
+        try (RawAttachmentSession next = new RawAttachmentSession(support.attachmentOnlyClient)) {
+            next.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("next.txt") + " 4");
+            final String transferId = next.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            next.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                    transferId + " " + Base64.getEncoder().encodeToString("next".getBytes(StandardCharsets.UTF_8)));
+            next.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            assertEquals(transferId + " OK", next.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE));
+            assertEquals("next", Files.readString(attachmentRoot.resolve("next.txt")));
+            assertFalse(Files.exists(attachmentRoot.resolve("early.txt")));
+        }
+    }
+
+    @Test
     void uploadTimeoutCleansTempFileAndReleasesPermit() throws Exception {
         final RemoteLimits limits = RemoteLimits.builder()
                 .maxAttachmentBytes(100)
@@ -544,6 +587,145 @@ class AttachmentSecurityIntegrationTest {
             assertTrue(allowed.connectToServer());
         } finally {
             allowed.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void attachmentFrameBacklogIsBoundedAndPausesSessionReads() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-queue-backpressure");
+
+        try (RawAttachmentSession realSession = new RawAttachmentSession(support.fullClient)) {
+            final Field delegatesField = AttachmentTransferServer.class.getDeclaredField("delegates");
+            delegatesField.setAccessible(true);
+            final Set<?> delegates = (Set<?>) delegatesField.get(server);
+            assertEquals(1, delegates.size());
+            final Object delegate = delegates.iterator().next();
+            final Field executorField = delegate.getClass().getDeclaredField("executor");
+            executorField.setAccessible(true);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                try {
+                    return executorField.get(delegate) != null;
+                } catch (final IllegalAccessException e) {
+                    return false;
+                }
+            });
+
+            final Method onFrame =
+                    delegate.getClass().getDeclaredMethod("onFrame", RemoteSession.class, RemoteFrame.class);
+            onFrame.setAccessible(true);
+            final QueuedFrameFakeSession fake = new QueuedFrameFakeSession();
+            final String payload = "req " + RemoteProtocol.encodeBase64Url("missing.txt");
+            long sequence = 0;
+            onFrame.invoke(delegate, fake, new RemoteFrame('C', RemoteChannel.ATTACHMENT, fake.getSessionId(),
+                    ++sequence, RemoteOpcodes.ATTACH_DELETE, RemoteProtocol.payloadUtf8(payload)));
+            assertTrue(fake.sendEntered.await(5, TimeUnit.SECONDS), "worker must be blocked in the first request");
+
+            for (int i = 0; i < 64; i++) {
+                onFrame.invoke(delegate, fake, new RemoteFrame('C', RemoteChannel.ATTACHMENT,
+                        fake.getSessionId(), ++sequence, RemoteOpcodes.ATTACH_DELETE,
+                        RemoteProtocol.payloadUtf8(payload)));
+            }
+            assertTrue(fake.pauseCalls.get() > 0, "attachment backlog must pause session reads");
+            assertNull(fake.protocolFailure.get(), "bounded backlog must be accepted");
+
+            onFrame.invoke(delegate, fake, new RemoteFrame('C', RemoteChannel.ATTACHMENT, fake.getSessionId(),
+                    ++sequence, RemoteOpcodes.ATTACH_DELETE, RemoteProtocol.payloadUtf8(payload)));
+            assertEquals("Too many pending attachment requests", fake.protocolFailure.get(),
+                    "frame beyond the bounded queue must fail the protocol");
+
+            fake.releaseSend.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> fake.resumeCalls.get() > 0);
+        }
+    }
+
+    private static final class QueuedFrameFakeSession implements RemoteSession {
+
+        private final CountDownLatch sendEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseSend = new CountDownLatch(1);
+        private final AtomicBoolean blockFirstSend = new AtomicBoolean(true);
+        private final AtomicInteger pauseCalls = new AtomicInteger();
+        private final AtomicInteger resumeCalls = new AtomicInteger();
+        private final AtomicReference<String> protocolFailure = new AtomicReference<>();
+
+        @Override
+        public String getSessionId() {
+            return "queued-frame-session";
+        }
+
+        @Override
+        public String getPrincipal() {
+            return "QUEUED_FRAME";
+        }
+
+        @Override
+        public Set<RemoteCapability> getCapabilities() {
+            return Set.of(RemoteCapability.ATTACHMENT);
+        }
+
+        @Override
+        public X509Certificate getPeerCertificate() {
+            return null;
+        }
+
+        @Override
+        public RemoteChannel getChannel() {
+            return RemoteChannel.ATTACHMENT;
+        }
+
+        @Override
+        public String getRemoteAddress() {
+            return "127.0.0.1";
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
+            if (blockFirstSend.compareAndSet(true, false)) {
+                sendEntered.countDown();
+                try {
+                    if (!releaseSend.await(5, TimeUnit.SECONDS)) {
+                        throw new RemoteSecurityException("Timed out waiting to release blocked send");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RemoteSecurityException("Interrupted while blocked in send", e);
+                }
+            }
+        }
+
+        @Override
+        public void requireCapability(final RemoteCapability capability) {
+            // fake session is pre-authorized
+        }
+
+        @Override
+        public void failProtocol(final String reason) {
+            protocolFailure.compareAndSet(null, reason);
+        }
+
+        @Override
+        public void close() {
+            // no-op
+        }
+
+        @Override
+        public void setReadsPaused(final boolean paused) {
+            if (paused) {
+                pauseCalls.incrementAndGet();
+            } else {
+                resumeCalls.incrementAndGet();
+            }
         }
     }
 }

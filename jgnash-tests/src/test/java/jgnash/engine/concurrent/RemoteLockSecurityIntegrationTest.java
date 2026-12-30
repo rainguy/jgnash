@@ -104,6 +104,15 @@ class RemoteLockSecurityIntegrationTest {
             return sendPayload(payload);
         }
 
+        private void sendLockAsync(final String requestId, final String action, final String lockId,
+                                   final String threadId, final String type) throws Exception {
+            sequence++;
+            final String payload = requestId + ' ' + action + ' ' + RemoteProtocol.encodeBase64Url(lockId)
+                    + ' ' + threadId + ' ' + type;
+            raw.send(RemoteProtocol.encodeFrame(new RemoteFrame('C', RemoteChannel.LOCK, sessionId, sequence,
+                    RemoteOpcodes.LOCK, RemoteProtocol.payloadUtf8(payload)), limits.maxMessageBytes()));
+        }
+
         private String sendPayload(final String payload) throws Exception {
             raw.send(RemoteProtocol.encodeFrame(new RemoteFrame('C', RemoteChannel.LOCK, sessionId, sequence,
                     RemoteOpcodes.LOCK, RemoteProtocol.payloadUtf8(payload)), limits.maxMessageBytes()));
@@ -161,6 +170,27 @@ class RemoteLockSecurityIntegrationTest {
         } finally {
             first.close();
             second.close();
+        }
+    }
+
+    @Test
+    void disconnectWhileWaitingCancelsPendingAcquisition() throws Exception {
+        final RawLockSession holder = new RawLockSession(support.lockOnlyClient);
+        final RawLockSession waiter = new RawLockSession(support.lockOnlyClient);
+        final RawLockSession third = new RawLockSession(support.lockOnlyClient);
+        try {
+            assertEquals("req-1 OK", holder.sendLock("req-1", "LOCK", "pending-lock", "1", "WRITE"));
+            waiter.sendLockAsync("req-2", "LOCK", "pending-lock", "1", "WRITE");
+            Thread.sleep(150L);
+            waiter.close();
+            assertEquals("req-3 OK", holder.sendLock("req-3", "UNLOCK", "pending-lock", "1", "WRITE"));
+            final String result = third.sendLock("req-4", "LOCK", "pending-lock", "1", "WRITE");
+            assertTrue(result.endsWith(" OK"), "disconnected waiter must not retain a pending grant: " + result);
+            assertTrue(third.sendLock("req-5", "UNLOCK", "pending-lock", "1", "WRITE").endsWith(" OK"));
+        } finally {
+            holder.close();
+            waiter.close();
+            third.close();
         }
     }
 

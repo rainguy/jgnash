@@ -72,18 +72,21 @@ Operators need explicit control over which certificates are trusted, and the ser
 - Risk: attachment path traversal or partial writes corrupt files.
   - Mitigation: single-component filename validation, real-path containment, symlink/no-follow refusal, temporary files, exact size verification, and atomic move.
 - Risk: stale locks survive a disconnected client.
-  - Mitigation: session-bound owner tokens and session-close lock release.
+  - Mitigation: session-bound owner tokens, cancellation of pending acquisitions, and session-close lock release.
+- Risk: local processes or other OS users on a client host can reach the loopback JDBC tunnel while it is open.
+  - Mitigation: operators run remote clients only on trusted single-user hosts or isolate them with OS firewall or network-namespace controls; the database password remains independently required.
 
 ## Verification
 
 - `RemoteSecurityConfigurationTest`: policy default deny and fail-closed parsing, configuration validation and redaction, loader rules, certificate validation, limits validation, protocol codec/handshake validation, and server refusal without configuration.
 - `RemoteTransportSecurityTest`: TLS 1.3 mutual-auth success, TLS 1.2 and plaintext rejection, invalid/expired/wrong-EKU/untrusted/empty client certificates, wrong-host/untrusted/expired server certificates, explicit trust store, raw handshake verification.
-- `RemoteProtocolEnforcementIntegrationTest`: version rejection, replay and sequence checks, direction/session/channel checks, server-only opcode injection, truncated/malformed/oversized/invalid-base64 frames, XXE/DOCTYPE and non-`Message` XML rejection, plaintext-before-TLS rejection.
+- `RemoteProtocolEnforcementIntegrationTest`: version rejection, replay and sequence checks, direction/session/channel checks, server-only opcode injection, truncated/malformed/oversized/invalid-base64 frames, XXE/DOCTYPE and non-`Message` XML rejection, plaintext-before-TLS rejection, and idle-connection control checks.
 - `RemoteBusSecurityIntegrationTest`: broadcast origin stamping, XML validation, metadata injection rejection, capability checks, denied and authorized shutdown acknowledgement/broadcast, facade behaviour.
-- `RemoteLockSecurityIntegrationTest` and `LockRegistryTest`: cross-session unlock rejection, session-close cleanup, shared in-process registry, capability checks, malformed payload rejection, fairness and reentrancy.
-- `RemoteJdbcGatewaySecurityIntegrationTest`: wrong database password failure, password absence from logs, loopback-only tunnel, throttle burst/refill, plaintext gateway rejection, clean tunnel close.
-- `AttachmentSecurityIntegrationTest`: traversal/unsafe name rejection, owner-only permissions, atomic finalization and cleanup, concurrent serialization, symlink/directory refusal, wire security, concurrency and timeout handling, capability denial.
-- `RemoteLimiterAndThrottleTest`: connection caps, unauthenticated quota, per-IP backoff/blocking, database throttle burst/refill/concurrency/isolation.
+- `RemoteLockSecurityIntegrationTest` and `LockRegistryTest`: cross-session unlock rejection, session-close cleanup, pending acquisition cancellation on disconnect, shared in-process registry, capability checks, malformed payload rejection, fairness and reentrancy.
+- `RemoteJdbcGatewaySecurityIntegrationTest`: wrong database password failure, password absence from logs, loopback-only tunnel and internal database backends, throttle burst/refill, attempt-permit release after connection setup, bounded relay backpressure in both directions, bind-failure rollback and restart, plaintext gateway rejection, clean tunnel close.
+- `AttachmentSecurityIntegrationTest`: traversal/unsafe name rejection, owner-only permissions, atomic finalization and cleanup, concurrent serialization, symlink/directory refusal, bounded frame-queue read pausing, early-disconnect and timeout cleanup, wire security, concurrency and timeout handling, capability denial.
+- `RemoteLimiterAndThrottleTest`: connection caps, unauthenticated quota, pre-admission refusal accounting, per-IP backoff/blocking, database throttle burst/refill/concurrency/isolation.
+- `NettyRemoteSessionOrderingTest`: concurrent outbound sends preserve monotonic wire sequence order.
 - Existing `DistributedLockTest` and `FileTransferTest` exercise the secure lock database and attachment paths for H2 and HSQL databases.
 
 ## Revisit conditions

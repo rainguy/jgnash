@@ -52,4 +52,15 @@ class NativePlatformTest {
         assertTrue(NativePlatform.windowsX64.launcher.endsWith(".exe"))
         assertTrue(NativePlatform.windowsX64.jpackageExecutable.endsWith(".exe"))
     }
+
+    @Test
+    fun `separates the macOS runtime bundle from the Java runtime home`() {
+        assertEquals("Contents/runtime", NativePlatform.macosAarch64.runtimeDirectory)
+        assertEquals(
+            "Contents/runtime/Contents/Home",
+            NativePlatform.macosAarch64.runtimeHomeDirectory,
+        )
+        assertEquals(NativePlatform.linuxX64.runtimeDirectory, NativePlatform.linuxX64.runtimeHomeDirectory)
+        assertEquals(NativePlatform.windowsX64.runtimeDirectory, NativePlatform.windowsX64.runtimeHomeDirectory)
+    }
 }

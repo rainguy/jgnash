@@ -1,4 +1,5 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
+import jgnash.buildlogic.JpackageToolchain
 import jgnash.buildlogic.NativePlatform
 import org.gradle.api.attributes.Attribute
 import org.gradle.api.file.DuplicatesStrategy
@@ -151,6 +152,10 @@ if (nativePlatform == null) {
     val nativeImageReport = layout.buildDirectory.file(
         "reports/native-image/${nativePlatform.id}.json",
     ).get().asFile
+    val java21Home = java21Launcher.get().metadata.installationPath.asFile
+    val jpackageToolchain = providers.provider {
+        JpackageToolchain.identity(java21Home, nativePlatform.jpackageExecutable)
+    }
 
     val stageNativeImageInput = tasks.register<Sync>("stageNativeImageInput") {
         group = "distribution"
@@ -176,16 +181,14 @@ if (nativePlatform == null) {
         inputs.file(iconFile)
         inputs.property("nativePlatform", nativePlatform.id)
         inputs.property("applicationVersion", jGnashVersion)
+        inputs.property("jpackageToolchain", jpackageToolchain)
         outputs.dir(nativeImageDirectory)
         doFirst {
             nativeImageDirectory.deleteRecursively()
         }
         doLast {
-            val jpackage = java21Launcher.get().metadata.installationPath
-                .file(nativePlatform.jpackageExecutable).asFile
-            if (!jpackage.isFile) {
-                throw GradleException("jpackage was not found in the Java 21 toolchain: $jpackage")
-            }
+            JpackageToolchain.identity(java21Home, nativePlatform.jpackageExecutable)
+            val jpackage = java21Home.resolve(nativePlatform.jpackageExecutable)
             nativeImageOutput.mkdirs()
             val jpackageOutput = providers.exec {
                 workingDir = projectDir
@@ -238,7 +241,7 @@ if (nativePlatform == null) {
     val copyNativeImagePlugin = tasks.register<Copy>("copyNativeImagePlugin") {
         group = "distribution"
         description = "Adds the shipped mt940 plugin to the native image"
-        dependsOn(":mt940:jar")
+        dependsOn(jpackageNativeImage, ":mt940:jar")
         from(mt940Project.layout.buildDirectory.dir("libs")) {
             include("mt940-$jGnashVersion.jar")
         }
@@ -254,10 +257,10 @@ if (nativePlatform == null) {
     tasks.register<Exec>("verifyNativeImage") {
         group = "verification"
         description = "Verifies the native image layout, payload, and launcher startup for ${nativePlatform.id}"
-        dependsOn("packageNativeImage")
+        dependsOn("packageNativeImage", rootProject.tasks.named("testNativeImageVerifier"))
         val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
         val script = rootProject.file("gradle/verify-native-image.py")
-        val javaHome = java21Launcher.get().metadata.installationPath.asFile.absolutePath
+        val javaHome = java21Home.absolutePath
         inputs.file(script)
         commandLine(
             pythonCommand,
@@ -272,6 +275,7 @@ if (nativePlatform == null) {
             "--plugin-jar", "mt940-$jGnashVersion.jar",
             "--docs-dir", nativePlatform.docsDirectory,
             "--runtime-dir", nativePlatform.runtimeDirectory,
+            "--runtime-home", nativePlatform.runtimeHomeDirectory,
             "--fx-classifier", nativePlatform.fxClassifier,
             "--glass-entry", nativePlatform.glassLibraryEntry,
             "--java-home", javaHome,

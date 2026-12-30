@@ -195,11 +195,20 @@ restart contract permanently. The bootloader platform classifier now includes
 Apple Silicon (`mac-aarch64`) so explicit file arguments also resolve the
 bundled JavaFX files.
 
-`verifyNativeImage` checks the image layout and required runtime modules,
-rejects foreign JavaFX classifiers, confirms the host JavaFX native library is
-present, runs a payload smoke test against the image's application JARs, and
-starts the packaged launcher with `--version` and `--help` using an isolated
-home directory. It writes a verification report with image sizes and JAR
+`verifyNativeImage` runs the verifier unit tests, then checks the image layout
+and JVM release metadata for the selected platform, rejects foreign JavaFX
+classifiers, confirms the host JavaFX native library is present, and parses the
+generated launcher configuration. Every application JAR must appear in the
+launcher's effective classpath using the host's native path separators, with
+the expected main class, version property, and `--bypassBootloader` default
+argument. The shipped plugin must declare the loader-compatible
+`Plugin-Version` and a non-empty `Plugin-Activator` class. A copied image is
+then exercised through its packaged launcher and bundled Java 21 runtime to
+confirm the effective classpath loads jGnash, JavaFX, AWT, Glass, and the
+plugin from an isolated temporary home and JavaFX cache, before the original
+launcher is checked with `--version` and `--help`. The task also tracks the
+selected Java 21 `jpackage` tool and runtime metadata so switching toolchains
+rebuilds the image. It writes a verification report with image sizes and JAR
 SHA-256 hashes to `jgnash-fx/build/reports/native-image/<target>.json`.
 Interactive GUI and offline first-launch acceptance remain the `SEC-01` gate.
 

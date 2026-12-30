@@ -17,6 +17,7 @@ data class NativePlatform(
     val pluginDirectory: String,
     val docsDirectory: String,
     val runtimeDirectory: String,
+    val runtimeHomeDirectory: String,
     val launcher: String,
     val icon: String,
     val jpackageExecutable: String,
@@ -46,6 +47,7 @@ data class NativePlatform(
             pluginDirectory = "lib/plugins",
             docsDirectory = "docs",
             runtimeDirectory = "lib/runtime",
+            runtimeHomeDirectory = "lib/runtime",
             launcher = "bin/jGnash",
             icon = "deployfx/gnome-money.png",
             jpackageExecutable = "bin/jpackage",
@@ -62,6 +64,7 @@ data class NativePlatform(
             pluginDirectory = "plugins",
             docsDirectory = "docs",
             runtimeDirectory = "runtime",
+            runtimeHomeDirectory = "runtime",
             launcher = "jGnash.exe",
             icon = "deployfx/gnome-money.ico",
             jpackageExecutable = "bin/jpackage.exe",
@@ -76,7 +79,11 @@ data class NativePlatform(
             // The macOS app image resolves plugins/ under Contents/.
             pluginDirectory = "Contents/plugins",
             docsDirectory = "Contents/docs",
+            // jpackage reports the macOS runtime bundle under Contents/runtime,
+            // while the Java runtime home and its release file live under
+            // Contents/runtime/Contents/Home.
             runtimeDirectory = "Contents/runtime",
+            runtimeHomeDirectory = "Contents/runtime/Contents/Home",
             launcher = "Contents/MacOS/jGnash",
             icon = "deployfx/gnome-money.icns",
             jpackageExecutable = "bin/jpackage",

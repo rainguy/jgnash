@@ -19,6 +19,8 @@ package jgnash.engine.jpa;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -27,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -450,27 +453,51 @@ public class JpaNetworkServer {
     }
 
     /**
-     * H2 1.4.200 binds its TCP listener to all interfaces. This subclass replaces the
-     * wildcard socket with a loopback-only socket before H2 starts accepting connections.
+     * H2 1.4.200 binds its TCP listener to all interfaces. This subclass owns the listener
+     * lifecycle so the loopback socket is bound before H2 initializes its port-keyed
+     * management state and registry entry.
      */
     private static final class LoopbackH2TcpServer extends org.h2.server.TcpServer {
 
+        private static final Field SOCKET_FIELD = h2Field("serverSocket");
+        private static final Field PORT_FIELD = h2Field("port");
+        private static final Field STOP_FIELD = h2Field("stop");
+        private static final Field SERVERS_FIELD = h2Field("SERVERS");
+        private static final Method INIT_MANAGEMENT_DB = h2Method("initManagementDb");
+        private static final Method STOP_MANAGEMENT_DB = h2Method("stopManagementDb");
+
+        private static Field h2Field(final String name) {
+            try {
+                final Field field = org.h2.server.TcpServer.class.getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
+            } catch (final NoSuchFieldException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private static Method h2Method(final String name) {
+            try {
+                final Method method = org.h2.server.TcpServer.class.getDeclaredMethod(name);
+                method.setAccessible(true);
+                return method;
+            } catch (final NoSuchMethodException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         @Override
         public synchronized void start() throws SQLException {
-            super.start();
             ServerSocket loopbackSocket = null;
             try {
-                final Field socketField = org.h2.server.TcpServer.class.getDeclaredField("serverSocket");
-                socketField.setAccessible(true);
-                final Field portField = org.h2.server.TcpServer.class.getDeclaredField("port");
-                portField.setAccessible(true);
-                final ServerSocket wildcard = (ServerSocket) socketField.get(this);
-                loopbackSocket = new ServerSocket(0, 50, InetAddress.getByName(LOOPBACK));
-                if (wildcard != null) {
-                    wildcard.close();
-                }
-                socketField.set(this, loopbackSocket);
-                portField.setInt(this, loopbackSocket.getLocalPort());
+                final int requestedPort = PORT_FIELD.getInt(this);
+                loopbackSocket = new ServerSocket();
+                loopbackSocket.setReuseAddress(true);
+                loopbackSocket.bind(new InetSocketAddress(InetAddress.getByName(LOOPBACK), requestedPort), 50);
+                SOCKET_FIELD.set(this, loopbackSocket);
+                PORT_FIELD.setInt(this, loopbackSocket.getLocalPort());
+                STOP_FIELD.setBoolean(this, false);
+                INIT_MANAGEMENT_DB.invoke(this);
             } catch (final Exception e) {
                 if (loopbackSocket != null) {
                     try {
@@ -479,7 +506,32 @@ public class JpaNetworkServer {
                         // ignore
                     }
                 }
-                throw new SQLException("Unable to bind the internal H2 backend to loopback", e);
+                rollbackPartialStart();
+                final Throwable cause = e instanceof InvocationTargetException invocation && invocation.getCause() != null
+                        ? invocation.getCause() : e;
+                throw new SQLException("Unable to bind the internal H2 backend to loopback", cause);
+            }
+        }
+
+        private void rollbackPartialStart() {
+            try {
+                STOP_MANAGEMENT_DB.invoke(this);
+            } catch (final Exception ignored) {
+                // management database was not initialized
+            }
+            try {
+                SOCKET_FIELD.set(this, null);
+            } catch (final IllegalAccessException ignored) {
+                // best-effort cleanup
+            }
+            try {
+                final int port = PORT_FIELD.getInt(this);
+                final Object servers = SERVERS_FIELD.get(null);
+                if (servers instanceof Map<?, ?> map) {
+                    map.remove(port);
+                }
+            } catch (final IllegalAccessException ignored) {
+                // best-effort cleanup
             }
         }
     }

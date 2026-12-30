@@ -27,9 +27,11 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -602,10 +604,8 @@ class AttachmentSecurityIntegrationTest {
         startAttachmentServer(limits, "wire-queue-backpressure");
 
         try (RawAttachmentSession realSession = new RawAttachmentSession(support.fullClient)) {
-            final Field delegatesField = AttachmentTransferServer.class.getDeclaredField("delegates");
-            delegatesField.setAccessible(true);
-            final Set<?> delegates = (Set<?>) delegatesField.get(server);
-            assertEquals(1, delegates.size());
+            final Set<?> delegates = delegates();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> delegates.size() == 1);
             final Object delegate = delegates.iterator().next();
             final Field executorField = delegate.getClass().getDeclaredField("executor");
             executorField.setAccessible(true);
@@ -642,6 +642,116 @@ class AttachmentSecurityIntegrationTest {
 
             fake.releaseSend.countDown();
             await().atMost(5, TimeUnit.SECONDS).until(() -> fake.resumeCalls.get() > 0);
+        }
+    }
+
+    @Test
+    void delegateTrackingIsCleanedForPreHelloAndNormalSessions() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-delegate-tracking");
+        final Set<?> delegates = delegates();
+        assertTrue(delegates.isEmpty(), "no delegate should be tracked before a session is established");
+
+        try (RemoteSecurityTestSupport.RawTlsClient early = new RemoteSecurityTestSupport.RawTlsClient(
+                "localhost", port, support.sslContext(support.fullClient, support.clientTrustStore, "TLSv1.3"))) {
+            assertTrue(delegates.isEmpty(), "pre-HELLO connection must not leave a delegate behind");
+        }
+        assertTrue(delegates.isEmpty(), "closing before HELLO must leave delegate tracking empty");
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            await().atMost(5, TimeUnit.SECONDS).until(() -> delegates.size() == 1);
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(delegates::isEmpty);
+    }
+
+    @Test
+    void stalledUploadWriteDoesNotDelayOtherTransferDeadline() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(2)
+                .attachmentTransferTimeoutMillis(500)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-stalled-deadline");
+
+        final CountDownLatch handleLocked = new CountDownLatch(1);
+        final CountDownLatch releaseHandle = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> holderFailure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final Thread holder = new Thread(() -> {
+            try {
+                final Object handle = stalledUploadHandle;
+                synchronized (handle) {
+                    handleLocked.countDown();
+                    releaseHandle.await(15, TimeUnit.SECONDS);
+                }
+            } catch (final Throwable t) {
+                holderFailure.set(t);
+            }
+        }, "StalledAttachmentWrite");
+        holder.setDaemon(true);
+        try (RawAttachmentSession first = new RawAttachmentSession(support.fullClient);
+             RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+            first.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("stalled.txt") + " 4");
+            final String firstTransferId = first.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            stalledUploadHandle = activeUploadHandle(firstTransferId);
+            holder.start();
+            assertTrue(handleLocked.await(5, TimeUnit.SECONDS), "test must hold the stalled write monitor");
+
+            second.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("other.txt") + " 4");
+            final String secondTransferId = second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).split(" ")[1];
+            assertEquals(secondTransferId + " ERROR",
+                    second.readPayload(RemoteOpcodes.ATTACH_UPLOAD_DONE),
+                    "other transfer must expire while the first upload write is stalled");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> availableTransferPermits() == 2);
+            assertTrue(releaseHandle.getCount() > 0, "stalled write must still be held while other deadline fires");
+        } finally {
+            releaseHandle.countDown();
+            holder.join(TimeUnit.SECONDS.toMillis(5));
+        }
+        assertNull(holderFailure.get(), String.valueOf(holderFailure.get()));
+    }
+
+    private volatile Object stalledUploadHandle;
+
+    private Set<?> delegates() throws Exception {
+        final Field delegatesField = AttachmentTransferServer.class.getDeclaredField("delegates");
+        delegatesField.setAccessible(true);
+        return (Set<?>) delegatesField.get(server);
+    }
+
+    private Object activeUploadHandle(final String transferId) throws Exception {
+        for (final Object delegate : delegates()) {
+            final Field uploadsField = delegate.getClass().getDeclaredField("uploads");
+            uploadsField.setAccessible(true);
+            final Map<?, ?> uploads = (Map<?, ?>) uploadsField.get(delegate);
+            final Object active = uploads.get(transferId);
+            if (active != null) {
+                final Field handleField = active.getClass().getDeclaredField("handle");
+                handleField.setAccessible(true);
+                return handleField.get(active);
+            }
+        }
+        throw new AssertionError("active upload not found for " + transferId);
+    }
+
+    private int availableTransferPermits() {
+        try {
+            final Field permitsField = AttachmentTransferServer.class.getDeclaredField("transferPermits");
+            permitsField.setAccessible(true);
+            return ((Semaphore) permitsField.get(server)).availablePermits();
+        } catch (final ReflectiveOperationException e) {
+            throw new AssertionError(e);
         }
     }
 

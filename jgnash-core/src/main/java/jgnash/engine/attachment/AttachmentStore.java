@@ -400,7 +400,7 @@ public final class AttachmentStore {
             }
         }
 
-        public synchronized void abort() {
+        public void abort() {
             if (active.compareAndSet(true, false)) {
                 closeChannelQuietly();
                 cleanupTemp();

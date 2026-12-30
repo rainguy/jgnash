@@ -19,7 +19,10 @@ package jgnash.engine.remote;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -33,6 +36,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -327,8 +331,14 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         final ServerSocket h2Socket = (ServerSocket) socketField.get(h2Service);
         assertTrue(h2Socket.getInetAddress().isLoopbackAddress(),
                 "internal H2 backend must bind only to loopback");
+        final int h2Port = (int) h2Service.getClass().getMethod("getPort").invoke(h2Service);
+        assertEquals(h2Socket.getLocalPort(), h2Port, "H2 port must match the actual loopback listener");
+        final Map<?, ?> h2Servers = h2Servers();
+        assertTrue(h2Servers.containsKey(h2Port),
+                "running H2 backend must be registered under its actual loopback port");
         h2Handle.close();
         serverHandle = null;
+        await().atMost(5, TimeUnit.SECONDS).until(() -> !h2Servers.containsKey(h2Port));
 
         final String hsqlFile = createHsqlDatabase("gateway-hsql-loopback");
         final ServerHandle hsqlHandle = startServer(hsqlFile, EngineFactory.EMPTY_PASSWORD, bootLimits());
@@ -336,8 +346,53 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         final Field hsqlField = hsqlBackend.getClass().getDeclaredField("hsqlServer");
         hsqlField.setAccessible(true);
         final Object hsqlServer = hsqlField.get(hsqlBackend);
+        final Field hsqlSocketField = hsqlServer.getClass().getDeclaredField("socket");
+        hsqlSocketField.setAccessible(true);
+        final ServerSocket hsqlSocket = (ServerSocket) hsqlSocketField.get(hsqlServer);
+        assertNotNull(hsqlSocket, "internal HSQLDB backend must expose its bound listener");
+        assertTrue(hsqlSocket.getInetAddress().isLoopbackAddress(),
+                "internal HSQLDB backend listener must bind only to loopback");
+        assertEquals("127.0.0.1", hsqlSocket.getInetAddress().getHostAddress());
         assertEquals("127.0.0.1", hsqlServer.getClass().getMethod("getAddress").invoke(hsqlServer),
-                "internal HSQLDB backend must bind only to loopback");
+                "internal HSQLDB backend must configure loopback only");
+    }
+
+    @Test
+    void failedLoopbackH2StartLeavesNoListenerOrManagementEntry() throws Exception {
+        final Class<?> loopbackClass = Class.forName("jgnash.engine.jpa.JpaNetworkServer$LoopbackH2TcpServer");
+        final Constructor<?> constructor = loopbackClass.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final Object service = constructor.newInstance();
+        final Class<?> h2TcpServer = Class.forName("org.h2.server.TcpServer");
+        final Field passwordField = h2TcpServer.getDeclaredField("managementPassword");
+        passwordField.setAccessible(true);
+        passwordField.set(service, null);
+        final Method init = loopbackClass.getMethod("init", String[].class);
+        init.setAccessible(true);
+        init.invoke(service, (Object) new String[]{"-tcpPort", "0"});
+        final Method start = loopbackClass.getMethod("start");
+        start.setAccessible(true);
+        final InvocationTargetException failure = assertThrows(InvocationTargetException.class,
+                () -> start.invoke(service));
+        assertNotNull(failure.getCause(), "failed H2 startup must report its cause");
+        final Field portField = h2TcpServer.getDeclaredField("port");
+        portField.setAccessible(true);
+        final int boundPort = portField.getInt(service);
+        assertTrue(boundPort > 0, "H2 assigned a loopback port before the simulated failure");
+        final Field socketField = h2TcpServer.getDeclaredField("serverSocket");
+        socketField.setAccessible(true);
+        assertNull(socketField.get(service), "failed H2 startup must clear its listener socket");
+        assertFalse(h2Servers().containsKey(boundPort),
+                "failed H2 startup must not leave a management registry entry");
+        try (ServerSocket probe = new ServerSocket()) {
+            probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), boundPort));
+        }
+    }
+
+    private static Map<?, ?> h2Servers() throws Exception {
+        final Field serversField = Class.forName("org.h2.server.TcpServer").getDeclaredField("SERVERS");
+        serversField.setAccessible(true);
+        return (Map<?, ?>) serversField.get(null);
     }
 
     @Test

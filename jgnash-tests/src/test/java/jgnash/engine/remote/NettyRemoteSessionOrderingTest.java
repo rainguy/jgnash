@@ -33,6 +33,7 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
@@ -119,6 +120,87 @@ class NettyRemoteSessionOrderingTest {
                 expected++;
             }
             assertEquals(101L, expected);
+            clientChannel.close().sync();
+            serverChannel.close().sync();
+        } finally {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+        }
+    }
+
+    @Test
+    void inLoopSendDoesNotOvertakeOffLoopSendQueuedOnSameEventLoop() throws Exception {
+        final EventLoopGroup group = new DefaultEventLoopGroup(1);
+        final List<String> written = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch wrote = new CountDownLatch(2);
+        final LocalAddress address = new LocalAddress("ordering-in-loop-" + System.nanoTime());
+        try {
+            final Channel serverChannel = new ServerBootstrap()
+                    .group(group)
+                    .channel(LocalServerChannel.class)
+                    .childHandler(new ChannelInitializer<LocalChannel>() {
+                        @Override
+                        protected void initChannel(final LocalChannel ch) {
+                            ch.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                        }
+                    })
+                    .bind(address).sync().channel();
+            final Channel clientChannel = new Bootstrap()
+                    .group(group)
+                    .channel(LocalChannel.class)
+                    .handler(new ChannelInitializer<LocalChannel>() {
+                        @Override
+                        protected void initChannel(final LocalChannel ch) {
+                            ch.pipeline().addLast(new ChannelOutboundHandlerAdapter() {
+                                @Override
+                                public void write(final ChannelHandlerContext ctx, final Object msg,
+                                                  final ChannelPromise promise) {
+                                    written.add(String.valueOf(msg).trim());
+                                    promise.setSuccess();
+                                    wrote.countDown();
+                                }
+                            });
+                            ch.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                        }
+                    })
+                    .connect(address).sync().channel();
+            final ChannelHandlerContext context = clientChannel.pipeline().lastContext();
+            final NettyRemoteSession session = new NettyRemoteSession(context, RemoteChannel.BUS,
+                    "0123456789abcdef0123456789abcdef", 'S', "tester",
+                    EnumSet.of(RemoteCapability.BUS), null, null, RemoteLimits.defaults(), reason -> { });
+            final CountDownLatch loopHeld = new CountDownLatch(1);
+            final CountDownLatch workerSendReturned = new CountDownLatch(1);
+            final CountDownLatch inLoopSendDone = new CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> error =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            final EventLoop loop = clientChannel.eventLoop();
+            loop.execute(() -> {
+                try {
+                    loopHeld.countDown();
+                    if (!workerSendReturned.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("worker send was not queued while the loop was held");
+                    }
+                    session.send(RemoteOpcodes.PONG, new byte[0]);
+                } catch (final Throwable t) {
+                    error.compareAndSet(null, t);
+                } finally {
+                    inLoopSendDone.countDown();
+                }
+            });
+            assertTrue(loopHeld.await(5, TimeUnit.SECONDS));
+            // Off-loop send queues writeFrame onto the held event loop.
+            session.send(RemoteOpcodes.PING, new byte[0]);
+            workerSendReturned.countDown();
+            assertTrue(inLoopSendDone.await(5, TimeUnit.SECONDS));
+            assertTrue(error.get() == null, String.valueOf(error.get()));
+            assertTrue(wrote.await(5, TimeUnit.SECONDS), "both frames must be written; got " + written.size());
+            assertEquals(2, written.size());
+            final String[] first = written.get(0).split(" ");
+            final String[] second = written.get(1).split(" ");
+            assertEquals(RemoteOpcodes.PING, first[5],
+                    "off-loop frame queued first must not be overtaken by the in-loop send");
+            assertEquals(RemoteOpcodes.PONG, second[5]);
+            assertEquals(1L, Long.parseLong(first[4]));
+            assertEquals(2L, Long.parseLong(second[4]));
             clientChannel.close().sync();
             serverChannel.close().sync();
         } finally {

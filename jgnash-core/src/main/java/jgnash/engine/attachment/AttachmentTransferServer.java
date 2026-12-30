@@ -82,6 +82,7 @@ public final class AttachmentTransferServer {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private ScheduledExecutorService scheduler;
+    private ExecutorService cleanupExecutor;
     private Semaphore transferPermits;
 
     public AttachmentTransferServer(final int port, final Path attachmentPath,
@@ -119,6 +120,8 @@ public final class AttachmentTransferServer {
 
         scheduler = Executors.newSingleThreadScheduledExecutor(
                 new DefaultDaemonThreadFactory("jGnash Attachment Scheduler"));
+        cleanupExecutor = Executors.newCachedThreadPool(
+                new DefaultDaemonThreadFactory("jGnash Attachment Cleanup"));
         transferPermits = new Semaphore(limits.maxConcurrentAttachmentTransfers());
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
@@ -138,8 +141,8 @@ public final class AttachmentTransferServer {
                             }
                         });
                         final AttachmentServerDelegate delegate =
-                                new AttachmentServerDelegate(store, limits, scheduler, transferPermits);
-                        delegates.add(delegate);
+                                new AttachmentServerDelegate(store, limits, scheduler, cleanupExecutor,
+                                        transferPermits);
                         RemoteNettySupport.initializeServerChannel(socketChannel, security, limiter,
                                 RemoteChannel.ATTACHMENT, delegate);
                     }
@@ -175,6 +178,10 @@ public final class AttachmentTransferServer {
             scheduler.shutdownNow();
             scheduler = null;
         }
+        if (cleanupExecutor != null) {
+            cleanupExecutor.shutdownNow();
+            cleanupExecutor = null;
+        }
         store.cleanupTemporaryFiles();
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
@@ -192,6 +199,7 @@ public final class AttachmentTransferServer {
         private final AttachmentStore store;
         private final RemoteLimits limits;
         private final ScheduledExecutorService scheduler;
+        private final ExecutorService cleanupExecutor;
         private final Semaphore transferPermits;
         private final Map<String, ActiveUpload> uploads = new ConcurrentHashMap<>();
         private final Map<String, ActiveDownload> downloads = new ConcurrentHashMap<>();
@@ -203,18 +211,28 @@ public final class AttachmentTransferServer {
 
         private AttachmentServerDelegate(final AttachmentStore store, final RemoteLimits limits,
                                          final ScheduledExecutorService scheduler,
+                                         final ExecutorService cleanupExecutor,
                                          final Semaphore transferPermits) {
             this.store = store;
             this.limits = limits;
             this.scheduler = scheduler;
+            this.cleanupExecutor = cleanupExecutor;
             this.transferPermits = transferPermits;
         }
 
         @Override
         public void onSessionEstablished(final RemoteSession session) {
-            executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            final ThreadPoolExecutor newExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(MAX_QUEUED_FRAMES),
                     new DefaultDaemonThreadFactory("jGnash Attachment Session"));
+            synchronized (transferLock) {
+                if (closed.get()) {
+                    newExecutor.shutdownNow();
+                    return;
+                }
+                executor = newExecutor;
+            }
+            delegates.add(this);
         }
 
         @Override
@@ -351,19 +369,17 @@ public final class AttachmentTransferServer {
             if (active == null) {
                 return;
             }
+            if (active.finished.get() || active.timedOut.get()) {
+                return;
+            }
             boolean failed = false;
-            synchronized (active) {
-                if (active.finished.get() || active.timedOut.get()) {
-                    return;
-                }
-                try {
-                    active.handle.write(chunk);
-                } catch (final IOException e) {
-                    failed = true;
-                }
+            try {
+                active.handle.write(chunk);
+            } catch (final IOException e) {
+                failed = true;
             }
             if (failed) {
-                abortUpload(session, active, true, INVALID);
+                abortUpload(session, active, true, active.timedOut.get() ? TIMEOUT : INVALID);
             }
         }
 
@@ -374,30 +390,28 @@ public final class AttachmentTransferServer {
             if (active == null) {
                 return;
             }
+            if (!active.finished.compareAndSet(false, true)) {
+                return;
+            }
+            uploads.remove(transferId, active);
+            cancelDeadline(active.deadline);
             boolean ok = false;
-            synchronized (active) {
-                if (!active.finished.compareAndSet(false, true)) {
-                    return;
-                }
-                uploads.remove(transferId, active);
-                cancelDeadline(active.deadline);
-                if (!active.timedOut.get()) {
-                    try {
-                        active.handle.finish();
-                        ok = true;
-                    } catch (final IOException e) {
-                        try {
-                            active.handle.abort();
-                        } catch (final RuntimeException ignored) {
-                            // ignore
-                        }
-                    }
-                } else {
+            if (!active.timedOut.get()) {
+                try {
+                    active.handle.finish();
+                    ok = true;
+                } catch (final IOException e) {
                     try {
                         active.handle.abort();
                     } catch (final RuntimeException ignored) {
                         // ignore
                     }
+                }
+            } else {
+                try {
+                    active.handle.abort();
+                } catch (final RuntimeException ignored) {
+                    // ignore
                 }
             }
             active.releasePermit();
@@ -499,37 +513,51 @@ public final class AttachmentTransferServer {
 
         private void timeoutUpload(final RemoteSession session, final ActiveUpload active) {
             if (active.timedOut.compareAndSet(false, true)) {
-                abortUpload(session, active, true, TIMEOUT);
+                submitCleanup(() -> abortUpload(session, active, true, TIMEOUT));
             }
         }
 
         private void timeoutDownload(final ActiveDownload active) {
             if (active.timedOut.compareAndSet(false, true)) {
-                try {
-                    active.handle.close();
-                } catch (final RuntimeException ignored) {
-                    // ignore
-                }
+                submitCleanup(() -> {
+                    downloads.remove(active.requestId, active);
+                    cancelDeadline(active.deadline);
+                    try {
+                        active.handle.close();
+                    } catch (final RuntimeException ignored) {
+                        // ignore
+                    }
+                    active.releasePermit();
+                });
             }
         }
 
         private void abortUpload(final RemoteSession session, final ActiveUpload active,
                                  final boolean notify, final String code) {
-            synchronized (active) {
-                if (!active.finished.compareAndSet(false, true)) {
-                    return;
-                }
-                uploads.remove(active.transferId, active);
-                cancelDeadline(active.deadline);
-                try {
-                    active.handle.abort();
-                } catch (final RuntimeException ignored) {
-                    // ignore
-                }
+            if (!active.finished.compareAndSet(false, true)) {
+                return;
+            }
+            uploads.remove(active.transferId, active);
+            cancelDeadline(active.deadline);
+            try {
+                active.handle.abort();
+            } catch (final RuntimeException ignored) {
+                // ignore
             }
             active.releasePermit();
             if (notify) {
                 sendSafe(session, RemoteOpcodes.ATTACH_UPLOAD_DONE, active.transferId + " " + ERROR);
+            }
+        }
+
+        private void submitCleanup(final Runnable task) {
+            if (closed.get()) {
+                return;
+            }
+            try {
+                cleanupExecutor.execute(task);
+            } catch (final RejectedExecutionException ignored) {
+                // server is stopping; delegate shutdown owns cleanup
             }
         }
 
@@ -544,17 +572,6 @@ public final class AttachmentTransferServer {
                     send(session, opcode, text);
                 } catch (final RemoteSecurityException ignored) {
                     // connection closed
-                }
-            }
-        }
-
-        private void runOnSessionExecutor(final Runnable task) {
-            final ExecutorService current = executor;
-            if (current != null) {
-                try {
-                    current.execute(task);
-                } catch (final RejectedExecutionException ignored) {
-                    // closed
                 }
             }
         }
@@ -584,10 +601,8 @@ public final class AttachmentTransferServer {
             }
             for (final ActiveUpload active : activeUploads) {
                 cancelDeadline(active.deadline);
-                synchronized (active) {
-                    if (active.finished.compareAndSet(false, true)) {
-                        active.handle.abort();
-                    }
+                if (active.finished.compareAndSet(false, true)) {
+                    active.handle.abort();
                 }
                 active.releasePermit();
             }

@@ -1,6 +1,13 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
-import org.gradle.api.tasks.testing.Test
+import jgnash.buildlogic.NativePlatform
 import org.gradle.api.attributes.Attribute
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.api.tasks.Copy
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.testing.Test
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.jvm.toolchain.JavaToolchainService
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
@@ -111,6 +118,166 @@ tasks.processResources {
 
 jgnashTestLanes {
     uiTest("jgnash.uifx.control.autocomplete.AutoCompleteModelTest")
+}
+
+// Unsigned native application images for the supported packaging hosts in ADR 0008.
+// jpackage can only build for the host that runs it, so build and verify these tasks
+// natively on Linux x64, Windows x64, and macOS Apple Silicon.
+val nativePlatform = NativePlatform.detect(System.getProperty("os.name"), System.getProperty("os.arch"))
+
+if (nativePlatform == null) {
+    val unsupportedMessage = NativePlatform.unsupportedMessage(
+        System.getProperty("os.name"),
+        System.getProperty("os.arch"),
+    )
+    tasks.register("packageNativeImage") {
+        group = "distribution"
+        description = "Builds the unsigned native application image for the current host"
+        doLast { throw GradleException(unsupportedMessage) }
+    }
+    tasks.register("verifyNativeImage") {
+        group = "verification"
+        description = "Verifies the packaged native image for the current host"
+        doLast { throw GradleException(unsupportedMessage) }
+    }
+} else {
+    val java21Launcher = extensions.getByType(JavaToolchainService::class.java).launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+    val nativeImageRoot = layout.buildDirectory.dir("native-image").get().asFile
+    val nativeImageInput = nativeImageRoot.resolve("input")
+    val nativeImageOutput = nativeImageRoot.resolve("output")
+    val nativeImageDirectory = nativeImageOutput.resolve(nativePlatform.imageDirectoryName)
+    val nativeImageReport = layout.buildDirectory.file(
+        "reports/native-image/${nativePlatform.id}.json",
+    ).get().asFile
+
+    val stageNativeImageInput = tasks.register<Sync>("stageNativeImageInput") {
+        group = "distribution"
+        description = "Stages host-only application and dependency JARs for jpackage"
+        into(nativeImageInput)
+        from(configurations.runtimeClasspath) {
+            eachFile {
+                if (nativePlatform.isForeignJavaFxJar(name)) {
+                    exclude()
+                }
+            }
+        }
+        from(tasks.named("jar"))
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
+
+    val jpackageNativeImage = tasks.register("jpackageNativeImage") {
+        group = "distribution"
+        description = "Builds the unsigned native jGnash image with jpackage for ${nativePlatform.id}"
+        dependsOn(stageNativeImageInput)
+        val iconFile = rootProject.file(nativePlatform.icon)
+        inputs.dir(nativeImageInput)
+        inputs.file(iconFile)
+        inputs.property("nativePlatform", nativePlatform.id)
+        inputs.property("applicationVersion", jGnashVersion)
+        outputs.dir(nativeImageDirectory)
+        doFirst {
+            nativeImageDirectory.deleteRecursively()
+        }
+        doLast {
+            val jpackage = java21Launcher.get().metadata.installationPath
+                .file(nativePlatform.jpackageExecutable).asFile
+            if (!jpackage.isFile) {
+                throw GradleException("jpackage was not found in the Java 21 toolchain: $jpackage")
+            }
+            nativeImageOutput.mkdirs()
+            val jpackageOutput = providers.exec {
+                workingDir = projectDir
+                commandLine(
+                    jpackage.absolutePath,
+                    "--type", "app-image",
+                    "--name", "jGnash",
+                    "--app-version", jGnashVersion,
+                    "--vendor", "jGnash",
+                    "--description", "jGnash personal finance application",
+                    "--input", nativeImageInput.absolutePath,
+                    "--main-jar", "jgnash-fx-$jGnashVersion.jar",
+                    "--main-class", "jgnash.app.jGnash",
+                    "--dest", nativeImageOutput.absolutePath,
+                    "--icon", iconFile.absolutePath,
+                    // The packaged image already bundles host JavaFX. SEC-01 removes
+                    // the legacy bootloader download path and this transition argument.
+                    "--arguments", "--bypassBootloader",
+                )
+            }
+            val result = jpackageOutput.result.get()
+            val stdout = jpackageOutput.standardOutput.asText.get()
+            val stderr = jpackageOutput.standardError.asText.get()
+            if (result.exitValue != 0) {
+                throw GradleException(
+                    "jpackage failed with exit code ${result.exitValue}:\n$stdout\n$stderr",
+                )
+            }
+            logger.info(stdout)
+            logger.info(stderr)
+            check(nativeImageDirectory.isDirectory) {
+                "jpackage did not produce the expected image directory $nativeImageDirectory"
+            }
+        }
+    }
+
+    val copyNativeImageDocs = tasks.register<Copy>("copyNativeImageDocs") {
+        group = "distribution"
+        description = "Adds license and documentation files to the native image"
+        dependsOn(jpackageNativeImage)
+        from(rootProject.file("COPYING"))
+        from(rootProject.file("README.adoc"))
+        from(rootProject.file("README.html"))
+        from(rootProject.file("changelog.adoc"))
+        from(rootProject.file("jgnash-manual/src/Manual.pdf"))
+        into(nativeImageDirectory.resolve(nativePlatform.docsDirectory))
+    }
+
+    val mt940Project = rootProject.project(":mt940")
+    val copyNativeImagePlugin = tasks.register<Copy>("copyNativeImagePlugin") {
+        group = "distribution"
+        description = "Adds the shipped mt940 plugin to the native image"
+        dependsOn(":mt940:jar")
+        from(mt940Project.layout.buildDirectory.dir("libs")) {
+            include("mt940-$jGnashVersion.jar")
+        }
+        into(nativeImageDirectory.resolve(nativePlatform.pluginDirectory))
+    }
+
+    tasks.register("packageNativeImage") {
+        group = "distribution"
+        description = "Builds the unsigned native jGnash application image for ${nativePlatform.id}"
+        dependsOn(jpackageNativeImage, copyNativeImageDocs, copyNativeImagePlugin)
+    }
+
+    tasks.register<Exec>("verifyNativeImage") {
+        group = "verification"
+        description = "Verifies the native image layout, payload, and launcher startup for ${nativePlatform.id}"
+        dependsOn("packageNativeImage")
+        val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
+        val script = rootProject.file("gradle/verify-native-image.py")
+        val javaHome = java21Launcher.get().metadata.installationPath.asFile.absolutePath
+        inputs.file(script)
+        commandLine(
+            pythonCommand,
+            script.absolutePath,
+            "--image", nativeImageDirectory.absolutePath,
+            "--target", nativePlatform.id,
+            "--version", jGnashVersion,
+            "--javafx-version", libs.versions.javafx.get(),
+            "--launcher", nativePlatform.launcher,
+            "--app-jars", nativePlatform.appJarsDirectory,
+            "--plugin-dir", nativePlatform.pluginDirectory,
+            "--plugin-jar", "mt940-$jGnashVersion.jar",
+            "--docs-dir", nativePlatform.docsDirectory,
+            "--runtime-dir", nativePlatform.runtimeDirectory,
+            "--fx-classifier", nativePlatform.fxClassifier,
+            "--glass-entry", nativePlatform.glassLibraryEntry,
+            "--java-home", javaHome,
+            "--report", nativeImageReport.absolutePath,
+        )
+    }
 }
 
 tasks.withType<Test>().configureEach {

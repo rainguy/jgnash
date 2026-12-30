@@ -18,7 +18,8 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
-== Unreleased
+== Release 3.7.6
+* 12/30/2026 Added unsigned platform-specific `jpackage` application images for Linux x64, Windows x64, and macOS Apple Silicon with bundled Java 21 runtime, JavaFX native modules, application JARs, the mt940 plugin, license, and documentation (PKG-01).
 * 12/27/2026 Retired Intel macOS support. The packaged-runtime preview targets Linux x64, Windows x64, and macOS Apple Silicon.
 * 12/27/2026 Coverage reports now include contributions from tests in every application module. Full Windows CI runs capture Gradle thread dumps if verification stalls.
 

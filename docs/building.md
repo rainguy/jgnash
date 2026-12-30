@@ -163,6 +163,58 @@ CI runs the comparison independently on each target. Compare builds of the same
 revision with the same target and toolchain. Signing and notarization happen
 after building the unsigned archives.
 
+## Native application images
+
+The `jgnash-fx` native packaging tasks build unsigned platform-specific
+application images with the JDK's `jpackage` tool. `jpackage` cannot
+cross-compile, so build each target natively on the host it will run on. The
+supported targets in [ADR 0008](adr/0008-supported-packaging-targets.md) are
+Linux x64, Windows x64, and macOS Apple Silicon.
+
+```shell
+./gradlew :jgnash-fx:packageNativeImage --warning-mode fail
+./gradlew :jgnash-fx:verifyNativeImage --warning-mode fail
+```
+
+On Windows use `gradlew.bat` with the same tasks. `packageNativeImage` writes the
+image under `jgnash-fx/build/native-image/output/`:
+
+- Linux x64: `jGnash/` with `bin/jGnash`;
+- Windows x64: `jGnash/` with `jGnash.exe`;
+- macOS Apple Silicon: `jGnash.app/` with `Contents/MacOS/jGnash`.
+
+The image bundles the selected Java 21 runtime, only the host platform's seven
+JavaFX classifier JARs and native libraries, the application JARs, the shipped
+`mt940` plugin in the plugin loader's default directory, and `COPYING`,
+`README.adoc`, `README.html`, `changelog.adoc`, and `Manual.pdf` under the
+image's `docs` directory. JavaFX classifiers for other operating systems are
+excluded from the staging directory. The launcher receives
+`--bypassBootloader` as its default argument so the packaged image starts
+without the legacy first-run download; `SEC-01` removes the download path and
+restart contract permanently. The bootloader platform classifier now includes
+Apple Silicon (`mac-aarch64`) so explicit file arguments also resolve the
+bundled JavaFX files.
+
+`verifyNativeImage` checks the image layout and required runtime modules,
+rejects foreign JavaFX classifiers, confirms the host JavaFX native library is
+present, runs a payload smoke test against the image's application JARs, and
+starts the packaged launcher with `--version` and `--help` using an isolated
+home directory. It writes a verification report with image sizes and JAR
+SHA-256 hashes to `jgnash-fx/build/reports/native-image/<target>.json`.
+Interactive GUI and offline first-launch acceptance remain the `SEC-01` gate.
+
+The first images use the complete `jpackage` default runtime rather than a
+custom `jlink` module list. On Linux x64 the measured image is 281.2 MiB:
+160.6 MiB for the bundled runtime (63 modules), 114.5 MiB for 76 application
+JARs, and the remaining launcher, native library, documentation, and plugin
+files. Trimming the runtime with `jlink` remains a later optimization once
+packaged startup and functional coverage can validate the selected modules.
+
+CI runs the build and verification on Ubuntu x64, Windows x64, and macOS Apple
+Silicon in the `Native image` jobs and uploads each verification report as an
+artifact. The images remain unsigned until `PKG-03`; releasing platform assets
+is part of the packaged-runtime cutover after `PKG-01` and `SEC-01`.
+
 ## Dependency repositories
 
 Both the application and the included `build-logic` build resolve library

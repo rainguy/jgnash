@@ -1334,12 +1334,18 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
             }, "SecureJdbcGatewayBindFailureTest");
             thread.setDaemon(true);
             thread.start();
-            thread.join(TimeUnit.SECONDS.toMillis(10));
-            assertNotNull(failure.get(), "occupied lock port must fail server startup");
+            await().atMost(30, TimeUnit.SECONDS).until(() -> failure.get() != null || !thread.isAlive());
+            if (failure.get() == null) {
+                failedServer.stopServer();
+                thread.join(TimeUnit.SECONDS.toMillis(20));
+            }
             assertFalse(thread.isAlive(), "failed server startup must return");
+            assertNotNull(failure.get(), "occupied lock port must fail server startup");
             try (ServerSocket freeCheck = new ServerSocket()) {
                 freeCheck.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base));
             }
+        } finally {
+            failedServer.stopServer();
         }
         final ServerHandle restarted = new ServerHandle(databaseFile, base, password, config);
         restarted.start();

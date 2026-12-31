@@ -1324,10 +1324,9 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         final JpaNetworkServer failedServer = new JpaNetworkServer();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         final AtomicBoolean running = new AtomicBoolean(false);
-        Thread thread = null;
         try (ServerSocket blocker = new ServerSocket()) {
             blocker.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base + 2));
-            thread = new Thread(() -> {
+            final Thread thread = new Thread(() -> {
                 try {
                     failedServer.startServer(databaseFile, base, password, config, () -> running.set(true));
                 } catch (final Throwable t) {
@@ -1335,28 +1334,37 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
                 }
             }, "SecureJdbcGatewayBindFailureTest");
             thread.setDaemon(true);
-            thread.start();
-            final Thread worker = thread;
-            await().atMost(30, TimeUnit.SECONDS).until(
-                    () -> failure.get() != null || running.get() || !worker.isAlive());
-            if (failure.get() == null) {
-                failedServer.stopServer();
-            }
-            worker.join();
-            assertFalse(worker.isAlive(), "failed server startup must return");
-            assertNotNull(failure.get(), "occupied lock port must fail server startup");
-            try (ServerSocket freeCheck = new ServerSocket()) {
-                freeCheck.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base));
-            }
-        } finally {
-            failedServer.stopServer();
-            if (thread != null) {
-                thread.join();
+            try {
+                thread.start();
+                await().atMost(30, TimeUnit.SECONDS).until(
+                        () -> failure.get() != null || running.get() || !thread.isAlive());
+                stopAndJoinFinalServer(failedServer, thread);
+                assertFalse(thread.isAlive(), "failed server startup must return");
+                assertNotNull(failure.get(), "occupied lock port must fail server startup");
+                try (ServerSocket freeCheck = new ServerSocket()) {
+                    freeCheck.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base));
+                }
+            } finally {
+                stopAndJoinFinalServer(failedServer, thread);
             }
         }
         final ServerHandle restarted = new ServerHandle(databaseFile, base, password, config);
         restarted.start();
         restarted.close();
+    }
+
+    private static void stopAndJoinFinalServer(final JpaNetworkServer server, final Thread worker)
+            throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (worker.isAlive() && System.nanoTime() < deadline) {
+            server.stopServer();
+            worker.join(TimeUnit.MILLISECONDS.toMillis(250));
+        }
+        if (worker.isAlive()) {
+            worker.interrupt();
+            worker.join(TimeUnit.SECONDS.toMillis(1));
+        }
+        assertFalse(worker.isAlive(), "server startup worker must stop");
     }
 
     private static final class ServerHandle implements AutoCloseable {

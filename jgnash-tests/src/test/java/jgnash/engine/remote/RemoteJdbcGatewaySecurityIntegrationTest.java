@@ -1325,7 +1325,9 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         final AtomicBoolean running = new AtomicBoolean(false);
         try (ServerSocket blocker = new ServerSocket()) {
-            blocker.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base + 2));
+            // Bind the wildcard address because the Netty lock server binds the wildcard port;
+            // macOS permits a specific-address socket alongside a wildcard one with SO_REUSEADDR.
+            blocker.bind(new InetSocketAddress(base + 2));
             final Thread thread = new Thread(() -> {
                 try {
                     failedServer.startServer(databaseFile, base, password, config, () -> running.set(true));

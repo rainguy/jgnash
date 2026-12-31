@@ -56,8 +56,14 @@ public final class RemoteJdbcClientTunnel {
         void await() throws InterruptedException;
     }
 
+    @FunctionalInterface
+    interface CloseCapturedHook {
+        void run();
+    }
+
     private final Object lifecycleLock = new Object();
     private final AcceptorTeardownGate acceptorTeardownGate;
+    private final CloseCapturedHook closeCapturedHook;
     private ServerSocket serverSocket;
     private Thread acceptorThread;
     private volatile boolean closed;
@@ -68,17 +74,27 @@ public final class RemoteJdbcClientTunnel {
     public RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
                                   final RemoteSecurityContext security) {
         this(gatewayHost, gatewayPort, security, () -> {
+        }, () -> {
         });
     }
 
     RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
                            final RemoteSecurityContext security,
                            final AcceptorTeardownGate acceptorTeardownGate) {
+        this(gatewayHost, gatewayPort, security, acceptorTeardownGate, () -> {
+        });
+    }
+
+    RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
+                           final RemoteSecurityContext security,
+                           final AcceptorTeardownGate acceptorTeardownGate,
+                           final CloseCapturedHook closeCapturedHook) {
         this.gatewayHost = gatewayHost;
         this.gatewayPort = gatewayPort;
         this.security = security;
         this.limits = security.limits();
         this.acceptorTeardownGate = acceptorTeardownGate;
+        this.closeCapturedHook = closeCapturedHook;
     }
 
     public void start() throws IOException {
@@ -230,6 +246,7 @@ public final class RemoteJdbcClientTunnel {
         synchronized (this) {
             targetGeneration = generation;
         }
+        closeCapturedHook.run();
         synchronized (lifecycleLock) {
             final List<Socket> sockets;
             final Thread acceptor;

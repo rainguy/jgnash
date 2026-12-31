@@ -328,25 +328,25 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
                 RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
         final CountDownLatch gateEntered = new CountDownLatch(1);
         final CountDownLatch releaseGate = new CountDownLatch(1);
+        final CountDownLatch secondCaptured = new CountDownLatch(1);
+        final CountDownLatch releaseSecond = new CountDownLatch(1);
         final RemoteJdbcClientTunnel tunnel = new RemoteJdbcClientTunnel("localhost", 1, clientContext,
                 () -> {
                     gateEntered.countDown();
                     releaseGate.await();
+                },
+                () -> {
+                    if ("SecureTunnelCloserTwo".equals(Thread.currentThread().getName())) {
+                        secondCaptured.countDown();
+                        try {
+                            releaseSecond.await();
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                 });
-        tunnel.start();
-        final ServerSocket oldListener = tunnel.activeListenerForTest();
-        final int oldPort = tunnel.getLocalPort();
-
         final Thread firstCloser = new Thread(tunnel::close, "SecureTunnelCloserOne");
-        firstCloser.start();
-        assertTrue(gateEntered.await(5, TimeUnit.SECONDS),
-                "acceptor must reach the teardown gate after close");
-        assertTrue(firstCloser.isAlive(), "first close must wait for acceptor teardown");
-        assertThrows(IOException.class, () -> connectLocalPort(oldPort),
-                "listener must be closed before acceptor teardown completes");
-
         final Thread secondCloser = new Thread(tunnel::close, "SecureTunnelCloserTwo");
-        secondCloser.start();
         final AtomicReference<Throwable> startFailure = new AtomicReference<>();
         final Thread starter = new Thread(() -> {
             try {
@@ -355,33 +355,55 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
                 startFailure.set(t);
             }
         }, "SecureTunnelRestarter");
-        starter.start();
-        Thread.sleep(200);
-        assertTrue(firstCloser.isAlive(), "first closer must stay blocked while the gate is held");
-        assertTrue(secondCloser.isAlive(), "concurrent close must wait for the same teardown");
-        assertTrue(starter.isAlive(), "restart must wait for tunnel teardown to complete");
+        try {
+            tunnel.start();
+            final ServerSocket oldListener = tunnel.activeListenerForTest();
+            final int oldPort = tunnel.getLocalPort();
 
-        releaseGate.countDown();
-        firstCloser.join(TimeUnit.SECONDS.toMillis(5));
-        secondCloser.join(TimeUnit.SECONDS.toMillis(5));
-        starter.join(TimeUnit.SECONDS.toMillis(5));
-        assertFalse(firstCloser.isAlive());
-        assertFalse(secondCloser.isAlive());
-        assertFalse(starter.isAlive());
-        assertNull(startFailure.get(), "restart after teardown must succeed");
+            firstCloser.start();
+            assertTrue(gateEntered.await(5, TimeUnit.SECONDS),
+                    "acceptor must reach the teardown gate after close");
+            assertTrue(firstCloser.isAlive(), "first close must wait for acceptor teardown");
+            assertThrows(IOException.class, () -> connectLocalPort(oldPort),
+                    "listener must be closed before acceptor teardown completes");
 
-        final ServerSocket newListener = tunnel.activeListenerForTest();
-        assertNotNull(newListener);
-        assertNotSame(oldListener, newListener, "restart must install a new listener");
-        assertTrue(oldListener.isClosed(), "old listener must stay closed after restart");
-        assertFalse(newListener.isClosed());
-        final int newPort = tunnel.getLocalPort();
-        try (Socket accepted = new Socket()) {
-            accepted.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), newPort), 1000);
+            secondCloser.start();
+            assertTrue(secondCaptured.await(5, TimeUnit.SECONDS),
+                    "second closer must capture the old generation before waiting");
+            assertTrue(secondCloser.isAlive(), "second closer must wait for the old teardown");
+
+            releaseGate.countDown();
+            firstCloser.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(firstCloser.isAlive(), "first closer must complete once the gate is released");
+
+            // Let the restart win the ordering before the prior-generation closer resumes; the
+            // second closer captured the old generation and must not close the replacement.
+            starter.start();
+            starter.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(starter.isAlive(), "restart must complete after old teardown");
+            assertNull(startFailure.get(), "restart after teardown must succeed");
+            releaseSecond.countDown();
+            secondCloser.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(secondCloser.isAlive(), "prior-generation closer must return after restart");
+
+            final ServerSocket newListener = tunnel.activeListenerForTest();
+            assertNotNull(newListener, "prior-generation close must not close the restarted tunnel");
+            assertNotSame(oldListener, newListener, "restart must install a new listener");
+            assertTrue(oldListener.isClosed(), "old listener must stay closed after restart");
+            assertFalse(newListener.isClosed());
+            assertTrue(secondCloser.getState() == Thread.State.TERMINATED);
+            final int newPort = tunnel.getLocalPort();
+            try (Socket accepted = new Socket()) {
+                accepted.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), newPort), 1000);
+            }
+            tunnel.close();
+            assertThrows(IOException.class, () -> connectLocalPort(newPort),
+                    "restarted tunnel close must refuse new connections on return");
+        } finally {
+            releaseGate.countDown();
+            releaseSecond.countDown();
+            tunnel.close();
         }
-        tunnel.close();
-        assertThrows(IOException.class, () -> connectLocalPort(newPort),
-                "restarted tunnel close must refuse new connections on return");
     }
 
     private static void connectLocalPort(final int port) throws IOException {

@@ -35,6 +35,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -141,6 +142,8 @@ class RemoteBusSecurityIntegrationTest {
              Client second = new Client(support.busOnlyClient)) {
             assertTrue(first.connect());
             assertTrue(second.connect());
+            await().atMost(5, TimeUnit.SECONDS).until(() -> first.sessionId.get() != null);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> second.sessionId.get() != null);
             assertNotNull(first.sessionId.get());
             assertNotNull(second.sessionId.get());
 

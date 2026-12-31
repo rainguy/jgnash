@@ -39,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class XStreamTransactionDAODurabilityTest {
@@ -211,6 +212,39 @@ class XStreamTransactionDAODurabilityTest {
             assertEquals(List.of("new-one.txt", "new-two.txt"), snapshot,
                     "close and batch commits must only publish complete reference sets");
         }
+    }
+
+    @Test
+    void delayedOrdinaryAndDurableWritersRejectClosedContainers() throws Exception {
+        final MutationPauseTransaction xmlFirst = new MutationPauseTransaction();
+        xmlFirst.setAttachment("legacy-one.txt");
+        final MutationPauseTransaction xmlSecond = new MutationPauseTransaction();
+        xmlSecond.setAttachment("legacy-two.txt");
+        assertClosedContainerRejectsWrites(new ClosePausingContainer(
+                tempDir.resolve("closed-ledger.xml"), xmlFirst, xmlSecond));
+
+        final MutationPauseTransaction binaryFirst = new MutationPauseTransaction();
+        binaryFirst.setAttachment("legacy-one.txt");
+        final MutationPauseTransaction binarySecond = new MutationPauseTransaction();
+        binarySecond.setAttachment("legacy-two.txt");
+        assertClosedContainerRejectsWrites(new ClosePausingBinaryContainer(
+                tempDir.resolve("closed-ledger.bxds"), binaryFirst, binarySecond));
+    }
+
+    private static void assertClosedContainerRejectsWrites(final SnapshotSource source) throws Exception {
+        final AbstractXStreamContainer container = source.container();
+        final XStreamTransactionDAO dao = new XStreamTransactionDAO(container);
+        container.commitAndClose();
+        final int snapshotsAfterClose = source.snapshots().size();
+        assertEquals(1, snapshotsAfterClose, "close must commit the final state once");
+
+        dao.commitAndReset();
+        assertEquals(snapshotsAfterClose, source.snapshots().size(),
+                "delayed ordinary writer must not rewrite a closed container");
+
+        assertThrows(IOException.class, dao::commitAndResetDurably);
+        assertEquals(snapshotsAfterClose, source.snapshots().size(),
+                "durable writer must not rewrite a closed container");
     }
 
     private static void setContainer(final Object store, final Object container) throws Exception {

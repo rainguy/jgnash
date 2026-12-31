@@ -83,6 +83,10 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
 
         try {
             commitCount.set(0);
+            if (container.isClosed()) {
+                // A delayed writer must never rewrite a container after close released it.
+                return;
+            }
             container.commit();
         } finally {
             commitLock.unlock();
@@ -93,6 +97,7 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
         commitLock.lock();
 
         try {
+            container.ensureOpen();
             commitCount.set(0);
             container.commitDurably();
         } finally {

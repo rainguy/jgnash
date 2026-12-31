@@ -2816,6 +2816,45 @@ class AttachmentSecurityIntegrationTest {
     }
 
     @Test
+    void preCompletedDownloadHandoffSurvivesDisconnectOnLookupWorker() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final InterruptibleHandoffManager manager = new InterruptibleHandoffManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path downloaded = cacheDir.resolve("downloaded.bin");
+        Files.writeString(downloaded, "precompleted-content");
+        final Path clientDir = Files.createTempDirectory(tempDir, "precompleted-client-");
+        final ControlledAttachmentClient client = new ControlledAttachmentClient(clientDir);
+        client.setNextDownload(CompletableFuture.completedFuture(downloaded));
+        setField(manager, "fileClient", client);
+        try {
+            final Future<Path> lookup = manager.getAttachment("requested.bin");
+            assertTrue(manager.copyStarted.await(5, TimeUnit.SECONDS),
+                    "already-completed download callback must run the handoff on the lookup worker");
+            assertTimeout(Duration.ofSeconds(2), manager::disconnectFromServer,
+                    "disconnect must not wait for the handoff copy");
+            Thread.sleep(200);
+            assertFalse(manager.copyInterrupted,
+                    "disconnect must not interrupt a committed handoff on the lookup worker");
+            assertFalse(lookup.isDone(),
+                    "committed lookup must remain pending until its handoff copy settles");
+            manager.allowCopy.countDown();
+            final Path delivered = lookup.get(5, TimeUnit.SECONDS);
+            assertNotNull(delivered, "committed handoff must survive disconnect on the lookup worker");
+            assertFalse(delivered.startsWith(cacheDir));
+            assertEquals("precompleted-content", Files.readString(delivered));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+            assertTrue(Files.exists(delivered));
+        } finally {
+            manager.allowCopy.countDown();
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
     void stalledDiscardDoesNotHoldLookupMonitor() throws Exception {
         final RemoteLimits limits = RemoteLimits.builder()
                 .maxAttachmentBytes(1024)
@@ -3024,9 +3063,18 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private static void setField(final Object target, final String name, final Object value) throws Exception {
-        final Field field = target.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                final Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                field.set(target, value);
+                return;
+            } catch (final NoSuchFieldException e) {
+                type = type.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
     }
 
     private static Object getField(final Object target, final String name) throws Exception {

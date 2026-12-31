@@ -549,7 +549,9 @@ public class DistributedAttachmentManager implements AttachmentManager {
         for (final LookupFuture future : pending) {
             abortLookupBeforeDownload(future);
         }
-        executorService.shutdownNow();
+        // Let an already-running committed handoff copy finish on any worker instead of
+        // interrupting its storage I/O; pending handoff accounting defers cache cleanup.
+        executorService.shutdown();
         final Path cleanupPath;
         synchronized (lookupLock) {
             if (activeLookups.isEmpty() && pendingHandoffs == 0) {

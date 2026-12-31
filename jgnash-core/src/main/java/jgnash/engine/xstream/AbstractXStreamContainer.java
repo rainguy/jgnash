@@ -297,6 +297,10 @@ abstract class AbstractXStreamContainer {
         }
     }
 
+    final boolean isClosed() {
+        return closed;
+    }
+
     final List<StoredObject> storableObjects() {
         final List<StoredObject> list = new ArrayList<>();
         list.addAll(query(objects, Budget.class));

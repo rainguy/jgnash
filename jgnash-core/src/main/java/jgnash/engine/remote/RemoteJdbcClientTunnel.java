@@ -51,36 +51,55 @@ public final class RemoteJdbcClientTunnel {
     private final Set<Socket> activeLocalSockets = new HashSet<>();
     private final Set<Socket> activeRemoteSockets = new HashSet<>();
 
+    @FunctionalInterface
+    interface AcceptorTeardownGate {
+        void await() throws InterruptedException;
+    }
+
     private final Object lifecycleLock = new Object();
+    private final AcceptorTeardownGate acceptorTeardownGate;
     private ServerSocket serverSocket;
     private Thread acceptorThread;
     private volatile boolean closed;
+    private long generation;
     private int localPort;
     private InetAddress boundAddress;
 
     public RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
                                   final RemoteSecurityContext security) {
+        this(gatewayHost, gatewayPort, security, () -> {
+        });
+    }
+
+    RemoteJdbcClientTunnel(final String gatewayHost, final int gatewayPort,
+                           final RemoteSecurityContext security,
+                           final AcceptorTeardownGate acceptorTeardownGate) {
         this.gatewayHost = gatewayHost;
         this.gatewayPort = gatewayPort;
         this.security = security;
         this.limits = security.limits();
+        this.acceptorTeardownGate = acceptorTeardownGate;
     }
 
     public void start() throws IOException {
         synchronized (lifecycleLock) {
-            if (serverSocket != null) {
-                return;
+            final ServerSocket socket;
+            synchronized (this) {
+                if (serverSocket != null) {
+                    return;
+                }
+                final InetAddress loopback = InetAddress.getByName(LOOPBACK);
+                socket = new ServerSocket();
+                socket.setReuseAddress(false);
+                socket.bind(new InetSocketAddress(loopback, 0), 50);
+                serverSocket = socket;
+                localPort = socket.getLocalPort();
+                boundAddress = loopback;
+                closed = false;
+                generation++;
             }
-            final InetAddress loopback = InetAddress.getByName(LOOPBACK);
-            final ServerSocket socket = new ServerSocket();
-            socket.setReuseAddress(false);
-            socket.bind(new InetSocketAddress(loopback, 0), 50);
-            serverSocket = socket;
-            localPort = socket.getLocalPort();
-            boundAddress = loopback;
-            closed = false;
             acceptorThread = Thread.ofPlatform().daemon()
-                    .name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
+                    .name("jGnash JDBC Tunnel Acceptor").start(() -> acceptLoop(socket));
         }
     }
 
@@ -92,8 +111,7 @@ public final class RemoteJdbcClientTunnel {
         return boundAddress;
     }
 
-    private void acceptLoop() {
-        final ServerSocket listener = serverSocket;
+    private void acceptLoop(final ServerSocket listener) {
         try {
             while (!closed) {
                 final Socket localSocket;
@@ -114,9 +132,20 @@ public final class RemoteJdbcClientTunnel {
                 Thread.ofVirtual().name("jGnash JDBC Tunnel Connection").start(() -> handle(localSocket));
             }
         } finally {
+            try {
+                acceptorTeardownGate.await();
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             // Close the captured listener on every exit path, including an unexpected accept
             // failure, so its bound port cannot keep accepting after the acceptor exits.
             closeQuietly(listener);
+        }
+    }
+
+    ServerSocket activeListenerForTest() {
+        synchronized (this) {
+            return serverSocket;
         }
     }
 
@@ -197,11 +226,15 @@ public final class RemoteJdbcClientTunnel {
     }
 
     public void close() {
+        final long targetGeneration;
+        synchronized (this) {
+            targetGeneration = generation;
+        }
         synchronized (lifecycleLock) {
             final List<Socket> sockets;
             final Thread acceptor;
             synchronized (this) {
-                if (closed) {
+                if (closed || generation != targetGeneration) {
                     return;
                 }
                 closed = true;

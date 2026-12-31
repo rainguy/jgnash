@@ -1108,6 +1108,8 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
                 releaseBarrier.countDown();
                 assertTrue(barrierReturned.await(5, TimeUnit.SECONDS));
                 Thread.sleep(150L);
+                assertEquals(0, pendingTerminations(gateway),
+                        "stale generation fence completion must not consume restarted reservations");
 
                 final CountDownLatch confirmed = new CountDownLatch(1);
                 final AtomicReference<Throwable> failure = new AtomicReference<>();

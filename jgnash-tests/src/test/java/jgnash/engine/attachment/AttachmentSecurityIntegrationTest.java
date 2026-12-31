@@ -2664,6 +2664,35 @@ class AttachmentSecurityIntegrationTest {
         }
     }
 
+    @Test
+    void disconnectCleanupDeletesReplacementContentAtDeliveredCachePath() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path deliveredPath = cacheDir.resolve("replacement.bin");
+        Files.writeString(deliveredPath, "delivered-content");
+        try {
+            final Future<Path> lookup = manager.getAttachment("replacement.bin");
+            final Path delivered = lookup.get(5, TimeUnit.SECONDS);
+            assertEquals(deliveredPath, delivered,
+                    "cached attachment must be handed to the caller from the cache directory");
+            assertTrue(Files.deleteIfExists(deliveredPath),
+                    "test setup must remove the delivered file before caching replacement content");
+            Files.writeString(deliveredPath, "replacement-content-never-delivered");
+
+            manager.disconnectFromServer();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(deliveredPath));
+            assertFalse(Files.exists(cacheDir),
+                    "cache directory with only undelivered replacement content must be removed");
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
     private static final class ControlledAttachmentClient extends AttachmentTransferClient {
         private final AtomicReference<CompletableFuture<Path>> nextDownload = new AtomicReference<>();
         private final CountDownLatch downloadCalled = new CountDownLatch(1);

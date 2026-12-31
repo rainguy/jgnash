@@ -19,7 +19,6 @@ package jgnash.engine.jpa;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -28,7 +27,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -46,8 +44,10 @@ final class JpaDatabasePaths {
 
     private static final Map<String, Path> HSQL_BASES = new ConcurrentHashMap<>();
 
-    private static final Set<String> HSQL_SUFFIXES = Set.of(".script", ".log", ".data", ".backup",
-            ".properties", ".lobs", ".tmp");
+    private static final List<String> HSQL_ARTIFACT_SUFFIXES = List.of(".script", ".log", ".data",
+            ".backup", ".properties", ".lobs", ".tmp");
+
+    private static final List<String> HSQL_MAIN_SUFFIXES = List.of(".script", ".log", ".data");
 
     private JpaDatabasePaths() {
     }
@@ -97,34 +97,25 @@ final class JpaDatabasePaths {
         if (parent == null || baseName == null) {
             throw new IOException("HSQLDB database path has no parent directory");
         }
+        final String basePrefix = baseName.toString();
         final List<Path> files = new ArrayList<>();
         boolean mainFile = false;
-        try (final DirectoryStream<Path> stream = Files.newDirectoryStream(parent)) {
-            for (final Path path : stream) {
-                final String name = path.getFileName().toString();
-                if (!name.startsWith(baseName.toString() + ".")) {
-                    continue;
-                }
-                if (name.endsWith(".lck")) {
-                    continue;
-                }
-                final int dot = name.lastIndexOf('.');
-                final String suffix = dot < 0 ? "" : name.substring(dot);
-                if (Files.isSymbolicLink(path)) {
-                    throw new IOException("HSQLDB database file is a symbolic link: " + name);
-                }
-                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                    continue;
-                }
-                if (dot < 0 || !HSQL_SUFFIXES.contains(suffix)) {
-                    throw new IOException("Unexpected HSQLDB database file during durability barrier: "
-                            + name);
-                }
-                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                    files.add(path);
-                    if (name.endsWith(".script") || name.endsWith(".log") || name.endsWith(".data")) {
-                        mainFile = true;
-                    }
+        for (final String suffix : HSQL_ARTIFACT_SUFFIXES) {
+            final String name = basePrefix + suffix;
+            final Path path = parent.resolve(name);
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            if (Files.isSymbolicLink(path)) {
+                throw new IOException("HSQLDB database file is a symbolic link: " + name);
+            }
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                files.add(path);
+                if (HSQL_MAIN_SUFFIXES.contains(suffix)) {
+                    mainFile = true;
                 }
             }
         }

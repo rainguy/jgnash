@@ -68,6 +68,8 @@ class JpaAttachmentDurabilityBarrierTest {
         final String target = AttachmentMigration.migratedName(legacy, 128);
         Files.writeString(root.resolve(legacy), "hsql-data");
         final Path database = tempDir.resolve("hsql-flush-ledger" + JpaHsqlDataStore.FILE_EXT);
+        final Path unrelated = tempDir.resolve("hsql-flush-ledger.notes.txt");
+        Files.writeString(unrelated, "unrelated notes");
         final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
                 EngineFactory.EMPTY_PASSWORD, DataStoreType.HSQL_DATABASE);
         assertNotNull(engine);
@@ -97,5 +99,29 @@ class JpaAttachmentDurabilityBarrierTest {
         assertEquals(target, recovered.get(legacy));
         assertFalse(Files.exists(journal));
         assertEquals(target, engine.getTransactionByUuid(transaction.getUuid()).getAttachment());
+        assertEquals("unrelated notes", Files.readString(unrelated),
+                "durability barrier must not scan or remove unrelated files sharing the database prefix");
+    }
+
+    @Test
+    void hsqldbBarrierIgnoresUnrelatedFilesSharingDatabasePrefix() throws Exception {
+        final Path database = tempDir.resolve("hsql-healthy-ledger" + JpaHsqlDataStore.FILE_EXT);
+        final Path unrelated = tempDir.resolve("hsql-healthy-ledger.notes.txt");
+        Files.writeString(unrelated, "unrelated notes");
+        final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                EngineFactory.EMPTY_PASSWORD, DataStoreType.HSQL_DATABASE);
+        assertNotNull(engine);
+        engine.setCreateBackups(false);
+        final Account account = new Account(AccountType.BANK, engine.getDefaultCurrency());
+        account.setName("healthy-account");
+        engine.addAccount(engine.getRootAccount(), account);
+        final Transaction transaction = TransactionFactory.generateSingleEntryTransaction(account,
+                BigDecimal.ONE, LocalDate.now(), "memo", "payee", "1");
+        assertTrue(engine.addTransaction(transaction));
+
+        engine.confirmAttachmentReferencesDurable();
+        assertEquals("unrelated notes", Files.readString(unrelated),
+                "healthy HSQLDB durability barrier must ignore unrelated files");
+        assertTrue(Files.exists(database), "HSQLDB durability barrier must locate the exact main file");
     }
 }

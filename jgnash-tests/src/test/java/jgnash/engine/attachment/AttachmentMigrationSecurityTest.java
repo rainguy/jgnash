@@ -467,6 +467,92 @@ class AttachmentMigrationSecurityTest {
     }
 
     @Test
+    void closedXStreamStoresRejectAttachmentBatchUpdateWithoutRewriting() throws Exception {
+        for (final DataStoreType type : new DataStoreType[]{DataStoreType.XML, DataStoreType.BINARY_XSTREAM}) {
+            final Path ledgerDir = Files.createDirectories(tempDir.resolve("closed-batch-"
+                    + type.name().toLowerCase()));
+            final Path database = ledgerDir.resolve("closed-batch." + type.getDataStore().getFileExt());
+            final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                    EngineFactory.EMPTY_PASSWORD, type);
+            assertNotNull(engine);
+            final LedgerContext ledger = populateLedger(engine, "first.txt", "second.txt");
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+            final byte[] before = Files.readAllBytes(database);
+            final IOException failure = assertThrows(IOException.class,
+                    () -> ledger.engine.updateTransactionAttachments(
+                            Map.of(ledger.first.getUuid(), "updated-first.txt")));
+            assertTrue(failure.getMessage().contains("closed"),
+                    "closed store batch update must fail closed: " + failure.getMessage());
+            assertArrayEquals(before, Files.readAllBytes(database),
+                    "closed store batch update must not rewrite the ledger: " + type);
+            assertEquals("first.txt", ledger.first.getAttachment(),
+                    "rejected batch update must not mutate in-memory references: " + type);
+        }
+    }
+
+    @Test
+    void recoveryRejectsMixedLegacyAndMigratedReferences() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-mixed-refs"), limits());
+        final Path root = store.ensureRoot();
+        final String firstLegacy = "r\u00e9sum\u00e9.pdf";
+        final String secondLegacy = "caf\u00e9.txt";
+        final String firstTarget = AttachmentMigration.migratedName(firstLegacy, 128);
+        final String secondTarget = AttachmentMigration.migratedName(secondLegacy, 128);
+        Files.writeString(root.resolve(firstTarget), "resume-data");
+        Files.writeString(root.resolve(secondTarget), "cafe-data");
+        final LedgerContext ledger = createLedger("mixed-refs-ledger", firstLegacy, secondLegacy);
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put(firstLegacy, firstTarget);
+        mapping.put(secondLegacy, secondTarget);
+        final Path journal = AttachmentMigration.journalPath(root);
+        AttachmentMigration.writeJournal(journal, mapping);
+        ledger.engine.updateTransactionAttachments(Map.of(ledger.first.getUuid(), firstTarget));
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("mix") || failure.getMessage().contains("inconsistent"),
+                "recovery must reject mixed legacy and migrated references: " + failure.getMessage());
+        assertTrue(Files.exists(journal), "inconsistent recovery must retain the journal");
+        assertTrue(Files.exists(root.resolve(firstTarget)));
+        assertTrue(Files.exists(root.resolve(secondTarget)));
+        assertEquals(secondLegacy,
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
+    void recoveryRejectsMigratedTargetWhileJournaledFileNotMoved() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-partial-move"), limits());
+        final Path root = store.ensureRoot();
+        final String firstLegacy = "r\u00e9sum\u00e9.pdf";
+        final String secondLegacy = "caf\u00e9.txt";
+        final String firstTarget = AttachmentMigration.migratedName(firstLegacy, 128);
+        final String secondTarget = AttachmentMigration.migratedName(secondLegacy, 128);
+        Files.writeString(root.resolve(firstLegacy), "resume-data");
+        Files.writeString(root.resolve(secondLegacy), "cafe-data");
+        final LedgerContext ledger = createLedger("partial-move-ledger", firstLegacy, secondLegacy);
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put(firstLegacy, firstTarget);
+        mapping.put(secondLegacy, secondTarget);
+        final Path journal = AttachmentMigration.journalPath(root);
+        AttachmentMigration.writeJournal(journal, mapping);
+        Files.move(root.resolve(firstLegacy), root.resolve(firstTarget), StandardCopyOption.ATOMIC_MOVE);
+        ledger.engine.updateTransactionAttachments(Map.of(ledger.first.getUuid(), firstTarget));
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("mix") || failure.getMessage().contains("inconsistent"),
+                "recovery must reject migrated references while another journaled file has not moved: "
+                        + failure.getMessage());
+        assertTrue(Files.exists(journal), "inconsistent recovery must retain the journal");
+        assertTrue(Files.exists(root.resolve(firstTarget)));
+        assertTrue(Files.exists(root.resolve(secondLegacy)),
+                "unmoved journaled file must stay at its legacy name");
+        assertFalse(Files.exists(root.resolve(secondTarget)));
+        assertEquals(secondLegacy,
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
     void hsqldbMigrationConfirmsDatabaseDurabilityBeforeRemovingJournal() throws Exception {
         final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-hsql"), limits());
         final Path root = store.ensureRoot();

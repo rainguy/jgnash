@@ -339,6 +339,10 @@ public final class AttachmentMigration {
         final Set<String> targetIdentities = new HashSet<>();
         final Set<String> sourceIdentities = new HashSet<>();
         final List<String> moves = new ArrayList<>();
+        boolean migratedTargetReferenceSeen = false;
+        boolean legacyReferenceSeen = false;
+        boolean unmovedJournalEntrySeen = false;
+        boolean unjournaledTargetEntrySeen = false;
         for (final Map.Entry<String, String> entry : mapping.entrySet()) {
             final String legacy = entry.getKey();
             final String target = entry.getValue();
@@ -366,6 +370,7 @@ public final class AttachmentMigration {
                                 + "' -> '" + target + "'; stored attachment reference '" + reference
                                 + "' resolves to the same source file");
                     }
+                    legacyReferenceSeen = true;
                 }
             }
             final List<String> targetReferences = referencesByIdentity.get(targetIdentity);
@@ -376,12 +381,19 @@ public final class AttachmentMigration {
                                 + "' -> '" + target + "'; stored attachment reference '" + reference
                                 + "' resolves to the migration target");
                     }
+                    migratedTargetReferenceSeen = true;
                     if (!(resumedTarget && targetExists && !sourceExists)) {
                         throw new IOException("Attachment migration name collision for '" + legacy
                                 + "' -> '" + target + "'; a transaction already references the migration "
                                 + "target and the journaled move is not in a consistent recovery state");
                     }
+                    if (!journalMapping.containsKey(legacy)) {
+                        unjournaledTargetEntrySeen = true;
+                    }
                 }
+            }
+            if (sourceExists || !targetExists) {
+                unmovedJournalEntrySeen = true;
             }
             if (sourceExists) {
                 requireRegular(source, "Legacy attachment '" + legacy + "'");
@@ -418,6 +430,26 @@ public final class AttachmentMigration {
             }
             if (sourceExists) {
                 moves.add(legacy);
+            }
+        }
+        if (migratedTargetReferenceSeen) {
+            // The migration moves every journaled file before applying one atomic reference batch.
+            // Accepting already-migrated references is only valid when the journal and references
+            // as a whole reflect that completed move, never a mixed old/new state.
+            if (!journalExists || unjournaledTargetEntrySeen) {
+                throw new IOException("Attachment migration recovery is inconsistent; stored references "
+                        + "use migration targets without a matching journaled move; restore the journal "
+                        + "or references before starting the secure server");
+            }
+            if (legacyReferenceSeen) {
+                throw new IOException("Attachment migration recovery is inconsistent; stored references "
+                        + "mix migrated and legacy attachment names; restore a consistent ledger before "
+                        + "starting the secure server");
+            }
+            if (unmovedJournalEntrySeen) {
+                throw new IOException("Attachment migration recovery is inconsistent; stored references "
+                        + "use migration targets while a journaled attachment file has not moved; restore "
+                        + "the attachment files before starting the secure server");
             }
         }
         return moves;

@@ -70,6 +70,8 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
         }
         final Map<Transaction, String> originals = new LinkedHashMap<>();
         try {
+            // Fail closed before mutating in-memory state when the store has already been closed.
+            container.ensureOpen();
             for (final Map.Entry<UUID, String> entry : attachments.entrySet()) {
                 final Transaction transaction = getObjectByUuid(Transaction.class, entry.getKey());
                 if (transaction == null) {
@@ -79,7 +81,9 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
                 originals.putIfAbsent(transaction, transaction.getAttachment());
                 transaction.setAttachment(entry.getValue());
             }
-            commitAndReset();
+            // The migration batch must itself traverse the checked atomic write path so a crash
+            // or flush failure cannot damage the only ledger before the durability barrier runs.
+            commitAndResetDurably();
         } catch (final RuntimeException e) {
             for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
                 original.getKey().setAttachment(original.getValue());

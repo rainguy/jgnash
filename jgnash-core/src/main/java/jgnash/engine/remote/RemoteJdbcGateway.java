@@ -501,20 +501,21 @@ public final class RemoteJdbcGateway {
     }
 
     private boolean reservePendingTermination() {
-        while (true) {
+        synchronized (identityFenceLock) {
             final int current = pendingRelayTerminations.get();
             if (current >= MAX_PENDING_FENCE_TERMINATIONS) {
                 return false;
             }
-            if (pendingRelayTerminations.compareAndSet(current, current + 1)) {
-                return true;
-            }
+            pendingRelayTerminations.set(current + 1);
+            return true;
         }
     }
 
     private void releasePendingTermination(final long epoch) {
-        if (fenceEpoch.get() == epoch) {
-            pendingRelayTerminations.updateAndGet(value -> Math.max(0, value - 1));
+        synchronized (identityFenceLock) {
+            if (fenceEpoch.get() == epoch) {
+                pendingRelayTerminations.updateAndGet(value -> Math.max(0, value - 1));
+            }
         }
     }
 

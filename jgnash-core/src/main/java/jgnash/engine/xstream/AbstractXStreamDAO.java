@@ -17,6 +17,7 @@
  */
 package jgnash.engine.xstream;
 
+import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -83,6 +84,17 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
         try {
             commitCount.set(0);
             container.commit();
+        } finally {
+            commitLock.unlock();
+        }
+    }
+
+    final void commitAndResetDurably() throws IOException {
+        commitLock.lock();
+
+        try {
+            commitCount.set(0);
+            container.commitDurably();
         } finally {
             commitLock.unlock();
         }

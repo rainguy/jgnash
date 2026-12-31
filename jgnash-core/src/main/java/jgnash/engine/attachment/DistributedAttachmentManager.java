@@ -9,12 +9,15 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -48,7 +51,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
     private volatile AttachmentTransferClient fileClient;
     private final Object lookupLock = new Object();
     private final Set<LookupFuture> activeLookups = new HashSet<>();
-    private final Set<Path> deliveredResults = ConcurrentHashMap.newKeySet();
+    private final Map<Path, DeliveredFile> deliveredResults = new ConcurrentHashMap<>();
     private boolean disconnected;
     private boolean cacheCleanupPending;
 
@@ -281,10 +284,40 @@ public class DistributedAttachmentManager implements AttachmentManager {
             }
             if (result != null) {
                 // Retain the delivered cache file across disconnect cleanup so the caller can
-                // open the path returned by the completed future.
-                deliveredResults.add(result.toAbsolutePath().normalize());
+                // open the path returned by the completed future. Retention is tied to this
+                // file's identity, not its historical pathname.
+                final Path normalized = result.toAbsolutePath().normalize();
+                try {
+                    deliveredResults.put(normalized, DeliveredFile.capture(normalized));
+                } catch (final IOException | RuntimeException e) {
+                    logger.log(Level.FINE, "Unable to record delivered attachment identity", e);
+                }
             }
             future.complete(result);
+        }
+    }
+
+    private record DeliveredFile(Object fileKey, long size, FileTime lastModified) {
+        private static DeliveredFile capture(final Path path) throws IOException {
+            final BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            return new DeliveredFile(attributes.fileKey(), attributes.size(),
+                    attributes.lastModifiedTime());
+        }
+
+        private boolean matches(final Path candidate) {
+            try {
+                final BasicFileAttributes attributes = Files.readAttributes(candidate,
+                        BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
+                    return false;
+                }
+                return Objects.equals(fileKey, attributes.fileKey())
+                        && size == attributes.size()
+                        && lastModified.equals(attributes.lastModifiedTime());
+            } catch (final IOException e) {
+                return false;
+            }
         }
     }
 
@@ -389,13 +422,17 @@ public class DistributedAttachmentManager implements AttachmentManager {
                     continue;
                 }
                 final Path normalized = path.toAbsolutePath().normalize();
-                if (deliveredResults.contains(normalized)) {
+                final DeliveredFile delivered = deliveredResults.get(normalized);
+                if (delivered != null && delivered.matches(normalized)) {
                     if (!retained) {
                         cacheRoot.toFile().deleteOnExit();
                     }
                     normalized.toFile().deleteOnExit();
                     retained = true;
                     continue;
+                }
+                if (delivered != null) {
+                    deliveredResults.remove(normalized, delivered);
                 }
                 Files.deleteIfExists(path);
             }

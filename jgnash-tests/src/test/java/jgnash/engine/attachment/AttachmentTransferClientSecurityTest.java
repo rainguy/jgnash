@@ -255,6 +255,90 @@ class AttachmentTransferClientSecurityTest {
         client.disconnectFromServer();
     }
 
+    @Test
+    void callerCancellationOfStalledFinalizerCancelsWithoutPublishingCacheFile() throws Exception {
+        final AttachmentTransferClient client = new AttachmentTransferClient(tempDir);
+        final Path temp = tempDir.resolve(".download-caller-cancel.tmp");
+        Files.writeString(temp, "content");
+        final StallingFileChannel channel = new StallingFileChannel(
+                FileChannel.open(temp, StandardOpenOption.WRITE));
+        final Object state = downloadState("req-caller-cancel", "caller-cancelled.bin",
+                new CompletableFuture<>(), temp, channel);
+        final CompletableFuture<Path> future = bindDownloadFuture(client, state);
+        downloads(client).put("req-caller-cancel", state);
+
+        final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
+        final Thread handler = new Thread(() -> {
+            try {
+                invokeHandleDownloadEnd(client, "req-caller-cancel");
+            } catch (final Throwable t) {
+                handlerFailure.set(t);
+            }
+        }, "attachment-client-caller-cancel-finalizer");
+        handler.start();
+        assertTrue(channel.forceEntered.await(5, TimeUnit.SECONDS),
+                "download finalizer must reach the forced flush while holding the state monitor");
+
+        assertTrue(future.cancel(true),
+                "caller cancellation must win the lifecycle CAS while the finalizer is still OPEN");
+        assertTrue(future.isCancelled());
+        assertTrue(future.isDone() && future.isCompletedExceptionally());
+        assertTrue(downloads(client).isEmpty(),
+                "a caller-cancelled download must leave the active download map");
+
+        channel.releaseForce.countDown();
+        handler.join(5_000L);
+        assertFalse(handler.isAlive(), "stalled finalizer must finish once the flush is released");
+        assertNull(handlerFailure.get());
+
+        awaitCondition(() -> !Files.exists(temp), 5_000L);
+        assertFalse(channel.isOpen(), "caller-cancelled download cleanup must close the temp channel");
+        assertFalse(Files.exists(tempDir.resolve("caller-cancelled.bin")),
+                "caller-cancelled download must not publish a cache file after the finalizer resumes");
+        client.disconnectFromServer();
+    }
+
+    @Test
+    void callerCancellationIsRejectedOnceCommitWinsAndReportsMoveOutcome() throws Exception {
+        final AttachmentTransferClient client = new AttachmentTransferClient(tempDir);
+        final Path temp = tempDir.resolve(".download-committed.tmp");
+        Files.writeString(temp, "content");
+        final Object state = downloadState("req-committed", "committed.bin",
+                new CompletableFuture<>(), temp, null);
+        final CompletableFuture<Path> future = bindDownloadFuture(client, state);
+        final AtomicInteger lifecycle = (AtomicInteger) getField(state, "lifecycle");
+        lifecycle.set(1);
+        final Path outcome = tempDir.resolve("committed.bin");
+
+        assertFalse(future.cancel(true), "cancellation must be rejected once commit won");
+        assertFalse(future.isCancelled(), "a committed download must not be marked cancelled");
+        assertFalse(future.isDone());
+        future.complete(outcome);
+        assertEquals(outcome, future.get(1, TimeUnit.SECONDS),
+                "caller must receive the move outcome after cancellation is rejected");
+        client.disconnectFromServer();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static CompletableFuture<Path> bindDownloadFuture(final AttachmentTransferClient client,
+                                                               final Object state) throws Exception {
+        final Class<?> futureType = Class.forName(AttachmentTransferClient.class.getName()
+                + "$DownloadFuture");
+        final Constructor<?> constructor = futureType.getDeclaredConstructor(
+                AttachmentTransferClient.class);
+        constructor.setAccessible(true);
+        final CompletableFuture<Path> future = (CompletableFuture<Path>) constructor.newInstance(client);
+        setField(state, "future", future);
+        setField(future, "state", state);
+        return future;
+    }
+
+    private static Object getField(final Object target, final String name) throws Exception {
+        final Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
     private static void invokeHandleDownloadEnd(final AttachmentTransferClient client, final String requestId)
             throws Exception {
         final Method method = AttachmentTransferClient.class.getDeclaredMethod(

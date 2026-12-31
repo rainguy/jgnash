@@ -105,18 +105,21 @@ public final class AttachmentMigration {
         }
         if (mapping.isEmpty()) {
             if (journalExists) {
-                Files.deleteIfExists(journal);
+                deleteJournalDurably(journal);
             }
             return Map.of();
         }
 
         final List<String> moves = preflight(root, maxBytes, mapping, journalMapping, journalExists,
                 rootNamesByIdentity);
-        if (!mapping.equals(journalMapping) || !journalExists) {
-            writeJournal(journal, mapping);
-        }
-
         try {
+            // Persist the staging directory entry before the journal and any file rename.
+            forceDirectory(root);
+            if (!mapping.equals(journalMapping) || !journalExists) {
+                writeJournal(journal, mapping);
+            } else {
+                forceDirectory(journal.getParent());
+            }
             for (final String legacy : moves) {
                 checkInterrupted();
                 final Path source = resolve(root, legacy);
@@ -133,6 +136,8 @@ public final class AttachmentMigration {
                 }
             }
             verifyTargets(root, mapping);
+            // Persist attachment directory entries (renames) before committing references.
+            forceDirectory(root);
             checkInterrupted();
 
             final Map<UUID, String> updates = new LinkedHashMap<>();
@@ -151,14 +156,17 @@ public final class AttachmentMigration {
             }
             checkInterrupted();
             verifyReferences(engine, mapping);
-            Files.deleteIfExists(journal);
+            deleteJournalDurably(journal);
         } catch (final IOException | RuntimeException e) {
+            final boolean retained = Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
+            final String suffix = retained
+                    ? " (migration journal retained for recovery at " + journal + ')'
+                    : " (migration journal is not present at " + journal
+                            + "; directory durability could not be confirmed)";
             if (e instanceof IOException io) {
-                throw new IOException(io.getMessage() + " (migration journal retained for recovery at "
-                        + journal + ')', io);
+                throw new IOException(io.getMessage() + suffix, io);
             }
-            throw new IOException("Attachment migration failed; journal retained for recovery at "
-                    + journal, e);
+            throw new IOException("Attachment migration failed" + suffix, e);
         }
         return Map.copyOf(mapping);
     }
@@ -254,6 +262,8 @@ public final class AttachmentMigration {
             } catch (final AtomicMoveNotSupportedException e) {
                 throw new IOException("Atomic attachment migration journal update is not supported", e);
             }
+            // The forced file data is only durable once the renamed directory entry is forced.
+            forceDirectory(parent);
         } catch (final IOException | RuntimeException e) {
             try {
                 Files.deleteIfExists(temp);
@@ -428,6 +438,36 @@ public final class AttachmentMigration {
         AttachmentStore.validateFileName(target, maxBytes);
         if (legacy.equals(target)) {
             throw new IOException("Attachment migration mapping does not change '" + legacy + "'");
+        }
+        if (isValid(legacy, maxBytes)) {
+            throw new IOException("Attachment migration journal source '" + legacy
+                    + "' is already portable and must not be rewritten");
+        }
+        final String expected = migratedName(legacy, maxBytes);
+        if (!expected.equals(target)) {
+            throw new IOException("Attachment migration journal target mismatch for '" + legacy
+                    + "' -> '" + target + "' (expected '" + expected + "')");
+        }
+    }
+
+    private static void deleteJournalDurably(final Path journal) throws IOException {
+        Files.deleteIfExists(journal);
+        final Path parent = journal.getParent();
+        if (parent == null) {
+            throw new IOException("Attachment migration journal has no parent directory");
+        }
+        forceDirectory(parent);
+    }
+
+    private static void forceDirectory(final Path directory) throws IOException {
+        if (directory == null) {
+            throw new IOException("Attachment migration directory durability sync requires a directory");
+        }
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (final IOException | UnsupportedOperationException e) {
+            throw new IOException("Attachment migration requires durable directory sync at '" + directory
+                    + "'; refusing crash-unsafe migration", e);
         }
     }
 

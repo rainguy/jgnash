@@ -19,10 +19,12 @@ package jgnash.engine.attachment;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -224,6 +226,67 @@ class AttachmentMigrationSecurityTest {
                 "reference scan failure must fail closed: " + scanFailure.getMessage());
         assertTrue(Files.exists(closedRoot.resolve("caf\u00e9.txt")),
                 "a failed reference scan must not move legacy files");
+    }
+
+    private static void writeRawJournal(final Path journal, final Map<String, String> mapping)
+            throws IOException {
+        final Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
+        final StringBuilder builder = new StringBuilder("JGNASH-ATTACHMENT-MIGRATION/1\n");
+        for (final Map.Entry<String, String> entry : mapping.entrySet()) {
+            builder.append(encoder.encodeToString(entry.getKey().getBytes(StandardCharsets.UTF_8)))
+                    .append(' ')
+                    .append(encoder.encodeToString(entry.getValue().getBytes(StandardCharsets.UTF_8)))
+                    .append('\n');
+        }
+        Files.writeString(journal, builder.toString());
+    }
+
+    @Test
+    void migrationJournalCannotRewriteAlreadyPortableAttachment() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-invalid-portable"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("valid-attachment.txt"), "portable-data");
+        final LedgerContext ledger = createLedger("invalid-portable-ledger", "valid-attachment.txt",
+                "valid-attachment.txt");
+        final String forgedTarget = AttachmentMigration.migratedName("valid-attachment.txt", 128);
+        final Map<String, String> forged = new LinkedHashMap<>();
+        forged.put("valid-attachment.txt", forgedTarget);
+        final Path journal = AttachmentMigration.journalPath(root);
+        writeRawJournal(journal, forged);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("portable"),
+                "recovery must reject journal rows that rewrite already-portable names: " + failure.getMessage());
+        assertTrue(Files.exists(journal), "invalid journal must be retained for operator inspection");
+        assertTrue(Files.exists(root.resolve("valid-attachment.txt")));
+        assertFalse(Files.exists(root.resolve(forgedTarget)),
+                "invalid journal recovery must not rename portable attachments");
+        assertEquals("valid-attachment.txt",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+    }
+
+    @Test
+    void migrationJournalRejectsNonDeterministicTargetBeforeRename() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-invalid-target"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "legacy-data");
+        final LedgerContext ledger = createLedger("invalid-target-ledger", "r\u00e9sum\u00e9.pdf",
+                "valid-attachment.txt");
+        final Map<String, String> forged = new LinkedHashMap<>();
+        forged.put("r\u00e9sum\u00e9.pdf", "arbitrary-portable-target.txt");
+        final Path journal = AttachmentMigration.journalPath(root);
+        writeRawJournal(journal, forged);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("mismatch"),
+                "recovery must reject non-deterministic journal targets: " + failure.getMessage());
+        assertTrue(Files.exists(journal));
+        assertTrue(Files.exists(root.resolve("r\u00e9sum\u00e9.pdf")));
+        assertFalse(Files.exists(root.resolve("arbitrary-portable-target.txt")));
+        assertEquals("r\u00e9sum\u00e9.pdf",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
     }
 
     @Test

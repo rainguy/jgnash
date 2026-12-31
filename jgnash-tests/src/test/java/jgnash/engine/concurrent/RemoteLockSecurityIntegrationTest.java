@@ -37,6 +37,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import jgnash.engine.remote.RemoteCapability;
 import jgnash.engine.remote.RemoteChannel;
+import jgnash.engine.remote.RemoteClientConnection;
 import jgnash.engine.remote.RemoteFrame;
 import jgnash.engine.remote.RemoteLimits;
 import jgnash.engine.remote.RemoteOpcodes;
@@ -644,6 +645,52 @@ class RemoteLockSecurityIntegrationTest {
             release.countDown();
             acceptor.join(3_000L);
         }
+    }
+
+    @Test
+    void disconnectBetweenPendingRegistrationAndTransportStartRetiresGeneration() throws Exception {
+        final RemoteSecurityContext clientContext = clientSecurity(support.lockOnlyClient);
+        final CountDownLatch hookEntered = new CountDownLatch(1);
+        final CountDownLatch releaseHook = new CountDownLatch(1);
+        final DistributedLockManager manager = new DistributedLockManager("localhost", port, clientContext) {
+            @Override
+            void beforeConnectTransport(final RemoteClientConnection connection) {
+                hookEntered.countDown();
+                try {
+                    releaseHook.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        final AtomicBoolean connectResult = new AtomicBoolean(true);
+        final CountDownLatch done = new CountDownLatch(1);
+        final Thread connector = new Thread(() -> {
+            try {
+                connectResult.set(manager.connectToServer());
+            } finally {
+                done.countDown();
+            }
+        }, "retired-before-transport-connect");
+        connector.setDaemon(true);
+        connector.start();
+        assertTrue(hookEntered.await(5, TimeUnit.SECONDS));
+        manager.disconnectFromServer();
+        releaseHook.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS),
+                "connect must return promptly after retirement before transport startup");
+        assertFalse(connectResult.get(), "retired pending generation must not connect");
+        assertNull(connectionField(manager));
+        Thread.sleep(250L);
+        assertEquals(0, sessionCount(),
+                "retired pending generation must never start a transport or create a server session");
+        manager.disconnectFromServer();
+    }
+
+    private int sessionCount() throws Exception {
+        final Field field = DistributedLockServer.class.getDeclaredField("sessions");
+        field.setAccessible(true);
+        return ((java.util.Map<?, ?>) field.get(server)).size();
     }
 
     @Test

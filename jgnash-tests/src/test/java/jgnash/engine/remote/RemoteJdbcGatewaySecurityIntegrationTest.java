@@ -906,6 +906,130 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     }
 
     @Test
+    void relayTeardownAndShutdownDoNotRequireGatewayMonitor() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        final AtomicInteger barrierCalls = new AtomicInteger();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort > 0) {
+                            barrierCalls.incrementAndGet();
+                        }
+                        return false;
+                    });
+            gateway.start();
+            final CountDownLatch monitorHeld = new CountDownLatch(1);
+            final CountDownLatch releaseMonitor = new CountDownLatch(1);
+            final Thread monitorHolder = new Thread(() -> {
+                synchronized (gateway) {
+                    monitorHeld.countDown();
+                    try {
+                        releaseMonitor.await(20, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }, "gateway-monitor-holder");
+            monitorHolder.setDaemon(true);
+            monitorHolder.start();
+            try {
+                assertTrue(monitorHeld.await(5, TimeUnit.SECONDS));
+                final RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                try (Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    client.close();
+                    await().atMost(5, TimeUnit.SECONDS).until(() -> barrierCalls.get() > 0);
+
+                    final Thread stopper = new Thread(gateway::stop, "gateway-stop-under-monitor");
+                    stopper.setDaemon(true);
+                    stopper.start();
+                    stopper.join(5_000L);
+                    assertFalse(stopper.isAlive(),
+                            "gateway shutdown must not require the gateway monitor or block on teardown scheduling");
+                }
+            } finally {
+                releaseMonitor.countDown();
+                monitorHolder.join(3_000L);
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
+    void admittedRelayTeardownIsReservedAtAdmissionDespiteCapacityPressure() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        final AtomicBoolean backendTerminated = new AtomicBoolean(false);
+        final AtomicInteger barrierCalls = new AtomicInteger();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort > 0) {
+                            barrierCalls.incrementAndGet();
+                        }
+                        return backendTerminated.get();
+                    });
+            gateway.start();
+            final Method reserve = RemoteJdbcGateway.class.getDeclaredMethod("reservePendingTermination");
+            reserve.setAccessible(true);
+            final Method release = RemoteJdbcGateway.class.getDeclaredMethod("releasePendingTermination");
+            release.setAccessible(true);
+            int reserved = 0;
+            try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                 Socket peer = backend.accept()) {
+                assertFalse(client.isClosedByPeer());
+                while ((boolean) reserve.invoke(gateway)) {
+                    reserved++;
+                }
+                assertEquals(63, reserved,
+                        "relay admission must already hold one teardown reservation");
+                client.close();
+                await().atMost(5, TimeUnit.SECONDS).until(() -> barrierCalls.get() > 0);
+                backendTerminated.set(true);
+                await().atMost(5, TimeUnit.SECONDS).until(
+                        () -> pendingTerminations(gateway) == 63);
+
+                for (int i = 0; i < reserved; i++) {
+                    release.invoke(gateway);
+                }
+                reserved = 0;
+                await().atMost(5, TimeUnit.SECONDS).until(
+                        () -> pendingTerminations(gateway) == 0);
+
+                try (RemoteSecurityTestSupport.RawTlsClient fresh = connectRawGatewayClient(gatewayPort);
+                     Socket freshPeer = backend.accept()) {
+                    Thread.sleep(150L);
+                    assertFalse(fresh.isClosedByPeer(),
+                            "ordinary close capacity pressure must not permanently fence the identity");
+                    assertNotNull(freshPeer);
+                }
+            } finally {
+                for (int i = 0; i < reserved; i++) {
+                    release.invoke(gateway);
+                }
+                gateway.stop();
+            }
+        }
+    }
+
+    private static int pendingTerminations(final RemoteJdbcGateway gateway) throws Exception {
+        final Field field = RemoteJdbcGateway.class.getDeclaredField("pendingRelayTerminations");
+        field.setAccessible(true);
+        return ((AtomicInteger) field.get(gateway)).get();
+    }
+
+    @Test
     void failedLaterServiceBindRollsBackEarlierListenersAndAllowsRestart() throws Exception {
         final char[] password = "Bind-Failure-Password-123".toCharArray();
         final String databaseFile = createH2Database("gateway-bind-failure", password);

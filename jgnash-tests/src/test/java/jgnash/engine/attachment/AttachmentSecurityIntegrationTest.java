@@ -19,6 +19,7 @@ package jgnash.engine.attachment;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.channels.FileChannel;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
@@ -2486,5 +2488,129 @@ class AttachmentSecurityIntegrationTest {
                 resumeCalls.incrementAndGet();
             }
         }
+    }
+
+    @Test
+    void publicLookupCancellationDelegatesToDownloadLifecycleAndRejectsAfterCommit() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final Path resultFile = tempDir.resolve("lookup-committed-result.bin");
+        Files.writeString(resultFile, "committed");
+
+        final Path openTempDir = Files.createTempDirectory(tempDir, "lookup-open-");
+        final ControlledAttachmentClient openClient = new ControlledAttachmentClient(openTempDir);
+        final Object openState = newControlledDownloadState(openClient, "req-open", "open.bin");
+        @SuppressWarnings("unchecked")
+        final CompletableFuture<Path> openDownload =
+                (CompletableFuture<Path>) getField(openState, "future");
+        openClient.setNextDownload(openDownload);
+        final DistributedAttachmentManager openManager = new DistributedAttachmentManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        setField(openManager, "fileClient", openClient);
+        try {
+            final Future<Path> lookup = openManager.getAttachment("open.bin");
+            assertTrue(openClient.downloadCalled.await(5, TimeUnit.SECONDS));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> lookupHasDownload(lookup));
+            assertTrue(lookup.cancel(true),
+                    "public cancellation must win while the download lifecycle is OPEN");
+            assertTrue(lookup.isCancelled());
+            assertTrue(openDownload.isCancelled(),
+                    "public cancellation must cancel the underlying download lifecycle");
+        } finally {
+            openManager.disconnectFromServer();
+        }
+
+        final Path committedTempDir = Files.createTempDirectory(tempDir, "lookup-committed-");
+        final ControlledAttachmentClient committedClient =
+                new ControlledAttachmentClient(committedTempDir);
+        final Object committedState = newControlledDownloadState(committedClient, "req-committed",
+                "committed.bin");
+        @SuppressWarnings("unchecked")
+        final CompletableFuture<Path> committedDownload =
+                (CompletableFuture<Path>) getField(committedState, "future");
+        ((AtomicInteger) getField(committedState, "lifecycle")).set(1);
+        committedClient.setNextDownload(committedDownload);
+        final DistributedAttachmentManager committedManager =
+                new DistributedAttachmentManager("localhost", 1,
+                        clientSecurity(support.fullClient, limits));
+        setField(committedManager, "fileClient", committedClient);
+        try {
+            final Future<Path> lookup = committedManager.getAttachment("committed.bin");
+            assertTrue(committedClient.downloadCalled.await(5, TimeUnit.SECONDS));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> lookupHasDownload(lookup));
+            assertFalse(lookup.cancel(true),
+                    "public cancellation must be rejected once the download commit won");
+            assertFalse(lookup.isCancelled());
+            committedDownload.complete(resultFile);
+            assertEquals(resultFile, lookup.get(5, TimeUnit.SECONDS),
+                    "caller must receive the committed move outcome after cancellation is rejected");
+        } finally {
+            committedManager.disconnectFromServer();
+        }
+    }
+
+    private static final class ControlledAttachmentClient extends AttachmentTransferClient {
+        private final AtomicReference<CompletableFuture<Path>> nextDownload = new AtomicReference<>();
+        private final CountDownLatch downloadCalled = new CountDownLatch(1);
+
+        private ControlledAttachmentClient(final Path tempDirectory) {
+            super(tempDirectory);
+        }
+
+        @Override
+        CompletableFuture<Path> download(final String name) {
+            downloadCalled.countDown();
+            return nextDownload.get();
+        }
+
+        private void setNextDownload(final CompletableFuture<Path> future) {
+            nextDownload.set(future);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object newControlledDownloadState(final AttachmentTransferClient client,
+                                                     final String requestId, final String name)
+            throws Exception {
+        final Class<?> futureType = Class.forName(AttachmentTransferClient.class.getName()
+                + "$DownloadFuture");
+        final Constructor<?> futureCtor = futureType.getDeclaredConstructor(
+                AttachmentTransferClient.class);
+        futureCtor.setAccessible(true);
+        final CompletableFuture<Path> future =
+                (CompletableFuture<Path>) futureCtor.newInstance(client);
+        final Class<?> stateType = Class.forName(AttachmentTransferClient.class.getName()
+                + "$DownloadState");
+        final Constructor<?> stateCtor = stateType.getDeclaredConstructor(
+                String.class, String.class, CompletableFuture.class);
+        stateCtor.setAccessible(true);
+        final Object state = stateCtor.newInstance(requestId, name, future);
+        setField(future, "state", state);
+        return state;
+    }
+
+    private static boolean lookupHasDownload(final Future<Path> lookup) throws Exception {
+        final Field lockField = lookup.getClass().getDeclaredField("lock");
+        lockField.setAccessible(true);
+        final Object lock = lockField.get(lookup);
+        final Field downloadField = lookup.getClass().getDeclaredField("download");
+        downloadField.setAccessible(true);
+        synchronized (lock) {
+            return downloadField.get(lookup) != null;
+        }
+    }
+
+    private static void setField(final Object target, final String name, final Object value) throws Exception {
+        final Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+
+    private static Object getField(final Object target, final String name) throws Exception {
+        final Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
     }
 }

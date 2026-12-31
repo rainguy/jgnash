@@ -226,6 +226,7 @@ public class DistributedLockManager implements LockManager {
                 return false;
             }
             try {
+                beforeConnectTransport(newConnection);
                 if (!newConnection.connect()) {
                     newConnection.close();
                     synchronized (connectLock) {
@@ -285,6 +286,14 @@ public class DistributedLockManager implements LockManager {
                 }
             }
         }
+    }
+
+    /**
+     * Test seam invoked after the pending generation is registered and before the secure
+     * transport starts.
+     */
+    void beforeConnectTransport(final RemoteClientConnection connection) {
+        // no-op in production
     }
 
     private void retireGeneration(final ConnectionGeneration generation, final String cause) {

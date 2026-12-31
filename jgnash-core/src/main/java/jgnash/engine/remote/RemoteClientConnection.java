@@ -76,9 +76,13 @@ public final class RemoteClientConnection {
             final CloseResources stale;
             final long attempt;
             synchronized (stateLock) {
+                if (closed) {
+                    // close() permanently retires this connection instance; a generation
+                    // retired before its transport starts must never open a new transport.
+                    return false;
+                }
                 session = null;
                 stale = takeResourcesLocked();
-                closed = false;
                 attempt = ++attemptCounter;
             }
             closeResourcesSync(stale);

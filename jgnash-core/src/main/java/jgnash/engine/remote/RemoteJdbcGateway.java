@@ -86,6 +86,8 @@ public final class RemoteJdbcGateway {
     private final RemoteDatabaseAttemptThrottle throttle;
     private final ChannelGroup channels = new DefaultChannelGroup("jdbc-gateway", GlobalEventExecutor.INSTANCE);
     private final Object identityFenceLock = new Object();
+    private final Object lifecycleLock = new Object();
+    private final Object fenceExecutorLock = new Object();
     private final Map<String, Set<GatewayRelayHandler>> activeRelays = new HashMap<>();
     private final Map<String, FenceState> identityFences = new HashMap<>();
     private final BackendSessionBarrier backendSessionBarrier;
@@ -143,15 +145,19 @@ public final class RemoteJdbcGateway {
         this.backendSessionBarrier = backendSessionBarrier;
     }
 
-    public synchronized void start() throws RemoteSecurityException {
+    public void start() throws RemoteSecurityException {
         if (security.role() != RemoteSecurityConfig.Role.SERVER) {
             throw new RemoteSecurityException("JDBC gateway requires a server security context");
         }
-        stopped = false;
-        bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup();
+        final EventLoopGroup newBoss = new NioEventLoopGroup(1);
+        final EventLoopGroup newWorkers = new NioEventLoopGroup();
+        synchronized (lifecycleLock) {
+            stopped = false;
+            bossGroup = newBoss;
+            workerGroup = newWorkers;
+        }
         final ServerBootstrap bootstrap = new ServerBootstrap();
-        bootstrap.group(bossGroup, workerGroup)
+        bootstrap.group(newBoss, newWorkers)
                 .channel(NioServerSocketChannel.class)
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
@@ -164,7 +170,7 @@ public final class RemoteJdbcGateway {
                         final SslHandler sslHandler = new SslHandler(security.newServerEngine());
                         sslHandler.setHandshakeTimeoutMillis(limits.handshakeTimeoutMillis());
                         socketChannel.pipeline().addLast("ssl", sslHandler);
-                        final GatewayRelayHandler relayHandler = new GatewayRelayHandler(guard);
+                        final GatewayRelayHandler relayHandler = new GatewayRelayHandler(guard, newWorkers);
                         socketChannel.pipeline().addLast("relay", relayHandler);
                         sslHandler.handshakeFuture().addListener(future -> {
                             if (future.isSuccess()) {
@@ -184,7 +190,19 @@ public final class RemoteJdbcGateway {
                 stop();
                 throw new RemoteSecurityException("Unable to bind secure JDBC gateway", cause);
             }
-            serverChannel = future.channel();
+            final Channel boundChannel = future.channel();
+            final boolean kept;
+            synchronized (lifecycleLock) {
+                kept = !stopped && bossGroup == newBoss && workerGroup == newWorkers;
+                if (kept) {
+                    serverChannel = boundChannel;
+                }
+            }
+            if (!kept) {
+                boundChannel.close().syncUninterruptibly();
+                stop();
+                throw new RemoteSecurityException("JDBC gateway stopped during startup");
+            }
             logger.info("Secure JDBC gateway started on port: " + listenPort);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -307,15 +325,17 @@ public final class RemoteJdbcGateway {
         }
     }
 
-    private synchronized ScheduledExecutorService fenceExecutor() {
-        if (stopped) {
-            throw new RejectedExecutionException("JDBC gateway is stopped");
+    private ScheduledExecutorService fenceExecutor() {
+        synchronized (fenceExecutorLock) {
+            if (stopped) {
+                throw new RejectedExecutionException("JDBC gateway is stopped");
+            }
+            if (fenceExecutor == null || fenceExecutor.isShutdown()) {
+                fenceExecutor = Executors.newScheduledThreadPool(2,
+                        new DefaultDaemonThreadFactory("jGnash JDBC Gateway Fence"));
+            }
+            return fenceExecutor;
         }
-        if (fenceExecutor == null || fenceExecutor.isShutdown()) {
-            fenceExecutor = Executors.newScheduledThreadPool(2,
-                    new DefaultDaemonThreadFactory("jGnash JDBC Gateway Fence"));
-        }
-        return fenceExecutor;
     }
 
     private void scheduleFence(final FenceState state, final long timeoutMillis) {
@@ -498,10 +518,12 @@ public final class RemoteJdbcGateway {
     private boolean registerRelay(final String fingerprint, final GatewayRelayHandler relay) {
         synchronized (identityFenceLock) {
             if (stopped || identityFences.containsKey(fingerprint)
-                    || pendingRelayTerminations.get() >= MAX_PENDING_FENCE_TERMINATIONS) {
+                    || !reservePendingTermination()) {
                 return false;
             }
             activeRelays.computeIfAbsent(fingerprint, ignored -> new HashSet<>()).add(relay);
+            relay.teardownReserved = true;
+            relay.teardownReservationEpoch = fenceEpoch.get();
             relay.registered = true;
             return true;
         }
@@ -534,25 +556,36 @@ public final class RemoteJdbcGateway {
         }
     }
 
-    public synchronized void stop() {
-        stopped = true;
+    public void stop() {
+        final Channel server;
+        final EventLoopGroup boss;
+        final EventLoopGroup workers;
+        synchronized (lifecycleLock) {
+            stopped = true;
+            server = serverChannel;
+            serverChannel = null;
+            boss = bossGroup;
+            bossGroup = null;
+            workers = workerGroup;
+            workerGroup = null;
+        }
+        if (server != null) {
+            server.close().syncUninterruptibly();
+        }
         if (channels != null) {
             channels.close().syncUninterruptibly();
         }
-        if (serverChannel != null) {
-            serverChannel.close().syncUninterruptibly();
-            serverChannel = null;
+        if (boss != null) {
+            boss.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
         }
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
-            bossGroup = null;
+        if (workers != null) {
+            workers.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
         }
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
-            workerGroup = null;
+        final ScheduledExecutorService executor;
+        synchronized (fenceExecutorLock) {
+            executor = fenceExecutor;
+            fenceExecutor = null;
         }
-        final ScheduledExecutorService executor = fenceExecutor;
-        fenceExecutor = null;
         if (executor != null) {
             executor.shutdownNow();
         }
@@ -574,6 +607,7 @@ public final class RemoteJdbcGateway {
     private final class GatewayRelayHandler extends ChannelInboundHandlerAdapter {
 
         private final RemotePreTlsGuard guard;
+        private final EventLoopGroup relayWorkerGroup;
         private final Object lock = new Object();
         private final Deque<ByteBuf> pending = new ArrayDeque<>();
         private final AtomicLong frontendToBackendBytes = new AtomicLong();
@@ -587,12 +621,15 @@ public final class RemoteJdbcGateway {
         private RemoteDatabaseAttemptThrottle.Permit permit;
         private volatile String identityFingerprint;
         private volatile boolean registered;
+        private boolean teardownReserved;
+        private long teardownReservationEpoch;
         private volatile int backendLocalPort = -1;
         private final AtomicBoolean terminationScheduled = new AtomicBoolean();
         private final CompletableFuture<Void> terminated = new CompletableFuture<>();
 
-        private GatewayRelayHandler(final RemotePreTlsGuard guard) {
+        private GatewayRelayHandler(final RemotePreTlsGuard guard, final EventLoopGroup relayWorkerGroup) {
             this.guard = guard;
+            this.relayWorkerGroup = relayWorkerGroup;
         }
 
         @Override
@@ -682,7 +719,7 @@ public final class RemoteJdbcGateway {
 
         private void connectBackend() {
             final Bootstrap bootstrap = new Bootstrap();
-            bootstrap.group(workerGroup)
+            bootstrap.group(relayWorkerGroup)
                     .channel(NioSocketChannel.class)
                     .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, security.limits().handshakeTimeoutMillis())
                     .option(ChannelOption.TCP_NODELAY, true)
@@ -888,12 +925,17 @@ public final class RemoteJdbcGateway {
             long reservationEpoch = 0L;
             synchronized (identityFenceLock) {
                 stoppedNow = stopped;
-                if (!stoppedNow) {
-                    if (reservePendingTermination()) {
-                        reservationEpoch = fenceEpoch.get();
-                    } else {
-                        capacityExhausted = true;
-                    }
+                if (stoppedNow) {
+                    teardownReserved = false;
+                } else if (teardownReserved) {
+                    // Admission already reserved this relay's teardown slot; ordinary close
+                    // pressure from other relays cannot revoke it.
+                    teardownReserved = false;
+                    reservationEpoch = teardownReservationEpoch;
+                } else if (reservePendingTermination()) {
+                    reservationEpoch = fenceEpoch.get();
+                } else {
+                    capacityExhausted = true;
                 }
             }
             if (stoppedNow) {

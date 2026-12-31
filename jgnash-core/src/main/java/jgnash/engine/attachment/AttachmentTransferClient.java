@@ -54,7 +54,7 @@ import jgnash.util.DefaultDaemonThreadFactory;
 /**
  * Secure client for attachment upload, download, and deletion.
  */
-final class AttachmentTransferClient {
+class AttachmentTransferClient {
 
     private static final Logger logger = Logger.getLogger(AttachmentTransferClient.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -244,7 +244,7 @@ final class AttachmentTransferClient {
     }
 
     CompletableFuture<Path> download(final String name) {
-        final CompletableFuture<Path> future = new CompletableFuture<>();
+        final DownloadFuture future = new DownloadFuture();
         final RemoteClientConnection current = connection;
         if (current == null || !current.isConnected()) {
             future.completeExceptionally(new IOException("Remote attachment connection is not open"));
@@ -258,12 +258,8 @@ final class AttachmentTransferClient {
         }
         final String requestId = nextRequestId();
         final DownloadState state = new DownloadState(requestId, name, future);
+        future.state = state;
         downloads.put(requestId, state);
-        future.whenComplete((ignored, error) -> {
-            if (future.isCancelled()) {
-                failDownload(state, new IOException("Attachment download cancelled"));
-            }
-        });
         state.deadline = scheduler.schedule(() -> failDownload(state, new IOException("Attachment download timeout")),
                 limits.attachmentTransferTimeoutMillis(), TimeUnit.MILLISECONDS);
         try {
@@ -505,17 +501,38 @@ final class AttachmentTransferClient {
         }
     }
 
-    private void failDownload(final DownloadState state, final IOException error) {
+    private boolean cancelOpenDownload(final DownloadState state) {
         if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_CANCELLED)) {
-            return;
+            return false;
         }
         downloads.remove(state.requestId, state);
         final ScheduledFuture<?> deadline = state.deadline;
         if (deadline != null) {
             deadline.cancel(false);
         }
-        state.future.completeExceptionally(error);
         scheduleDownloadRelease(state);
+        return true;
+    }
+
+    private void failDownload(final DownloadState state, final IOException error) {
+        if (!cancelOpenDownload(state)) {
+            return;
+        }
+        state.future.completeExceptionally(error);
+    }
+
+    private final class DownloadFuture extends CompletableFuture<Path> {
+        private DownloadState state;
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            final DownloadState current = state;
+            if (current != null && !cancelOpenDownload(current)) {
+                // Commit won or the download already settled; report the real move outcome.
+                return false;
+            }
+            return super.cancel(mayInterruptIfRunning);
+        }
     }
 
     private void finishCancelled(final DownloadState state, final IOException error) {
@@ -664,7 +681,7 @@ final class AttachmentTransferClient {
     private static final class DownloadState {
         private final String requestId;
         private final String name;
-        private final CompletableFuture<Path> future;
+        private CompletableFuture<Path> future;
         private Path tempPath;
         private FileChannel channel;
         private long expectedSize = -1;

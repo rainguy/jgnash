@@ -13,10 +13,13 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.EnumSet;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jgnash.engine.remote.RemoteLimits;
@@ -147,46 +150,103 @@ public class DistributedAttachmentManager implements AttachmentManager {
 
     @Override
     public Future<Path> getAttachment(final String attachment) {
-        return executorService.submit(() -> {
-            if (fileClient == null || tempAttachmentPath == null) {
+        final LookupFuture future = new LookupFuture();
+        try {
+            executorService.execute(() -> runLookup(attachment, future));
+        } catch (final RejectedExecutionException e) {
+            future.completeExceptionally(e);
+        }
+        return future;
+    }
+
+    private void runLookup(final String attachment, final LookupFuture future) {
+        if (future.isCancelled()) {
+            return;
+        }
+        final Path result = lookupAttachment(attachment, future);
+        completeLookup(future, result);
+    }
+
+    private void completeLookup(final LookupFuture future, final Path result) {
+        synchronized (future.lock) {
+            if (future.cancelBeforeDownload || future.isCancelled() || future.isDone()) {
+                return;
+            }
+            future.complete(result);
+        }
+    }
+
+    private Path lookupAttachment(final String attachment, final LookupFuture future) {
+        if (fileClient == null || tempAttachmentPath == null) {
+            return null;
+        }
+        final String name;
+        try {
+            name = Path.of(attachment).getFileName().toString();
+            AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
+        } catch (final IOException | RuntimeException e) {
+            return null;
+        }
+        if (!name.equals(attachment)) {
+            return null;
+        }
+        final Path cached = tempAttachmentPath.resolve(name).normalize();
+        if (!cached.getParent().equals(tempAttachmentPath)) {
+            return null;
+        }
+        if (Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(cached)) {
+            return cached;
+        }
+        final CompletableFuture<Path> download;
+        synchronized (future.lock) {
+            if (future.cancelBeforeDownload || future.isCancelled() || future.isDone()) {
                 return null;
             }
-            final String name;
-            try {
-                name = Path.of(attachment).getFileName().toString();
-                AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
-            } catch (final IOException | RuntimeException e) {
-                return null;
+            download = fileClient.download(name);
+            future.download = download;
+        }
+        try {
+            // Cancellation of this lookup delegates to the download lifecycle; once the commit
+            // boundary has been won cancellation is rejected and the move outcome is returned.
+            final Path downloaded = download.get();
+            if (downloaded != null && Files.isRegularFile(downloaded, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isSymbolicLink(downloaded)) {
+                return downloaded;
             }
-            if (!name.equals(attachment)) {
-                return null;
-            }
-            final Path cached = tempAttachmentPath.resolve(name).normalize();
-            if (!cached.getParent().equals(tempAttachmentPath)) {
-                return null;
-            }
-            if (Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(cached)) {
-                return cached;
-            }
-            try {
-                // The client transfer deadline fails an OPEN download promptly and independently
-                // of the state monitor. Once the commit boundary has been won the future reports
-                // the atomic move outcome, so a committed download is never reported as failed by
-                // a shorter lookup timeout while its cache file later publishes.
-                final Path downloaded = fileClient.download(name).get();
-                if (downloaded != null && Files.isRegularFile(downloaded, LinkOption.NOFOLLOW_LINKS)
-                        && !Files.isSymbolicLink(downloaded)) {
-                    return downloaded;
+            return null;
+        } catch (final CancellationException e) {
+            return null;
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (final ExecutionException e) {
+            logger.log(Level.FINE, "Attachment download failed: " + e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private final class LookupFuture extends CompletableFuture<Path> {
+        private final Object lock = new Object();
+        private CompletableFuture<Path> download;
+        private boolean cancelBeforeDownload;
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            synchronized (lock) {
+                if (isDone()) {
+                    return false;
                 }
-                return null;
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return null;
-            } catch (final ExecutionException e) {
-                logger.log(Level.FINE, "Attachment download failed: " + e.getClass().getSimpleName());
-                return null;
+                final CompletableFuture<Path> current = download;
+                if (current == null) {
+                    cancelBeforeDownload = true;
+                    return super.cancel(mayInterruptIfRunning);
+                }
+                if (!current.cancel(mayInterruptIfRunning)) {
+                    return false;
+                }
+                return super.cancel(mayInterruptIfRunning);
             }
-        });
+        }
     }
 
     public boolean connectToServer() {

@@ -17,6 +17,7 @@
  */
 package jgnash.engine.xstream;
 
+import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,7 +44,7 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
 
     final AbstractXStreamContainer container;
 
-    private static final ReentrantLock commitLock = new ReentrantLock();
+    static final ReentrantLock commitLock = new ReentrantLock();
 
     private static final int MAX_COMMIT_COUNT = 250;
 
@@ -81,8 +82,35 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
         commitLock.lock();
 
         try {
+            if (container.isClosed()) {
+                // A delayed writer must neither rewrite a container after close released it nor
+                // clear the pending autosave count shared with a reopened ledger.
+                return;
+            }
             commitCount.set(0);
             container.commit();
+        } finally {
+            commitLock.unlock();
+        }
+    }
+
+    final void commitAndResetDurably() throws IOException {
+        commitLock.lock();
+
+        try {
+            container.ensureOpen();
+            commitCount.set(0);
+            container.commitDurably();
+        } finally {
+            commitLock.unlock();
+        }
+    }
+
+    final void commitDurably() throws IOException {
+        commitLock.lock();
+
+        try {
+            container.commitDurably();
         } finally {
             commitLock.unlock();
         }

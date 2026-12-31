@@ -15,28 +15,14 @@
  *  You should have received a copy of the GNU General Public License
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-package jgnash.engine.message;
-
-import com.thoughtworks.xstream.XStream;
-import com.thoughtworks.xstream.converters.reflection.PureJavaReflectionProvider;
-import com.thoughtworks.xstream.io.xml.StaxDriver;
-
-import jgnash.engine.xstream.XStreamJVM9;
+package jgnash.engine.remote;
 
 /**
- * Utility class to generate an XStream instance.
- *
- * @author Craig Cavanaugh
+ * External remote service channels.
  */
-class XStreamFactory {
-    private XStreamFactory() {}
-
-    static XStream getInstance() {
-    	
-        final XStream xstream = new XStreamJVM9(new PureJavaReflectionProvider(), new StaxDriver());
-        xstream.alias("Message", Message.class);
-        xstream.alias("MessageProperty", MessageProperty.class);
-
-        return xstream;
-    }
+public enum RemoteChannel {
+    BUS,
+    LOCK,
+    ATTACHMENT,
+    DATA
 }

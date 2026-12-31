@@ -44,9 +44,14 @@ These are best-effort targets for a volunteer-maintained project, not a service-
 - Releases should include checksums and clear upgrade/recovery instructions.
 - A coordinated advisory should describe impact, affected versions, fixed versions, mitigations, and acknowledgements.
 
-## Current remote-mode warning
+## Current remote-mode posture
 
-The legacy remote multi-user implementation must not be exposed directly to the public internet. Its database, message, lock, and attachment channels do not yet share a completed, reviewed authenticated-transport design. Use network-level protection and strict firewalling, or avoid remote mode, until the security modernization work is complete.
+The modernization line's 3.7.7 candidate implements secure remote multi-user mode described in [`docs/security/remote-mode.md`](docs/security/remote-mode.md) and [ADR 0009](docs/adr/0009-secure-remote-mode.md), pending review, hosted validation, merge, and release verification. All remote channels require TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy, with fail-closed configuration and no plaintext or downgrade fallback. Published releases before 3.7.7 do not include this implementation.
+
+- Grant the `DATA` capability only to fully trusted clients: it permits database SQL/DDL under the server process identity. Run servers under a dedicated low-privilege OS account.
+- Run remote clients only on trusted single-user hosts or isolate them: the local loopback JDBC tunnel does not enforce OS user identity.
+- Legacy releases (3.7.6 and earlier) still contain the old password-derived transport and plaintext database paths. Do not expose them directly to untrusted networks; use independent network protection and strict firewalling or avoid remote mode.
+- Report suspected remote-mode vulnerabilities through the private routes above rather than a public issue.
 
 ## Security-sensitive development rules
 

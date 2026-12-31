@@ -17,7 +17,9 @@
  */
 package jgnash.engine.dao;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import jgnash.engine.Transaction;
@@ -48,5 +50,32 @@ public interface TransactionDAO extends DAO {
      * @return List of transactions
      */
     List<Transaction> getTransactionsWithAttachments();
+
+    /**
+     * Returns transactions with stored attachment references, propagating storage failures
+     * instead of treating them as an empty result. Used by recoverable attachment migration.
+     *
+     * @return List of transactions with attachments
+     * @throws IOException if the stored references cannot be read
+     */
+    List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException;
+
+    /**
+     * Commits attachment reference replacements as one batch with a known outcome. Either all
+     * references are updated or the batch fails without a partial commit.
+     *
+     * @param attachments transaction UUID to replacement attachment file name
+     * @throws IOException if any reference is missing or the batch cannot be committed
+     */
+    void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException;
+
+    /**
+     * Blocks until previously committed attachment reference updates are durable in the
+     * backing store's on-disk representation. Used as the migration commit barrier before
+     * deleting the recovery journal.
+     *
+     * @throws IOException if database durability cannot be confirmed
+     */
+    void confirmAttachmentReferencesDurable() throws IOException;
 
 }

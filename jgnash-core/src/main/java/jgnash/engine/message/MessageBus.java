@@ -18,22 +18,26 @@
 package jgnash.engine.message;
 
 import java.lang.ref.WeakReference;
-import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import jgnash.engine.DataStoreType;
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.util.DefaultDaemonThreadFactory;
 
 /**
@@ -57,9 +61,15 @@ public class MessageBus {
 
     private final ConcurrentMap<MessageChannel, Set<WeakReference<MessageListener>>> map = new ConcurrentHashMap<>();
 
-    private final ExecutorService pool = Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("Message Bus Executor"));
+    private static final int MAX_PENDING_EVENTS = 256;
+    // A single FIFO dispatcher preserves listener order across local and network events. Local
+    // events are always admitted asynchronously; network-origin admission is explicitly bounded.
+    private final ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(),
+            new DefaultDaemonThreadFactory("Message Bus Executor"));
+    private final AtomicInteger pendingRemoteEvents = new AtomicInteger();
 
-    private MessageBusClient messageBusClient = null;
+    private volatile MessageBusClient messageBusClient = null;
 
     private static final Map<String, MessageBus> busMap = new HashMap<>();
 
@@ -73,16 +83,20 @@ public class MessageBus {
     }
 
     /**
-     * Set message bus to post remote messages.
+     * Set message bus to post remote messages using a secure TLS 1.3 client identity.
      *
      * @param host message server name or IP address
      * @param port message server port
-     * @param password connection password
+     * @param security configured client security context
      * @return {@code true} if connection to the remote server was successful
      */
-    public synchronized boolean setRemote(final String host, final int port, final char[] password) {
+    public synchronized boolean setRemote(final String host, final int port, final RemoteSecurityContext security) {
+        if (security == null || security.role() != jgnash.engine.remote.RemoteSecurityConfig.Role.CLIENT) {
+            logger.severe("A configured client remote security context is required for remote connections");
+            return false;
+        }
         disconnectFromServer();
-        return connectToServer(host, port, password);
+        return connectToServer(host, port, security);
     }
 
     /**
@@ -106,72 +120,83 @@ public class MessageBus {
     }
 
     public String getRemoteDataBasePath() {
-        if (messageBusClient != null) {
-            return messageBusClient.getDataBasePath();
+        final MessageBusClient client = messageBusClient;
+        if (client != null) {
+            return client.getDataBasePath();
         }
         return null;
     }
 
     public DataStoreType getRemoteDataStoreType() {
-        if (messageBusClient != null) {
-            return messageBusClient.getDataStoreType();
+        final MessageBusClient client = messageBusClient;
+        if (client != null) {
+            return client.getDataStoreType();
         }
         return null;
     }
 
     private void disconnectFromServer() {
-        if (messageBusClient != null) {
-            messageBusClient.disconnectFromServer();
+        final MessageBusClient client = messageBusClient;
+        if (client != null) {
             messageBusClient = null;
+            client.disconnectFromServer();
         }
     }
 
     /**
-     * Issues a shutdown request to a remote server.
+     * Issues an authenticated shutdown request to a remote server.
      *
      * @param remoteHost message server name or IP address
      * @param remotePort message server port
-     * @param password connection password   
+     * @param security configured client security context with an identity authorized for SHUTDOWN
+     * @return {@code true} if the server accepted and acknowledged the shutdown request
      */
-    public void shutDownRemoteServer(final String remoteHost, final int remotePort, final char[] password) {
+    public boolean shutDownRemoteServer(final String remoteHost, final int remotePort,
+                                        final RemoteSecurityContext security) {
         if (remoteHost == null || remotePort <= 0) {
             throw new IllegalArgumentException();
         }
+        if (security == null || security.role() != jgnash.engine.remote.RemoteSecurityConfig.Role.CLIENT) {
+            logger.severe("A configured client remote security context is required to shut down a remote server");
+            return false;
+        }
 
-        MessageBusClient client = new MessageBusClient(remoteHost, remotePort, busName);
+        final MessageBusClient client = new MessageBusClient(remoteHost, remotePort, busName, security);
 
-        if (client.connectToServer(password)) {
-            client.sendRemoteShutdownRequest();
+        try {
+            if (client.connectToServer()) {
+                final boolean result = client.requestShutdown(MAX_LATENCY);
+                if (!result) {
+                    logger.warning("Remote shutdown request was not accepted by the server");
+                }
+                return result;
+            }
+            return false;
+        } finally {
+            client.disconnectFromServer();
         }
     }
 
-    private boolean connectToServer(final String remoteHost, final int remotePort, final char[] password) {
+    private boolean connectToServer(final String remoteHost, final int remotePort,
+                                   final RemoteSecurityContext security) {
         if (remoteHost == null || remotePort <= 0) {
             throw new IllegalArgumentException();
         }
 
-        messageBusClient = new MessageBusClient(remoteHost, remotePort, busName);
+        final MessageBusClient client = new MessageBusClient(remoteHost, remotePort, busName, security);
 
-        boolean result = messageBusClient.connectToServer(password);
-
-        if (result) {
-            final LocalDateTime start = LocalDateTime.now();
-
-            // wait for the server response to the remote database path for a max delay before timing out
-            // this is the handshake that a good connection was made
-            while (getRemoteDataBasePath() == null || getRemoteDataStoreType() == null) {
-                if (ChronoUnit.MILLIS.between(start, LocalDateTime.now()) > MAX_LATENCY) {
-                    disconnectFromServer();
-                    logger.warning("Did not receive a valid response from the server");
-                    result = false;
-                    break;
-                }
+        if (client.connectToServer()) {
+            final boolean metadata = client.awaitMetadata(MAX_LATENCY);
+            if (metadata) {
+                messageBusClient = client;
+                return true;
             }
-        } else {
-            messageBusClient = null; //make sure bad client connections are dumped
+            client.disconnectFromServer();
+            logger.warning("Did not receive a valid response from the server");
+            return false;
         }
-
-        return result;
+        client.disconnectFromServer();
+        return false;
     }
 
     public void registerListener(final MessageListener listener, final MessageChannel... channels) {
@@ -248,8 +273,37 @@ public class MessageBus {
      * @return {@code Future} indicating when all listeners have processed the event
      */
     public Future<Void> fireEvent(final Message message) {
+        final Runnable dispatch = createDispatchTask(message);
+        return pool.submit(Executors.callable(dispatch, null));
+    }
 
-        return pool.submit(() -> {
+    /**
+     * Submits a network-origin event to the bounded listener handoff queue without blocking.
+     * The event is dispatched asynchronously on the same single FIFO dispatcher as local events.
+     *
+     * @param message remote message to dispatch
+     * @return {@code true} when queued; {@code false} when the bounded handoff queue is saturated
+     */
+    boolean fireRemoteEvent(final Message message) {
+        if (pendingRemoteEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
+            pendingRemoteEvents.decrementAndGet();
+            return false;
+        }
+        final Runnable dispatch = createDispatchTask(message);
+        try {
+            pool.execute(() -> {
+                pendingRemoteEvents.decrementAndGet();
+                dispatch.run();
+            });
+            return true;
+        } catch (final RejectedExecutionException e) {
+            pendingRemoteEvents.decrementAndGet();
+            return false;
+        }
+    }
+
+    private Runnable createDispatchTask(final Message message) {
+        return () -> {
             final Set<WeakReference<MessageListener>> staleListener = new HashSet<>();
 
             // Look for and post to local listeners
@@ -276,11 +330,11 @@ public class MessageBus {
              * Do not re-post a remote message otherwise it will just loop through the
              * remote message system
              * */
-            if (!message.isRemote() && messageBusClient != null && message.getChannel() != MessageChannel.SYSTEM) {
-                messageBusClient.sendRemoteMessage(message);
+            final MessageBusClient client = messageBusClient;
+            if (!message.isRemote() && client != null && message.getChannel() != MessageChannel.SYSTEM) {
+                client.sendRemoteMessage(message);
             }
-
-            return null;
-        });
+        };
     }
+
 }

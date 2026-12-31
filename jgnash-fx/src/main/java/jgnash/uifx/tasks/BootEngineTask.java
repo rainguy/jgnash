@@ -7,6 +7,7 @@ import java.util.logging.Logger;
 
 import javafx.concurrent.Task;
 
+import jgnash.engine.EngineException;
 import jgnash.engine.EngineFactory;
 import jgnash.resource.util.ResourceUtils;
 import jgnash.uifx.StaticUIMethods;
@@ -39,17 +40,23 @@ public class BootEngineTask extends Task<String> {
         this.port = port;
     }
 
-    public static void openLast() {
-        final BootEngineTask bootTask;
+    record BootTarget(boolean remote, String localFile, String serverName, int port) {
+    }
 
-        // must be a remote connection without use of a password
+    static BootTarget rememberedBootTarget() {
+        // A remembered passwordless remote session must remain a remote session even when its
+        // client security configuration is missing; never fall back to a local ledger silently.
         if (EngineFactory.getLastRemote() && !EngineFactory.usedPassword()) {
-            bootTask = new BootEngineTask(null, EngineFactory.EMPTY_PASSWORD, true,
-                    EngineFactory.getLastHost(), EngineFactory.getLastPort());
-        } else {
-            bootTask = new BootEngineTask(EngineFactory.getLastDatabase(), EngineFactory.EMPTY_PASSWORD, false,
-                    null, 0);
+            return new BootTarget(true, null, EngineFactory.getLastHost(), EngineFactory.getLastPort());
         }
+        return new BootTarget(false, EngineFactory.getLastDatabase(), null, 0);
+    }
+
+    public static void openLast() {
+        final BootTarget target = rememberedBootTarget();
+        final BootEngineTask bootTask = target.remote()
+                ? new BootEngineTask(null, EngineFactory.EMPTY_PASSWORD, true, target.serverName(), target.port())
+                : new BootEngineTask(target.localFile(), EngineFactory.EMPTY_PASSWORD, false, null, 0);
 
         new Thread(bootTask).start();
 
@@ -84,6 +91,9 @@ public class BootEngineTask extends Task<String> {
         if (remote) {
             try {
                 EngineFactory.bootClientEngine(serverName, port, password, EngineFactory.DEFAULT);
+                if (EngineFactory.getEngine(EngineFactory.DEFAULT) == null) {
+                    throw new EngineException("Unable to establish a secure connection to the remote server");
+                }
             } catch (final Exception exception) {
                 JavaFXUtils.runLater(() -> StaticUIMethods.displayException(exception));
             }

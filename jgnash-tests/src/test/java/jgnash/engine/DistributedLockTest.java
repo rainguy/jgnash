@@ -17,8 +17,15 @@
  */
 package jgnash.engine;
 
+import java.nio.file.Path;
+
 import jgnash.engine.concurrent.DistributedLockManager;
 import jgnash.engine.concurrent.DistributedLockServer;
+import jgnash.engine.remote.RemoteLimits;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityTestSupport;
+
+import org.junit.jupiter.api.io.TempDir;
 
 import io.netty.util.ResourceLeakDetector;
 import jgnash.util.LogUtil;
@@ -47,7 +54,11 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 public class DistributedLockTest {
 
-    static final int PORT = 5002;
+    static int port;
+
+    private static RemoteSecurityTestSupport support;
+    private static RemoteSecurityContext serverSecurity;
+    private static RemoteSecurityContext clientSecurity;
 
     DistributedLockServer server;
 
@@ -57,21 +68,29 @@ public class DistributedLockTest {
 
     private final Random random = new Random();
 
+    @TempDir
+    static Path tempDir;
+
     @BeforeAll
-    static void beforeAll() {
+    static void beforeAll() throws Exception {
         ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
 
         LogUtil.configureLogging();
+
+        support = RemoteSecurityTestSupport.create(tempDir.resolve("security"));
+        final RemoteLimits limits = RemoteLimits.defaults();
+        serverSecurity = RemoteSecurityContext.server(support.serverConfig(limits, support.lockPolicy()));
+        clientSecurity = RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
+        port = RemoteSecurityTestSupport.freePort();
     }
 
     @BeforeEach
     public void setUp() {
+        server = new DistributedLockServer(port, serverSecurity);
+        assertTrue(server.startServer());
 
-        server = new DistributedLockServer(PORT);
-        assertTrue(server.startServer(EngineFactory.EMPTY_PASSWORD));
-
-        manager = new DistributedLockManager(EngineFactory.LOCALHOST, PORT);
-        manager.connectToServer(EngineFactory.EMPTY_PASSWORD);
+        manager = new DistributedLockManager(EngineFactory.LOCALHOST, port, clientSecurity);
+        assertTrue(manager.connectToServer());
     }
 
     @AfterEach

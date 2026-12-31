@@ -18,6 +18,9 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Release 3.7.7
+* 12/30/2026 Replaced legacy remote multi-user transport with secure remote mode: TLS 1.3 mutual authentication and strict certificate validation on the database gateway, message bus, distributed locks, and attachment transfer; explicit fingerprint authorization policy with per-operation capabilities; fail-closed server and client configuration; connection limits, handshake and heartbeat timeouts, frame and attachment bounds, failed-authentication backoff, and database attempt throttling; versioned strict protocol envelopes rejecting replay, downgrade, wrong direction, and malformed or truncated frames; loopback-only internal database backend with a TLS JDBC gateway and loopback client tunnel; path-safe atomic attachment store; and authenticated remote shutdown (SEC-04).
+
 == Release 3.7.6
 * 12/30/2026 Added unsigned platform-specific `jpackage` application images for Linux x64, Windows x64, and macOS Apple Silicon with bundled Java 21 runtime, JavaFX native modules, application JARs, the mt940 plugin, license, and documentation (PKG-01).
 * 12/27/2026 Retired Intel macOS support. The packaged-runtime preview targets Linux x64, Windows x64, and macOS Apple Silicon.

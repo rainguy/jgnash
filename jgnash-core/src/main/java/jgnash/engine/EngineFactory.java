@@ -43,6 +43,8 @@ import jgnash.engine.message.ChannelEvent;
 import jgnash.engine.message.Message;
 import jgnash.engine.message.MessageBus;
 import jgnash.engine.message.MessageChannel;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.engine.xstream.BinaryXStreamDataStore;
 import jgnash.engine.xstream.XMLDataStore;
 import jgnash.resource.util.OS;
@@ -301,6 +303,15 @@ public class EngineFactory {
 
     public static synchronized Engine bootClientEngine(final String host, final int port, final char[] password,
                                                        final String engineName) {
+        return bootClientEngine(host, port, password, engineName, requireApplicationClientSecurity());
+    }
+
+    public static synchronized Engine bootClientEngine(final String host, final int port, final char[] password,
+                                                       final String engineName,
+                                                       final RemoteSecurityContext security) {
+        if (security == null || security.role() != jgnash.engine.remote.RemoteSecurityConfig.Role.CLIENT) {
+            throw new EngineException("A configured client remote security context is required for remote connections");
+        }
 
         if (engineMap.get(engineName) != null) {
             throw new EngineException("A stale engine was found in the map");
@@ -312,46 +323,62 @@ public class EngineFactory {
 
         // start the client message bus
         if (MessageBus.getInstance(engineName).setRemote(host, port + JpaNetworkServer.MESSAGE_SERVER_INCREMENT,
-                password)) {
+                security)) {
 
-            pref.putInt(LAST_PORT, port);
-            pref.put(LAST_HOST, host);
-            pref.putBoolean(LAST_REMOTE, true);
+            try {
+                pref.putInt(LAST_PORT, port);
+                pref.put(LAST_HOST, host);
+                pref.putBoolean(LAST_REMOTE, true);
 
-            final MessageBus messageBus = MessageBus.getInstance(engineName);
+                final MessageBus messageBus = MessageBus.getInstance(engineName);
 
-            // after starting the remote message bus, it should receive the path on the server
-            final String remoteDataBasePath = messageBus.getRemoteDataBasePath();
-            final DataStoreType dataStoreType = messageBus.getRemoteDataStoreType();
+                // after starting the remote message bus, it should receive the path on the server
+                final String remoteDataBasePath = messageBus.getRemoteDataBasePath();
+                final DataStoreType dataStoreType = messageBus.getRemoteDataStoreType();
 
-            if (remoteDataBasePath == null || remoteDataBasePath.isEmpty() || dataStoreType == null) {
-                throw new EngineException("Invalid connection wih the message bus");
-            }
+                if (remoteDataBasePath == null || remoteDataBasePath.isEmpty() || dataStoreType == null) {
+                    throw new EngineException("Invalid connection with the message bus");
+                }
 
-            logger.log(Level.INFO, "Remote path was {0}", remoteDataBasePath);
-            logger.log(Level.INFO, "Remote data store was {0}", dataStoreType.name());
-            logger.log(Level.INFO, "Engine name was {0}", engineName);
+                logger.log(Level.INFO, "Remote path was {0}", remoteDataBasePath);
+                logger.log(Level.INFO, "Remote data store was {0}", dataStoreType.name());
+                logger.log(Level.INFO, "Engine name was {0}", engineName);
 
-            DataStore dataStore = dataStoreType.getDataStore();
+                DataStore dataStore = dataStoreType.getDataStore();
 
-            // connect to the remote server
-            engine = dataStore.getClientEngine(host, port, password, remoteDataBasePath);
+                // connect to the remote server over the secure JDBC tunnel and authenticated channels
+                engine = dataStore.getClientEngine(host, port, password, remoteDataBasePath, security);
 
-            if (engine != null) {
-                logger.info(ResourceUtils.getString("Message.EngineStart"));
+                if (engine != null) {
+                    logger.info(ResourceUtils.getString("Message.EngineStart"));
 
-                engineMap.put(engineName, engine);
-                dataStoreMap.put(engineName, dataStore);
+                    engineMap.put(engineName, engine);
+                    dataStoreMap.put(engineName, dataStore);
 
-                // remember if the user used a password for the last session
-                pref.putBoolean(USED_PASSWORD, password.length > 0);
+                    // remember if the user used a password for the last session
+                    pref.putBoolean(USED_PASSWORD, password.length > 0);
 
-                final Message message = new Message(MessageChannel.SYSTEM, ChannelEvent.FILE_LOAD_SUCCESS, engine);
-                MessageBus.getInstance(engineName).fireEvent(message);
+                    final Message message = new Message(MessageChannel.SYSTEM, ChannelEvent.FILE_LOAD_SUCCESS, engine);
+                    MessageBus.getInstance(engineName).fireEvent(message);
+                } else {
+                    MessageBus.getInstance(engineName).setLocal();
+                }
+            } catch (final RuntimeException e) {
+                MessageBus.getInstance(engineName).setLocal();
+                throw e;
             }
         }
 
         return engine;
+    }
+
+    private static RemoteSecurityContext requireApplicationClientSecurity() {
+        try {
+            return RemoteSecurityContext.loadApplicationClientContext();
+        } catch (final RemoteSecurityException e) {
+            logger.severe(e.getMessage());
+            throw new EngineException(e.getMessage());
+        }
     }
 
     private static DataStoreType getDataStoreByType(final Path file) {

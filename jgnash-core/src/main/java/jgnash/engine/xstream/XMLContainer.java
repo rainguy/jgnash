@@ -23,8 +23,10 @@ import java.io.ObjectOutputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -132,6 +134,67 @@ class XMLContainer extends AbstractXStreamContainer {
     @Override
     void commit() {
         writeXML();
+    }
+
+    @Override
+    void commitDurably() throws IOException {
+        readWriteLock.writeLock().lock();
+        try {
+            ensureOpen();
+            final List<StoredObject> list = storableObjects();
+            final Path parent = path.toAbsolutePath().getParent();
+            if (parent == null) {
+                throw new IOException("XML durability barrier requires a parent directory");
+            }
+            releaseFileLock();
+            Path temp = null;
+            try {
+                temp = Files.createTempFile(parent, "." + path.getFileName() + ".", ".tmp");
+                try (final Writer writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                    writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+                    writer.write("<?fileFormat " + Engine.CURRENT_MAJOR_VERSION + "."
+                            + Engine.CURRENT_MINOR_VERSION + "?>\n");
+                    final XStream xstream = configureXStream(
+                            new XStreamOut(new PureJavaReflectionProvider(), new StaxDriver()));
+                    try (final ObjectOutputStream out = xstream.createObjectOutputStream(
+                            new PrettyPrintWriter(writer))) {
+                        out.writeObject(list);
+                        out.flush();
+                    }
+                }
+                forceFileDurably(temp);
+                try {
+                    Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (final AtomicMoveNotSupportedException e) {
+                    throw new IOException("Atomic XML database replacement is not supported", e);
+                }
+                temp = null;
+                try {
+                    forceParentDirectoryDurably(path);
+                } catch (final IOException | RuntimeException e) {
+                    throw new DurableCommitException("XML database was atomically published but its "
+                            + "directory durability could not be confirmed", true, e);
+                }
+            } catch (final IOException e) {
+                throw e;
+            } catch (final RuntimeException e) {
+                throw new IOException("Unable to write durable XML database", e);
+            } finally {
+                if (temp != null) {
+                    try {
+                        Files.deleteIfExists(temp);
+                    } catch (final IOException ignored) {
+                        // best effort temp cleanup
+                    }
+                }
+                if (!acquireFileLock()) { // lock the file on open
+                    Logger.getLogger(XMLContainer.class.getName()).severe("Could not acquire the file lock");
+                }
+            }
+        } finally {
+            readWriteLock.writeLock().unlock();
+        }
     }
 
     private synchronized void writeXML() {

@@ -29,6 +29,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ResourceBundle;
@@ -2652,6 +2653,50 @@ public class Engine {
 
     public Transaction getTransactionByUuid(final UUID uuid) {
         return getTransactionDAO().getTransactionByUuid(uuid);
+    }
+
+    /**
+     * Returns transactions with stored attachment references, propagating storage failures.
+     *
+     * @return transactions with attachments
+     * @throws IOException if stored references cannot be read
+     */
+    public List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException {
+        dataLock.readLock().lock();
+        try {
+            return getTransactionDAO().getTransactionsWithAttachmentsChecked();
+        } finally {
+            dataLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Commits attachment reference replacements as one batch with a known outcome.
+     *
+     * @param attachments transaction UUID to replacement attachment file name
+     * @throws IOException if the batch cannot be committed
+     */
+    public void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException {
+        dataLock.writeLock().lock();
+        try {
+            getTransactionDAO().updateTransactionAttachments(attachments);
+        } finally {
+            dataLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Confirms committed attachment reference updates are durable in the backing store.
+     *
+     * @throws IOException if database durability cannot be confirmed
+     */
+    public void confirmAttachmentReferencesDurable() throws IOException {
+        dataLock.writeLock().lock();
+        try {
+            getTransactionDAO().confirmAttachmentReferencesDurable();
+        } finally {
+            dataLock.writeLock().unlock();
+        }
     }
 
     private void postTransactionAdd(final Transaction transaction, final boolean result) {

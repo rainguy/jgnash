@@ -35,6 +35,10 @@ import jgnash.engine.Engine;
 import jgnash.engine.EngineFactory;
 import jgnash.engine.jpa.JpaNetworkServer;
 import jgnash.engine.message.MessageBus;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityConfigLoader;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.resource.util.OS;
 import jgnash.resource.util.ResourceUtils;
 import jgnash.resource.util.Version;
@@ -74,6 +78,8 @@ public class jGnashFx extends Application {
     private static int port = JpaNetworkServer.DEFAULT_PORT;
 
     private static String hostName = null;
+
+    private static RemoteSecurityConfig serverSecurityConfig = null;
 
     public static void main(final String[] args) {
 
@@ -118,19 +124,37 @@ public class jGnashFx extends Application {
             }
 
 
-            //System.getProperties().put(EncryptionManager.ENCRYPTION_FLAG, Boolean.toString(options.ssl));
-            //System.getProperties().put("ssl", Boolean.toString(options.ssl));
-
             port = options.port;
             hostName = options.hostName;
             password = options.password;
+
+            if (options.remoteSecurity != null) {
+                if (options.serverFile != null) {
+                    serverSecurityConfig = RemoteSecurityConfigLoader.loadServer(options.remoteSecurity.toPath());
+                } else {
+                    final RemoteSecurityConfig clientConfig =
+                            RemoteSecurityConfigLoader.loadClient(options.remoteSecurity.toPath());
+                    RemoteSecurityContext.setApplicationClientConfig(clientConfig);
+                }
+            }
+
+            if (options.serverFile != null && serverSecurityConfig == null) {
+                System.err.println("--server requires --remoteSecurity <file> with a complete server TLS and policy configuration");
+                System.exit(1);
+            }
 
             if (options.shutdown) {
                 if (hostName == null) {
                     hostName = EngineFactory.LOCALHOST;
                 }
-                MessageBus.getInstance().shutDownRemoteServer(hostName, port + 1, password);
-                System.exit(0);
+                boolean shutdownResult = false;
+                try {
+                    final RemoteSecurityContext security = RemoteSecurityContext.loadApplicationClientContext();
+                    shutdownResult = MessageBus.getInstance().shutDownRemoteServer(hostName, port + 1, security);
+                } catch (final RemoteSecurityException e) {
+                    System.err.println(e.getMessage());
+                }
+                System.exit(shutdownResult ? 0 : 1);
             }
 
             if (options.verbose) {
@@ -184,7 +208,7 @@ public class jGnashFx extends Application {
         try {
             if (!FileUtils.isFileLocked(serverFile.getAbsolutePath())) {
                 JpaNetworkServer networkServer = new JpaNetworkServer();
-                networkServer.startServer(serverFile.getAbsolutePath(), port, password);
+                networkServer.startServer(serverFile.getAbsolutePath(), port, password, serverSecurityConfig);
                 Arrays.fill(password, (char) 0);    // clear the password to protect against malicious code
             } else {
                 System.err.println(ResourceUtils.getString("Message.FileIsLocked"));
@@ -245,7 +269,7 @@ public class jGnashFx extends Application {
         private static final String SERVER_OPTION = "--server";
         private static final String SHUTDOWN_OPTION = "--shutdown";
         private static final String BYPASS_BOOTLOADER = "--bypassBootloader";
-        //private static final String SSL_OPTION = "--ssl";
+        private static final String REMOTE_SECURITY_OPTION = "--remoteSecurity";
 
         @CommandLine.Parameters(index = "0", arity = "0")
         private File zeroArgFile = null;
@@ -268,14 +292,14 @@ public class jGnashFx extends Application {
         @Option(names = {PORT_OPTION}, description = "Network port server is running on (default: " + JpaNetworkServer.DEFAULT_PORT + ")")
         private int port = JpaNetworkServer.DEFAULT_PORT;
 
-        //@Option(names = {SSL_OPTION}, description = "Enable SSL for network communication")
-        //private boolean ssl = false;
-
         @Option(names = {SERVER_OPTION}, paramLabel = "<File>", description = "Runs as a server using the specified file")
         private File serverFile = null;
 
-        @Option(names = {SHUTDOWN_OPTION}, description = "Issues a shutdown request to a server")
+        @Option(names = {SHUTDOWN_OPTION}, description = "Issues an authenticated shutdown request to a server")
         private boolean shutdown = false;
+
+        @Option(names = {REMOTE_SECURITY_OPTION}, paramLabel = "<File>", description = "Remote TLS security configuration file (required for --server; client configuration for remote connections)")
+        private File remoteSecurity = null;
 
         @Option(names = {UNINSTALL_OPTION_SHORT, UNINSTALL_OPTION_LONG}, description = "Remove registry settings (uninstall)")
         private boolean uninstall = false;

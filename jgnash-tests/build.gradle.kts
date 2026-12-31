@@ -16,6 +16,8 @@ dependencies {
     testImplementation(project(":jgnash-report-core"))
 
     testImplementation(libs.netty.codec)
+    testImplementation(libs.netty.handler)
+    testImplementation(libs.bouncycastle.bcpkix)
     testImplementation(libs.xstream)
 
     testImplementation(libs.commons.collections)
@@ -37,8 +39,10 @@ jgnashTestLanes {
         "jgnash.convert.importat.ofx.OfxExportText",
         "jgnash.engine.BinaryXStreamEngineTest",
         "jgnash.engine.DistributedLockTest",
-        "jgnash.engine.EncryptedDistributedLockTest",
         "jgnash.engine.FileTransferTest",
+        "jgnash.engine.attachment.AttachmentMigrationSecurityTest",
+        "jgnash.engine.attachment.AttachmentSecurityIntegrationTest",
+        "jgnash.engine.concurrent.RemoteLockSecurityIntegrationTest",
         "jgnash.engine.InvestmentHistoryExchangeTest",
         "jgnash.engine.InvestmentPerformanceTest",
         "jgnash.engine.InvestmentTransactionTest",
@@ -49,6 +53,13 @@ jgnashTestLanes {
         "jgnash.engine.XMLEngineTest",
         "jgnash.engine.net.security.IEXParserTest",
         "jgnash.engine.net.security.YahooEventParserTest",
+        "jgnash.engine.message.RemoteMessageCodecTest",
+        "jgnash.engine.message.RemoteMessageDispatchIntegrationTest",
+        "jgnash.engine.remote.RemoteBusSecurityIntegrationTest",
+        "jgnash.engine.remote.RemoteJdbcGatewaySecurityIntegrationTest",
+        "jgnash.engine.remote.RemoteProtocolEnforcementIntegrationTest",
+        "jgnash.engine.remote.RemoteSecurityConfigurationTest",
+        "jgnash.engine.remote.RemoteTransportSecurityTest",
         "jgnash.report.poi.BudgetResultsExportTest"
     )
     migrationTest("jgnash.engine.fixture.DataFormatFixtureCatalogTest")

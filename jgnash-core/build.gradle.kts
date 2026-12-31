@@ -32,6 +32,7 @@ dependencies {
     }
 
     implementation(libs.netty.codec)
+    implementation(libs.netty.handler)
 
     implementation(libs.commons.collections)
     implementation(libs.commons.csv)

@@ -39,6 +39,8 @@ import jgnash.engine.message.Message;
 import jgnash.engine.message.MessageBus;
 import jgnash.engine.message.MessageChannel;
 import jgnash.engine.message.MessageListener;
+import jgnash.engine.remote.RemoteSecurityContext;
+import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.plugin.PluginFactory;
 import jgnash.report.pdf.FontRegistry;
 import jgnash.uifx.StaticUIMethods;
@@ -537,9 +539,19 @@ public class MenuBarController implements MessageListener {
         pair.getStage().showAndWait();
 
         if (controller.getResult()) {
-            // Message buss is on port + 1
-            JavaFXUtils.runLater(() -> MessageBus.getInstance().shutDownRemoteServer(controller.getHost(),
-                    controller.getPort() + 1, controller.getPassword()));
+            final String host = controller.getHost();
+            final int busPort = controller.getPort() + 1; // Message bus is on port + 1
+            Thread.ofVirtual().name("jGnash Remote Shutdown").start(() -> {
+                try {
+                    final RemoteSecurityContext security = RemoteSecurityContext.loadApplicationClientContext();
+                    if (!MessageBus.getInstance().shutDownRemoteServer(host, busPort, security)) {
+                        JavaFXUtils.runLater(() -> StaticUIMethods.displayError(
+                                "Remote shutdown was not authorized or acknowledged by the server"));
+                    }
+                } catch (final RemoteSecurityException e) {
+                    JavaFXUtils.runLater(() -> StaticUIMethods.displayError(e.getMessage()));
+                }
+            });
         }
     }
 

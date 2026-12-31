@@ -2,7 +2,7 @@
 
 Status: active during modernization
 
-Last reviewed: 2026-12-27
+Last reviewed: 2026-12-30
 
 This policy defines what the jGnash project intends to support while the modernization roadmap in [`MODERNIZATION_PLAN.md`](../MODERNIZATION_PLAN.md) is being executed. It distinguishes current repository behavior from targets that are not yet delivered.
 
@@ -92,17 +92,21 @@ Parser permissiveness, decimal precision, locale behavior, date handling, and ex
 
 ## Remote multi-user mode
 
-Remote multi-user mode is not security-supported across untrusted networks in the current legacy implementation. In particular, the current implementation includes custom password-derived encryption and database transport paths that are not uniformly protected by standard authenticated TLS.
+The modernization line's 3.7.7 candidate implements secure remote multi-user mode ([ADR 0009](adr/0009-secure-remote-mode.md)). Every remote channel — database gateway, message bus, distributed locks, attachment transfer, and remote shutdown — requires TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy. Legacy password-derived transport and plaintext database paths are removed and there is no downgrade or plaintext fallback. This candidate becomes the published remote-mode posture only after its release is merged and verified.
 
-Until the remote-security milestone is completed:
+Operating requirements for the modernization line:
 
-- do not expose jGnash database, message, lock, or attachment ports to the public internet;
-- use remote mode only on a host/network whose confidentiality and integrity are independently protected;
-- firewall access to explicitly trusted peers;
-- do not assume that a database password provides modern transport security;
-- treat remote mode as provisional and subject to temporary restriction or disablement.
+- provision server and client PKCS#12 identities, explicit trust stores, configuration files, and a server authorization policy before enabling remote mode;
+- startup and connection attempts fail closed without a complete security configuration;
+- grant the `DATA` capability only to fully trusted clients, because it permits SQL/DDL execution under the server process identity; run the server under a dedicated low-privilege OS account;
+- provide restrictive directory ACLs for server attachment storage on non-POSIX systems;
+- run remote clients only on trusted single-user hosts or isolate them, because the local loopback JDBC tunnel does not enforce OS user identity;
+- treat certificate revocation as an operational truststore/policy rotation and restart;
+- use network firewalling and least-privilege host configuration as defense in depth.
 
-The modernized release must either secure every remote channel with a reviewed design or mark remote mode unsupported/disabled. There is no partial-security exception for one channel while companion channels remain exposed.
+See [`docs/security/remote-mode.md`](security/remote-mode.md) for the full threat model, configuration, certificate workflow, limits, and residual risks.
+
+Last published legacy releases remain unsupported for remote mode across untrusted networks: their database, message, lock, and attachment channels do not use the reviewed TLS 1.3 design. Do not expose legacy releases directly to untrusted networks; use independent network protection and strict firewalling or keep remote mode local. Remote clients and servers must be upgraded together.
 
 ## Security support
 

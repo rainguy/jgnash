@@ -45,6 +45,9 @@ import jgnash.engine.attachment.DistributedAttachmentManager;
 import jgnash.engine.attachment.LocalAttachmentManager;
 import jgnash.engine.concurrent.DistributedLockManager;
 import jgnash.engine.concurrent.LocalLockManager;
+import jgnash.engine.remote.RemoteJdbcClientTunnel;
+import jgnash.engine.remote.RemoteSecurityConfig;
+import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.util.DiagnosticRedactor;
 import jgnash.util.FileUtils;
 
@@ -69,6 +72,8 @@ abstract class AbstractJpaDataStore implements DataStore {
     private DistributedLockManager distributedLockManager;
 
     private DistributedAttachmentManager distributedAttachmentManager;
+
+    private RemoteJdbcClientTunnel jdbcTunnel;
 
     private boolean local = true;
 
@@ -100,11 +105,22 @@ abstract class AbstractJpaDataStore implements DataStore {
 
             if (local) {
                 waitForLockFileRelease(fileName, password);
-            } else {
-                distributedLockManager.disconnectFromServer();
-                distributedAttachmentManager.disconnectFromServer();
             }
         } finally {
+            if (distributedLockManager != null) {
+                distributedLockManager.disconnectFromServer();
+                distributedLockManager = null;
+            }
+            if (distributedAttachmentManager != null) {
+                distributedAttachmentManager.disconnectFromServer();
+                distributedAttachmentManager = null;
+            }
+            if (jdbcTunnel != null) {
+                jdbcTunnel.close();
+                jdbcTunnel = null;
+            }
+            em = null;
+            factory = null;
             if (password != null) {
                 Arrays.fill(password, '\0');
             }
@@ -112,49 +128,96 @@ abstract class AbstractJpaDataStore implements DataStore {
     }
 
     @Override
-    public Engine getClientEngine(final String host, final int port, final char[] password, final String dataBasePath) {
-        final Properties properties
-                = JpaConfiguration.getClientProperties(getType(), dataBasePath, host, port, password);
+    public Engine getClientEngine(final String host, final int port, final char[] password,
+                                  final String dataBasePath, final RemoteSecurityContext security) {
+        if (security == null || security.role() != RemoteSecurityConfig.Role.CLIENT) {
+            logger.severe("A configured client remote security context is required for remote connections");
+            return null;
+        }
 
         Engine engine = null;
+        RemoteJdbcClientTunnel tunnel = null;
+        EntityManager remoteEm = null;
+        EntityManagerFactory remoteFactory = null;
+        DistributedLockManager lockManager = null;
+        DistributedAttachmentManager attachmentManager = null;
 
         try {
+            // Local loopback-only tunnel dials the remote TLS 1.3 mutually authenticated JDBC gateway
+            tunnel = new RemoteJdbcClientTunnel(host, port, security);
+            tunnel.start();
+
+            final Properties properties = JpaConfiguration.getClientProperties(getType(), dataBasePath,
+                    "127.0.0.1", tunnel.getLocalPort(), password);
+
             if (SqlUtils.isConnectionValid(properties)) {
-                factory = Persistence.createEntityManagerFactory(JpaConfiguration.UNIT_NAME, properties);
+                remoteFactory = Persistence.createEntityManagerFactory(JpaConfiguration.UNIT_NAME, properties);
+                remoteEm = remoteFactory.createEntityManager();
 
-                em = factory.createEntityManager();
+                if (remoteEm != null) {
+                    lockManager = new DistributedLockManager(host, port
+                            + JpaNetworkServer.LOCK_SERVER_INCREMENT, security);
+                    final RemoteJdbcClientTunnel lockTunnelFence = tunnel;
+                    lockManager.setInvalidationFence(lockTunnelFence::close);
 
-                if (em != null) {
-                    distributedLockManager = new DistributedLockManager(host, port
-                            + JpaNetworkServer.LOCK_SERVER_INCREMENT);
+                    final boolean lockManagerResult = lockManager.connectToServer();
 
-                    boolean lockManagerResult = distributedLockManager.connectToServer(password);
+                    attachmentManager = new DistributedAttachmentManager(host, port
+                            + JpaNetworkServer.TRANSFER_SERVER_INCREMENT, security);
 
-                    distributedAttachmentManager = new DistributedAttachmentManager(host, port
-                            + JpaNetworkServer.TRANSFER_SERVER_INCREMENT);
-
-                    boolean attachmentManagerResult = distributedAttachmentManager.connectToServer(password);
+                    final boolean attachmentManagerResult = attachmentManager.connectToServer();
 
                     if (attachmentManagerResult && lockManagerResult) {
-                        engine = new Engine(new JpaEngineDAO(em, true), distributedLockManager,
-                                distributedAttachmentManager, EngineFactory.DEFAULT);
+                        engine = new Engine(new JpaEngineDAO(remoteEm, true), lockManager,
+                                attachmentManager, EngineFactory.DEFAULT);
 
-                        logger.info("Created local JPA container and engine");
+                        factory = remoteFactory;
+                        em = remoteEm;
+                        distributedLockManager = lockManager;
+                        distributedAttachmentManager = attachmentManager;
+                        jdbcTunnel = tunnel;
                         fileName = null;
                         local = false;
-                    } else {
-                        distributedLockManager.disconnectFromServer();
-                        distributedAttachmentManager.disconnectFromServer();
 
-                        em.close();
-                        factory.close();
-                        em = null;
-                        factory = null;
+                        logger.info("Created local JPA container and engine");
+                    } else {
+                        lockManager.disconnectFromServer();
+                        attachmentManager.disconnectFromServer();
+                        remoteEm.close();
+                        remoteFactory.close();
                     }
+                } else {
+                    remoteFactory.close();
                 }
             }
         } catch (final Exception e) {
             logger.log(Level.SEVERE, "Could not open the remote database", DiagnosticRedactor.databaseFailure(e));
+        }
+
+        if (engine == null) {
+            if (remoteEm != null) {
+                try {
+                    remoteEm.close();
+                } catch (final RuntimeException ignored) {
+                    // cleanup
+                }
+            }
+            if (remoteFactory != null) {
+                try {
+                    remoteFactory.close();
+                } catch (final RuntimeException ignored) {
+                    // cleanup
+                }
+            }
+            if (lockManager != null) {
+                lockManager.disconnectFromServer();
+            }
+            if (attachmentManager != null) {
+                attachmentManager.disconnectFromServer();
+            }
+            if (tunnel != null) {
+                tunnel.close();
+            }
         }
 
         return engine;

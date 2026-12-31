@@ -82,11 +82,12 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
         commitLock.lock();
 
         try {
-            commitCount.set(0);
             if (container.isClosed()) {
-                // A delayed writer must never rewrite a container after close released it.
+                // A delayed writer must neither rewrite a container after close released it nor
+                // clear the pending autosave count shared with a reopened ledger.
                 return;
             }
+            commitCount.set(0);
             container.commit();
         } finally {
             commitLock.unlock();

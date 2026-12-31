@@ -231,6 +231,35 @@ class XStreamTransactionDAODurabilityTest {
                 tempDir.resolve("closed-ledger.bxds"), binaryFirst, binarySecond));
     }
 
+    @Test
+    void closedWriterPreservesPendingAutosaveCountAfterReopen() throws Exception {
+        final int previous = AbstractXStreamDAO.commitCount.get();
+        try {
+            final MutationPauseTransaction xmlFirst = new MutationPauseTransaction();
+            final MutationPauseTransaction xmlSecond = new MutationPauseTransaction();
+            assertClosedWriterPreservesPendingCount(new ClosePausingContainer(
+                    tempDir.resolve("pending-count-ledger.xml"), xmlFirst, xmlSecond));
+
+            final MutationPauseTransaction binaryFirst = new MutationPauseTransaction();
+            final MutationPauseTransaction binarySecond = new MutationPauseTransaction();
+            assertClosedWriterPreservesPendingCount(new ClosePausingBinaryContainer(
+                    tempDir.resolve("pending-count-ledger.bxds"), binaryFirst, binarySecond));
+        } finally {
+            AbstractXStreamDAO.commitCount.set(previous);
+        }
+    }
+
+    private static void assertClosedWriterPreservesPendingCount(final SnapshotSource source)
+            throws Exception {
+        final AbstractXStreamContainer container = source.container();
+        final XStreamTransactionDAO dao = new XStreamTransactionDAO(container);
+        container.commitAndClose();
+        AbstractXStreamDAO.commitCount.set(2);
+        dao.commitAndReset();
+        assertEquals(2, AbstractXStreamDAO.commitCount.get(),
+                "closed writer must not clear the reopened ledger pending autosave count");
+    }
+
     private static void assertClosedContainerRejectsWrites(final SnapshotSource source) throws Exception {
         final AbstractXStreamContainer container = source.container();
         final XStreamTransactionDAO dao = new XStreamTransactionDAO(container);

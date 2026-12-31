@@ -94,6 +94,12 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
     }
 
     @Override
+    public void confirmAttachmentReferencesDurable() throws IOException {
+        commitAndReset();
+        container.syncDurably();
+    }
+
+    @Override
     public List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException {
         try {
             return new ArrayList<>(container.query(Transaction.class).parallelStream()

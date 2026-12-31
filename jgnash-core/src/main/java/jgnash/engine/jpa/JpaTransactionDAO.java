@@ -18,18 +18,24 @@
 package jgnash.engine.jpa;
 
 import java.io.IOException;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import javax.persistence.EntityManager;
 import javax.persistence.TypedQuery;
+
+import org.hibernate.Session;
 
 import jgnash.engine.Transaction;
 import jgnash.engine.dao.TransactionDAO;
@@ -164,6 +170,58 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
             }
         } catch (final RuntimeException e) {
             throw new IOException("Unable to begin attachment reference migration", e);
+        } finally {
+            emLock.unlock();
+        }
+    }
+
+    @Override
+    public void confirmAttachmentReferencesDurable() throws IOException {
+        emLock.lock();
+        try {
+            if (em.getTransaction().isActive()) {
+                throw new IOException("Cannot confirm attachment reference durability during an active transaction");
+            }
+            final Session session;
+            try {
+                session = em.unwrap(Session.class);
+            } catch (final RuntimeException e) {
+                throw new IOException("Unable to access JDBC session for attachment durability barrier", e);
+            }
+            if (session == null) {
+                throw new IOException("JPA provider did not expose a JDBC session for attachment durability barrier");
+            }
+            final AtomicReference<SQLException> sqlFailure = new AtomicReference<>();
+            try {
+                session.doWork(connection -> {
+                    try {
+                        final String product = connection.getMetaData().getDatabaseProductName();
+                        final String barrier;
+                        if (product != null && product.toUpperCase(Locale.ROOT).contains("HSQL")) {
+                            barrier = "CHECKPOINT";
+                        } else if (product != null && product.toUpperCase(Locale.ROOT).contains("H2")) {
+                            barrier = "CHECKPOINT SYNC";
+                        } else {
+                            throw new SQLException("Unsupported database durability barrier product: " + product);
+                        }
+                        try (Statement statement = connection.createStatement()) {
+                            statement.execute(barrier);
+                        }
+                    } catch (final SQLException e) {
+                        sqlFailure.set(e);
+                        throw e;
+                    }
+                });
+            } catch (final RuntimeException e) {
+                final SQLException failure = sqlFailure.get();
+                throw new IOException("Unable to confirm durable attachment reference commit", failure != null ? failure : e);
+            }
+            final SQLException failure = sqlFailure.get();
+            if (failure != null) {
+                throw new IOException("Unable to confirm durable attachment reference commit", failure);
+            }
+        } catch (final RuntimeException e) {
+            throw new IOException("Unable to confirm durable attachment reference commit", e);
         } finally {
             emLock.unlock();
         }

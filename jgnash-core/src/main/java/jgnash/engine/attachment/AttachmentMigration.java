@@ -31,6 +31,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -79,6 +80,19 @@ public final class AttachmentMigration {
         if (store == null || engine == null) {
             throw new IOException("Attachment migration requires a store and engine");
         }
+        return migrate(store, engine, engine::confirmAttachmentReferencesDurable);
+    }
+
+    @FunctionalInterface
+    interface DurabilityBarrier {
+        void confirm() throws IOException;
+    }
+
+    static Map<String, String> migrate(final AttachmentStore store, final Engine engine,
+                                       final DurabilityBarrier durabilityBarrier) throws IOException {
+        if (store == null || engine == null || durabilityBarrier == null) {
+            throw new IOException("Attachment migration requires a store, engine, and durability barrier");
+        }
         final Path root = store.ensureRoot();
         final int maxBytes = store.maxAttachmentPathBytes();
         final Path journal = journalPath(root);
@@ -87,6 +101,7 @@ public final class AttachmentMigration {
         checkInterrupted();
 
         final List<Transaction> transactions = engine.getTransactionsWithAttachmentsChecked();
+        final Map<String, List<String>> referencesByIdentity = referencesByIdentity(root, transactions);
         final Map<String, List<String>> rootNamesByIdentity = rootNamesByIdentity(root);
         final Map<String, String> mapping = new LinkedHashMap<>(journalMapping);
         for (final Transaction transaction : transactions) {
@@ -111,7 +126,7 @@ public final class AttachmentMigration {
         }
 
         final List<String> moves = preflight(root, maxBytes, mapping, journalMapping, journalExists,
-                rootNamesByIdentity);
+                rootNamesByIdentity, referencesByIdentity);
         try {
             // Persist the staging directory entry before the journal and any file rename.
             forceDirectory(root);
@@ -154,6 +169,9 @@ public final class AttachmentMigration {
             if (!updates.isEmpty()) {
                 engine.updateTransactionAttachments(updates);
             }
+            // Confirm the committed reference batch has reached durable storage before the
+            // recovery journal is removed; H2 and HSQLDB may defer log syncing after commit.
+            durabilityBarrier.confirm();
             checkInterrupted();
             verifyReferences(engine, mapping);
             deleteJournalDurably(journal);
@@ -315,7 +333,8 @@ public final class AttachmentMigration {
                                           final Map<String, String> mapping,
                                           final Map<String, String> journalMapping,
                                           final boolean journalExists,
-                                          final Map<String, List<String>> rootNamesByIdentity)
+                                          final Map<String, List<String>> rootNamesByIdentity,
+                                          final Map<String, List<String>> referencesByIdentity)
             throws IOException {
         final Set<String> targetIdentities = new HashSet<>();
         final Set<String> sourceIdentities = new HashSet<>();
@@ -324,8 +343,10 @@ public final class AttachmentMigration {
             final String legacy = entry.getKey();
             final String target = entry.getValue();
             validateMappingEntry(legacy, target, maxBytes);
-            final String targetIdentity = target.toLowerCase(Locale.ROOT);
-            final String sourceIdentity = legacy.toLowerCase(Locale.ROOT);
+            final Path source = resolve(root, legacy);
+            final Path targetPath = resolve(root, target);
+            final String targetIdentity = fileIdentity(targetPath.getFileName().toString());
+            final String sourceIdentity = fileIdentity(source.getFileName().toString());
             if (!targetIdentities.add(targetIdentity)) {
                 throw new IOException("Attachment migration name collision for multiple legacy references "
                         + "mapping to '" + target + "'");
@@ -334,8 +355,26 @@ public final class AttachmentMigration {
                 throw new IOException("Attachment migration name collision for case-equivalent legacy "
                         + "references including '" + legacy + "'");
             }
-            final Path source = resolve(root, legacy);
-            final Path targetPath = resolve(root, target);
+            final List<String> sourceReferences = referencesByIdentity.get(sourceIdentity);
+            if (sourceReferences != null) {
+                for (final String reference : sourceReferences) {
+                    if (!reference.equals(legacy)) {
+                        throw new IOException("Attachment migration name collision for '" + legacy
+                                + "' -> '" + target + "'; stored attachment reference '" + reference
+                                + "' resolves to the same source file");
+                    }
+                }
+            }
+            final List<String> targetReferences = referencesByIdentity.get(targetIdentity);
+            if (targetReferences != null) {
+                for (final String reference : targetReferences) {
+                    if (!reference.equals(target)) {
+                        throw new IOException("Attachment migration name collision for '" + legacy
+                                + "' -> '" + target + "'; stored attachment reference '" + reference
+                                + "' resolves to the migration target");
+                    }
+                }
+            }
             final boolean sourceExists = Files.exists(source, LinkOption.NOFOLLOW_LINKS);
             final boolean targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS);
             if (sourceExists) {
@@ -423,11 +462,31 @@ public final class AttachmentMigration {
                 if (AttachmentStore.STAGING_DIRECTORY_NAME.equals(name)) {
                     continue;
                 }
-                identities.computeIfAbsent(name.toLowerCase(Locale.ROOT), ignored -> new ArrayList<>())
+                identities.computeIfAbsent(fileIdentity(name), ignored -> new ArrayList<>())
                         .add(name);
             }
         }
         return identities;
+    }
+
+    private static Map<String, List<String>> referencesByIdentity(final Path root,
+                                                                  final List<Transaction> transactions)
+            throws IOException {
+        final Map<String, List<String>> identities = new HashMap<>();
+        for (final Transaction transaction : transactions) {
+            final String attachment = transaction.getAttachment();
+            if (attachment == null || attachment.isEmpty()) {
+                continue;
+            }
+            final Path resolved = resolve(root, attachment);
+            final String identity = fileIdentity(resolved.getFileName().toString());
+            identities.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(attachment);
+        }
+        return identities;
+    }
+
+    private static String fileIdentity(final String name) {
+        return Normalizer.normalize(name, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
     }
 
     private static void validateMappingEntry(final String legacy, final String target, final int maxBytes)

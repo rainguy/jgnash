@@ -11,11 +11,13 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -41,8 +43,12 @@ public class DistributedAttachmentManager implements AttachmentManager {
     private final RemoteSecurityContext security;
     private final RemoteLimits limits;
 
-    private Path tempAttachmentPath;
-    private AttachmentTransferClient fileClient;
+    private volatile Path tempAttachmentPath;
+    private volatile AttachmentTransferClient fileClient;
+    private final Object lookupLock = new Object();
+    private final Set<LookupFuture> activeLookups = new HashSet<>();
+    private boolean disconnected;
+    private boolean cacheCleanupPending;
 
     public DistributedAttachmentManager(final String host, final int port,
                                         final RemoteSecurityContext security) {
@@ -151,6 +157,14 @@ public class DistributedAttachmentManager implements AttachmentManager {
     @Override
     public Future<Path> getAttachment(final String attachment) {
         final LookupFuture future = new LookupFuture();
+        synchronized (lookupLock) {
+            if (disconnected) {
+                future.completeExceptionally(new IOException("Attachment manager is disconnected"));
+                return future;
+            }
+            activeLookups.add(future);
+        }
+        future.whenComplete((ignored, error) -> lookupSettled(future));
         try {
             executorService.execute(() -> runLookup(attachment, future));
         } catch (final RejectedExecutionException e) {
@@ -159,69 +173,131 @@ public class DistributedAttachmentManager implements AttachmentManager {
         return future;
     }
 
-    private void runLookup(final String attachment, final LookupFuture future) {
-        if (future.isCancelled()) {
-            return;
-        }
-        final Path result = lookupAttachment(attachment, future);
-        completeLookup(future, result);
-    }
-
-    private void completeLookup(final LookupFuture future, final Path result) {
-        synchronized (future.lock) {
-            if (future.cancelBeforeDownload || future.isCancelled() || future.isDone()) {
+    private void lookupSettled(final LookupFuture future) {
+        final Path cleanupPath;
+        synchronized (lookupLock) {
+            activeLookups.remove(future);
+            if (!disconnected || !cacheCleanupPending || !activeLookups.isEmpty()) {
                 return;
             }
-            future.complete(result);
+            cacheCleanupPending = false;
+            cleanupPath = tempAttachmentPath;
+            tempAttachmentPath = null;
+        }
+        cleanupCache(cleanupPath);
+    }
+
+    private void runLookup(final String attachment, final LookupFuture future) {
+        try {
+            if (future.isDone() || future.isCancelled()) {
+                return;
+            }
+            startLookup(attachment, future);
+        } catch (final RuntimeException | Error e) {
+            logger.log(Level.WARNING, "Attachment lookup failed to start", e);
+            failLookup(future, e);
         }
     }
 
-    private Path lookupAttachment(final String attachment, final LookupFuture future) {
-        if (fileClient == null || tempAttachmentPath == null) {
-            return null;
+    private void startLookup(final String attachment, final LookupFuture future) {
+        if (future.isDone() || future.isCancelled()) {
+            return;
+        }
+        final AttachmentTransferClient client = fileClient;
+        final Path cacheRoot = tempAttachmentPath;
+        if (client == null || cacheRoot == null || disconnected) {
+            completeLookup(future, null);
+            return;
         }
         final String name;
         try {
             name = Path.of(attachment).getFileName().toString();
             AttachmentStore.validateFileName(name, limits.maxAttachmentPathBytes());
         } catch (final IOException | RuntimeException e) {
-            return null;
+            completeLookup(future, null);
+            return;
         }
         if (!name.equals(attachment)) {
-            return null;
+            completeLookup(future, null);
+            return;
         }
-        final Path cached = tempAttachmentPath.resolve(name).normalize();
-        if (!cached.getParent().equals(tempAttachmentPath)) {
-            return null;
+        final Path cached = cacheRoot.resolve(name).normalize();
+        if (!cached.getParent().equals(cacheRoot)) {
+            completeLookup(future, null);
+            return;
         }
         if (Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(cached)) {
-            return cached;
+            completeLookup(future, cached);
+            return;
         }
         final CompletableFuture<Path> download;
+        final boolean skipped;
         synchronized (future.lock) {
-            if (future.cancelBeforeDownload || future.isCancelled() || future.isDone()) {
-                return null;
+            if (future.cancelBeforeDownload || future.closedBeforeDownload
+                    || future.isCancelled() || future.isDone()) {
+                return;
             }
-            download = fileClient.download(name);
-            future.download = download;
+            if (disconnected || fileClient != client) {
+                skipped = true;
+                download = null;
+            } else {
+                skipped = false;
+                download = client.download(name);
+                future.download = download;
+            }
         }
-        try {
-            // Cancellation of this lookup delegates to the download lifecycle; once the commit
-            // boundary has been won cancellation is rejected and the move outcome is returned.
-            final Path downloaded = download.get();
+        if (skipped) {
+            completeLookup(future, null);
+            return;
+        }
+        // Bind completion to the transfer outcome instead of blocking a worker. Cancellation of
+        // this lookup delegates to the download lifecycle; once the commit boundary has been
+        // won cancellation is rejected and the actual move outcome is delivered even if the
+        // manager disconnects while the move is still settling.
+        download.whenComplete((downloaded, error) -> {
+            if (error != null) {
+                if (!(error instanceof CancellationException)) {
+                    logger.log(Level.FINE, "Attachment download failed: " + error.getClass().getSimpleName());
+                }
+                completeLookup(future, null);
+                return;
+            }
             if (downloaded != null && Files.isRegularFile(downloaded, LinkOption.NOFOLLOW_LINKS)
                     && !Files.isSymbolicLink(downloaded)) {
-                return downloaded;
+                completeLookup(future, downloaded);
+            } else {
+                completeLookup(future, null);
             }
-            return null;
-        } catch (final CancellationException e) {
-            return null;
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } catch (final ExecutionException e) {
-            logger.log(Level.FINE, "Attachment download failed: " + e.getClass().getSimpleName());
-            return null;
+        });
+    }
+
+    private void completeLookup(final LookupFuture future, final Path result) {
+        synchronized (future.lock) {
+            if (future.cancelBeforeDownload || future.closedBeforeDownload
+                    || future.isCancelled() || future.isDone()) {
+                return;
+            }
+            future.complete(result);
+        }
+    }
+
+    private void failLookup(final LookupFuture future, final Throwable error) {
+        synchronized (future.lock) {
+            if (future.isDone() || future.isCancelled()) {
+                return;
+            }
+            future.completeExceptionally(error instanceof IOException io ? io
+                    : new IOException("Attachment lookup failed", error));
+        }
+    }
+
+    private void abortLookupBeforeDownload(final LookupFuture future) {
+        synchronized (future.lock) {
+            if (future.isDone() || future.isCancelled() || future.download != null) {
+                return;
+            }
+            future.closedBeforeDownload = true;
+            future.complete(null);
         }
     }
 
@@ -229,6 +305,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
         private final Object lock = new Object();
         private CompletableFuture<Path> download;
         private boolean cancelBeforeDownload;
+        private boolean closedBeforeDownload;
 
         @Override
         public boolean cancel(final boolean mayInterruptIfRunning) {
@@ -241,7 +318,11 @@ public class DistributedAttachmentManager implements AttachmentManager {
                     cancelBeforeDownload = true;
                     return super.cancel(mayInterruptIfRunning);
                 }
+                // Suppress a synchronous transfer-completion callback from publishing a
+                // result while cancellation of the underlying lifecycle is being arbitrated.
+                cancelBeforeDownload = true;
                 if (!current.cancel(mayInterruptIfRunning)) {
+                    cancelBeforeDownload = false;
                     return false;
                 }
                 return super.cancel(mayInterruptIfRunning);
@@ -257,27 +338,56 @@ public class DistributedAttachmentManager implements AttachmentManager {
     }
 
     public void disconnectFromServer() {
-        if (fileClient != null) {
-            fileClient.disconnectFromServer();
+        final AttachmentTransferClient client;
+        final List<LookupFuture> pending;
+        synchronized (lookupLock) {
+            disconnected = true;
+            client = fileClient;
             fileClient = null;
+            pending = new ArrayList<>(activeLookups);
+        }
+        if (client != null) {
+            client.disconnectFromServer();
+        }
+        for (final LookupFuture future : pending) {
+            abortLookupBeforeDownload(future);
         }
         executorService.shutdownNow();
-        if (tempAttachmentPath != null) {
-            try (final DirectoryStream<Path> stream = Files.newDirectoryStream(tempAttachmentPath)) {
-                for (final Path path : stream) {
-                    if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                        Files.deleteIfExists(path);
-                    }
+        final Path cleanupPath;
+        synchronized (lookupLock) {
+            if (activeLookups.isEmpty()) {
+                cacheCleanupPending = false;
+                cleanupPath = tempAttachmentPath;
+                tempAttachmentPath = null;
+            } else {
+                // A committed download is still settling its cache move; cleanup runs only
+                // after every active lookup has received its transfer outcome.
+                cacheCleanupPending = true;
+                cleanupPath = null;
+            }
+        }
+        if (cleanupPath != null) {
+            cleanupCache(cleanupPath);
+        }
+    }
+
+    private void cleanupCache(final Path cacheRoot) {
+        if (cacheRoot == null) {
+            return;
+        }
+        try (final DirectoryStream<Path> stream = Files.newDirectoryStream(cacheRoot)) {
+            for (final Path path : stream) {
+                if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(path);
                 }
-            } catch (final IOException e) {
-                logger.log(Level.FINE, "Unable to clean attachment cache", e);
             }
-            try {
-                Files.deleteIfExists(tempAttachmentPath);
-            } catch (final IOException e) {
-                logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
-            }
-            tempAttachmentPath = null;
+        } catch (final IOException e) {
+            logger.log(Level.FINE, "Unable to clean attachment cache", e);
+        }
+        try {
+            Files.deleteIfExists(cacheRoot);
+        } catch (final IOException e) {
+            logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
         }
     }
 }

@@ -69,4 +69,13 @@ public interface TransactionDAO extends DAO {
      */
     void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException;
 
+    /**
+     * Blocks until previously committed attachment reference updates are durable in the
+     * backing store's on-disk representation. Used as the migration commit barrier before
+     * deleting the recovery journal.
+     *
+     * @throws IOException if database durability cannot be confirmed
+     */
+    void confirmAttachmentReferencesDurable() throws IOException;
+
 }

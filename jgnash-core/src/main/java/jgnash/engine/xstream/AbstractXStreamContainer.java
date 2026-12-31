@@ -19,9 +19,12 @@ package jgnash.engine.xstream;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -244,6 +247,33 @@ abstract class AbstractXStreamContainer {
     }
 
     abstract void commit();
+
+    /**
+     * Forces the committed XStream backing file and its directory entry to durable storage.
+     *
+     * @throws IOException if the backing file cannot be confirmed durable
+     */
+    void syncDurably() throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("XStream durability barrier requires a regular database file");
+        }
+        try {
+            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+        } catch (final IOException | UnsupportedOperationException e) {
+            throw new IOException("XStream durability barrier could not sync the database file", e);
+        }
+        final Path parent = path.toAbsolutePath().getParent();
+        if (parent == null) {
+            throw new IOException("XStream durability barrier requires a parent directory");
+        }
+        try (FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ)) {
+            directory.force(true);
+        } catch (final IOException | UnsupportedOperationException e) {
+            throw new IOException("XStream durability barrier could not sync the database directory", e);
+        }
+    }
 
     boolean set(final StoredObject object) {
 

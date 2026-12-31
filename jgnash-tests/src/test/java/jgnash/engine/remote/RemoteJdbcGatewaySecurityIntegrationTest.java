@@ -962,6 +962,105 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     }
 
     @Test
+    void overlappingGatewayRestartIsSerializedWithFullTeardown() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> false);
+            gateway.start();
+            try {
+                final Field lockField = RemoteJdbcGateway.class.getDeclaredField("identityFenceLock");
+                lockField.setAccessible(true);
+                final Object identityFenceLock = lockField.get(gateway);
+                final CountDownLatch lockHeld = new CountDownLatch(1);
+                final CountDownLatch releaseLock = new CountDownLatch(1);
+                final Thread lockHolder = new Thread(() -> {
+                    synchronized (identityFenceLock) {
+                        lockHeld.countDown();
+                        try {
+                            releaseLock.await(20, TimeUnit.SECONDS);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }, "gateway-identity-fence-lock-holder");
+                lockHolder.setDaemon(true);
+                lockHolder.start();
+                assertTrue(lockHeld.await(5, TimeUnit.SECONDS));
+
+                final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+                final AtomicReference<Throwable> startFailure = new AtomicReference<>();
+                final Thread stopper = new Thread(() -> {
+                    try {
+                        gateway.stop();
+                    } catch (final Throwable t) {
+                        stopFailure.set(t);
+                    }
+                }, "gateway-overlap-stop");
+                stopper.setDaemon(true);
+                stopper.start();
+                await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                    if (stopper.getState() != Thread.State.BLOCKED) {
+                        return false;
+                    }
+                    for (final StackTraceElement element : stopper.getStackTrace()) {
+                        if (RemoteJdbcGateway.class.getName().equals(element.getClassName())
+                                && "stop".equals(element.getMethodName())) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+
+                final Thread starter = new Thread(() -> {
+                    try {
+                        gateway.start();
+                    } catch (final Throwable t) {
+                        startFailure.set(t);
+                    }
+                }, "gateway-overlap-start");
+                starter.setDaemon(true);
+                starter.start();
+                final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400);
+                while (System.nanoTime() < deadline && starter.isAlive()) {
+                    Thread.sleep(10L);
+                }
+                assertTrue(starter.isAlive(),
+                        "start must wait for overlapping stop to drain Netty and clear shared state");
+                assertTrue(stopper.isAlive());
+
+                releaseLock.countDown();
+                lockHolder.join(5_000L);
+                stopper.join(5_000L);
+                starter.join(5_000L);
+                assertFalse(stopper.isAlive());
+                assertFalse(starter.isAlive());
+                assertNull(stopFailure.get());
+                assertNull(startFailure.get());
+
+                final CountDownLatch confirmed = new CountDownLatch(1);
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L,
+                            confirmed::countDown, error -> { });
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                    assertFalse(confirmed.await(200, TimeUnit.MILLISECONDS),
+                            "restarted gateway fence must see and terminate the live relay");
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
     void admittedRelayTeardownIsReservedAtAdmissionDespiteCapacityPressure() throws Exception {
         final RemoteLimits limits = bootLimits();
         final RemoteSecurityContext serverContext =

@@ -2685,6 +2685,20 @@ public class Engine {
         }
     }
 
+    /**
+     * Confirms committed attachment reference updates are durable in the backing store.
+     *
+     * @throws IOException if database durability cannot be confirmed
+     */
+    public void confirmAttachmentReferencesDurable() throws IOException {
+        dataLock.writeLock().lock();
+        try {
+            getTransactionDAO().confirmAttachmentReferencesDurable();
+        } finally {
+            dataLock.writeLock().unlock();
+        }
+    }
+
     private void postTransactionAdd(final Transaction transaction, final boolean result) {
 
         for (Account a : transaction.getAccounts()) {

@@ -37,6 +37,7 @@ import jgnash.engine.EngineFactory;
 import jgnash.engine.Transaction;
 import jgnash.engine.TransactionFactory;
 import jgnash.engine.jpa.JpaH2DataStore;
+import jgnash.engine.jpa.JpaHsqlDataStore;
 import jgnash.engine.remote.RemoteLimits;
 
 import org.junit.jupiter.api.AfterEach;
@@ -87,6 +88,11 @@ class AttachmentMigrationSecurityTest {
         final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
                 EngineFactory.EMPTY_PASSWORD, DataStoreType.H2_DATABASE);
         assertNotNull(engine);
+        return populateLedger(engine, firstAttachment, secondAttachment);
+    }
+
+    private LedgerContext populateLedger(final Engine engine, final String firstAttachment,
+                                         final String secondAttachment) throws Exception {
         engine.setCreateBackups(false);
 
         final Account account = new Account(AccountType.BANK, engine.getDefaultCurrency());
@@ -300,6 +306,84 @@ class AttachmentMigrationSecurityTest {
         assertEquals("first.txt",
                 ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment(),
                 "a failed batch reference update must roll back earlier updates");
+    }
+
+
+    @Test
+    void legacyAliasSharingPortableAttachmentIsRejectedBeforeRename() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-alias"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("receipt.pdf"), "shared-data");
+        final LedgerContext ledger = createLedger("alias-ledger", "./receipt.pdf", "receipt.pdf");
+        final String legacyTarget = AttachmentMigration.migratedName("./receipt.pdf", 128);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("collision"),
+                "alias rejection must be actionable: " + failure.getMessage());
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)),
+                "alias rejection must fail before writing a migration journal");
+        assertTrue(Files.exists(root.resolve("receipt.pdf")),
+                "shared source attachment must not be moved");
+        assertFalse(Files.exists(root.resolve(legacyTarget)),
+                "rejected alias migration must not rename the shared file");
+        assertEquals("./receipt.pdf",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+        assertEquals("receipt.pdf",
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
+    void failedDurabilityBarrierRetainsJournalUntilConfirmed() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-barrier"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "resume-data");
+        Files.writeString(root.resolve("valid-attachment.txt"), "valid-data");
+        final LedgerContext ledger = createLedger("barrier-ledger", "r\u00e9sum\u00e9.pdf",
+                "valid-attachment.txt");
+        final String target = AttachmentMigration.migratedName("r\u00e9sum\u00e9.pdf", 128);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine, () -> {
+                    throw new IOException("simulated database durability failure");
+                }));
+        assertTrue(failure.getMessage().contains("journal retained"),
+                "durability failure must report the retained journal: " + failure.getMessage());
+        assertTrue(Files.exists(AttachmentMigration.journalPath(root)),
+                "migration journal must stay until database durability is confirmed");
+        assertTrue(Files.exists(root.resolve(target)));
+        assertEquals(target,
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+
+        final Map<String, String> recovered = AttachmentMigration.migrate(store, ledger.engine);
+        assertEquals(target, recovered.get("r\u00e9sum\u00e9.pdf"));
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)),
+                "successful barrier confirmation must remove the recovery journal");
+    }
+
+    @Test
+    void hsqldbMigrationConfirmsDatabaseDurabilityBeforeRemovingJournal() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-hsql"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("caf\u00e9.txt"), "hsql-data");
+        Files.writeString(root.resolve("valid-attachment.txt"), "valid-data");
+        final Path database = tempDir.resolve("hsql-migration" + JpaHsqlDataStore.FILE_EXT);
+        final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                EngineFactory.EMPTY_PASSWORD, DataStoreType.HSQL_DATABASE);
+        assertNotNull(engine);
+        final LedgerContext ledger = populateLedger(engine, "caf\u00e9.txt", "valid-attachment.txt");
+
+        final Map<String, String> mapping = AttachmentMigration.migrate(store, engine);
+        final String target = mapping.get("caf\u00e9.txt");
+        assertNotNull(target);
+        assertEquals(target, engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+        assertTrue(Files.exists(root.resolve(target)));
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)));
+        engine.confirmAttachmentReferencesDurable();
+
+        EngineFactory.closeEngine(EngineFactory.DEFAULT);
+        assertThrows(IOException.class, engine::confirmAttachmentReferencesDurable,
+                "a closed or unavailable database must fail the durability barrier closed");
     }
 
     @Test

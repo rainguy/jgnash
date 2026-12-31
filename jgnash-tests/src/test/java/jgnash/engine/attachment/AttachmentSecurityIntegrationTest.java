@@ -38,8 +38,11 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -2548,6 +2551,112 @@ class AttachmentSecurityIntegrationTest {
                     "caller must receive the committed move outcome after cancellation is rejected");
         } finally {
             committedManager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void lookupRacingSchedulerShutdownSettlesPublicFutureAndRemovesPartialDownloadState() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-scheduler-shutdown");
+        final Path serverOnly = attachmentRoot.resolve("scheduled.txt");
+        Files.writeString(serverOnly, "scheduled-content");
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", port,
+                clientSecurity(support.fullClient, limits));
+        try {
+            assertTrue(manager.connectToServer());
+            final AttachmentTransferClient client = (AttachmentTransferClient) getField(manager, "fileClient");
+            final ScheduledExecutorService scheduler =
+                    (ScheduledExecutorService) getField(client, "scheduler");
+            scheduler.shutdownNow();
+
+            final Future<Path> lookup = manager.getAttachment("scheduled.txt");
+            assertNull(lookup.get(5, TimeUnit.SECONDS),
+                    "deadline scheduler shutdown during registration must settle the public lookup");
+            @SuppressWarnings("unchecked")
+            final Map<String, ?> downloads = (Map<String, ?>) getField(client, "downloads");
+            assertTrue(downloads.isEmpty(),
+                    "scheduler rejection must remove the partially registered download state");
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void publicLookupStartupFailureCompletesFutureExceptionally() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final Path cacheDir = Files.createTempDirectory(tempDir, "lookup-startup-failure-");
+        final AttachmentTransferClient failingClient = new AttachmentTransferClient(cacheDir) {
+            @Override
+            CompletableFuture<Path> download(final String name) {
+                throw new RejectedExecutionException("deadline scheduler stopped");
+            }
+        };
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        setField(manager, "fileClient", failingClient);
+        try {
+            final Future<Path> lookup = manager.getAttachment("fail.bin");
+            final ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> lookup.get(5, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof IOException,
+                    "lookup startup failure must be reported to the caller: " + failure.getCause());
+            assertTrue(lookup.isDone());
+            assertFalse(lookup.isCancelled());
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void disconnectWhileCommittedLookupUnresolvedDefersCacheCleanupAndReturnsTransferOutcome() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final Path clientDir = Files.createTempDirectory(tempDir, "lookup-disconnect-client-");
+        final ControlledAttachmentClient client = new ControlledAttachmentClient(clientDir);
+        final Object state = newControlledDownloadState(client, "req-disconnect", "disconnect.bin");
+        @SuppressWarnings("unchecked")
+        final CompletableFuture<Path> download =
+                (CompletableFuture<Path>) getField(state, "future");
+        ((AtomicInteger) getField(state, "lifecycle")).set(1);
+        client.setNextDownload(download);
+        final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        setField(manager, "fileClient", client);
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path marker = cacheDir.resolve("keep.tmp");
+        Files.writeString(marker, "cache-content");
+        try {
+            final Future<Path> lookup = manager.getAttachment("disconnect.bin");
+            assertTrue(client.downloadCalled.await(5, TimeUnit.SECONDS));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> lookupHasDownload(lookup));
+
+            manager.disconnectFromServer();
+            Thread.sleep(150L);
+            assertFalse(lookup.isDone(),
+                    "committed lookup must remain pending until the cache move outcome settles");
+            assertTrue(Files.exists(marker),
+                    "cache cleanup must be deferred while a committed move is unresolved");
+
+            final Path outcome = tempDir.resolve("disconnect-outcome.bin");
+            Files.writeString(outcome, "committed-outcome");
+            download.complete(outcome);
+            assertEquals(outcome, lookup.get(5, TimeUnit.SECONDS),
+                    "disconnect must report the committed transfer outcome instead of failure");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(marker));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+        } finally {
+            manager.disconnectFromServer();
         }
     }
 

@@ -246,7 +246,7 @@ class AttachmentTransferClient {
     CompletableFuture<Path> download(final String name) {
         final DownloadFuture future = new DownloadFuture();
         final RemoteClientConnection current = connection;
-        if (current == null || !current.isConnected()) {
+        if (current == null || !current.isConnected() || terminated.get()) {
             future.completeExceptionally(new IOException("Remote attachment connection is not open"));
             return future;
         }
@@ -260,13 +260,36 @@ class AttachmentTransferClient {
         final DownloadState state = new DownloadState(requestId, name, future);
         future.state = state;
         downloads.put(requestId, state);
-        state.deadline = scheduler.schedule(() -> failDownload(state, new IOException("Attachment download timeout")),
-                limits.attachmentTransferTimeoutMillis(), TimeUnit.MILLISECONDS);
+        try {
+            final ScheduledFuture<?> deadline = scheduler.schedule(
+                    () -> failDownload(state, new IOException("Attachment download timeout")),
+                    limits.attachmentTransferTimeoutMillis(), TimeUnit.MILLISECONDS);
+            state.deadline = deadline;
+            if (state.lifecycle.get() != DOWNLOAD_OPEN && deadline != null) {
+                deadline.cancel(false);
+            }
+        } catch (final RuntimeException e) {
+            // A concurrent disconnect can shut down the deadline scheduler after the
+            // connection check; settle the future and remove the partial download state.
+            failDownload(state, new IOException("Unable to register attachment download deadline", e));
+            return future;
+        }
+        if (terminated.get()) {
+            failDownload(state, new IOException("Remote attachment connection closed"));
+            return future;
+        }
         try {
             current.send(RemoteOpcodes.ATTACH_DOWNLOAD,
                     RemoteProtocol.payloadUtf8(requestId + " " + RemoteProtocol.encodeBase64Url(name)));
         } catch (final RemoteSecurityException e) {
             failDownload(state, new IOException("Attachment download request failed", e));
+            return future;
+        } catch (final RuntimeException e) {
+            failDownload(state, new IOException("Attachment download request failed", e));
+            return future;
+        }
+        if (terminated.get()) {
+            failDownload(state, new IOException("Remote attachment connection closed"));
         }
         return future;
     }
@@ -664,6 +687,15 @@ class AttachmentTransferClient {
         return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
     }
 
+    private boolean hasCommittedDownloads() {
+        for (final DownloadState state : downloads.values()) {
+            if (state.lifecycle.get() == DOWNLOAD_COMMITTED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void disconnectFromServer() {
         terminated.set(true);
         final RemoteClientConnection current = connection;
@@ -672,7 +704,13 @@ class AttachmentTransferClient {
             current.close();
         }
         failAll(new IOException("Remote attachment connection closed"));
-        serial.shutdownNow();
+        // A download that crossed the commit boundary is completing its atomic cache move;
+        // let its serial worker finish and report the real outcome instead of interrupting it.
+        if (hasCommittedDownloads()) {
+            serial.shutdown();
+        } else {
+            serial.shutdownNow();
+        }
         scheduler.shutdownNow();
         cleanup.shutdown();
         logger.info("Disconnected from the secure attachment server");

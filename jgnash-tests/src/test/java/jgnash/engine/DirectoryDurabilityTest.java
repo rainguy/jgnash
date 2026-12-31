@@ -35,7 +35,7 @@ class DirectoryDurabilityTest {
     Path tempDir;
 
     @Test
-    void unixDirectorySyncFailureRemainsFailClosedWhileWindowsUnsupportedIsTolerated() throws Exception {
+    void directorySyncFailureIsFailClosedOutsideValidatedWindowsNtfsOpenFailure() throws Exception {
         Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
         Assumptions.assumeFalse("root".equals(System.getProperty("user.name")),
                 "root bypasses directory permissions");
@@ -45,10 +45,16 @@ class DirectoryDurabilityTest {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("---------"));
         try {
             assertThrows(AccessDeniedException.class,
-                    () -> DirectoryDurability.forceDirectory(directory, false),
+                    () -> DirectoryDurability.forceDirectory(directory, false, null),
                     "Unix directory sync failures must remain fail-closed");
-            assertDoesNotThrow(() -> DirectoryDurability.forceDirectory(directory, true),
-                    "Windows cannot open directory channels and must tolerate the unsupported barrier");
+            assertThrows(AccessDeniedException.class,
+                    () -> DirectoryDurability.forceDirectory(directory, true, "ext4"),
+                    "Windows fallback must be scoped to a validated NTFS file store");
+            assertThrows(AccessDeniedException.class,
+                    () -> DirectoryDurability.forceDirectory(directory, false, "NTFS"),
+                    "NTFS fallback must require the Windows platform");
+            assertDoesNotThrow(() -> DirectoryDurability.forceDirectory(directory, true, "NTFS"),
+                    "validated Windows NTFS directory-open failure may rely on NTFS journaling");
         } finally {
             Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
         }

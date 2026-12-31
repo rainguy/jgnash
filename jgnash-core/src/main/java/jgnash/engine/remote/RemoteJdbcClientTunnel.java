@@ -30,7 +30,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLSocket;
@@ -52,6 +51,7 @@ public final class RemoteJdbcClientTunnel {
     private final Set<Socket> activeLocalSockets = new HashSet<>();
     private final Set<Socket> activeRemoteSockets = new HashSet<>();
 
+    private final Object lifecycleLock = new Object();
     private ServerSocket serverSocket;
     private Thread acceptorThread;
     private volatile boolean closed;
@@ -66,19 +66,22 @@ public final class RemoteJdbcClientTunnel {
         this.limits = security.limits();
     }
 
-    public synchronized void start() throws IOException {
-        if (serverSocket != null) {
-            return;
+    public void start() throws IOException {
+        synchronized (lifecycleLock) {
+            if (serverSocket != null) {
+                return;
+            }
+            final InetAddress loopback = InetAddress.getByName(LOOPBACK);
+            final ServerSocket socket = new ServerSocket();
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(loopback, 0), 50);
+            serverSocket = socket;
+            localPort = socket.getLocalPort();
+            boundAddress = loopback;
+            closed = false;
+            acceptorThread = Thread.ofPlatform().daemon()
+                    .name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
         }
-        final InetAddress loopback = InetAddress.getByName(LOOPBACK);
-        final ServerSocket socket = new ServerSocket();
-        socket.setReuseAddress(false);
-        socket.bind(new InetSocketAddress(loopback, 0), 50);
-        serverSocket = socket;
-        localPort = socket.getLocalPort();
-        boundAddress = loopback;
-        closed = false;
-        acceptorThread = Thread.ofVirtual().name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
     }
 
     public int getLocalPort() {
@@ -91,23 +94,29 @@ public final class RemoteJdbcClientTunnel {
 
     private void acceptLoop() {
         final ServerSocket listener = serverSocket;
-        while (!closed) {
-            final Socket localSocket;
-            try {
-                localSocket = listener.accept();
-            } catch (final SocketException e) {
-                break;
-            } catch (final IOException e) {
-                if (!closed) {
-                    logger.log(Level.FINE, "JDBC tunnel accept failed", e);
+        try {
+            while (!closed) {
+                final Socket localSocket;
+                try {
+                    localSocket = listener.accept();
+                } catch (final SocketException e) {
+                    break;
+                } catch (final IOException e) {
+                    if (!closed) {
+                        logger.log(Level.FINE, "JDBC tunnel accept failed", e);
+                    }
+                    break;
                 }
-                break;
+                if (!registerLocal(localSocket)) {
+                    closeQuietly(localSocket);
+                    continue;
+                }
+                Thread.ofVirtual().name("jGnash JDBC Tunnel Connection").start(() -> handle(localSocket));
             }
-            if (!registerLocal(localSocket)) {
-                closeQuietly(localSocket);
-                continue;
-            }
-            Thread.ofVirtual().name("jGnash JDBC Tunnel Connection").start(() -> handle(localSocket));
+        } finally {
+            // Close the captured listener on every exit path, including an unexpected accept
+            // failure, so its bound port cannot keep accepting after the acceptor exits.
+            closeQuietly(listener);
         }
     }
 
@@ -188,34 +197,44 @@ public final class RemoteJdbcClientTunnel {
     }
 
     public void close() {
-        final List<Socket> sockets;
-        final Thread acceptor;
-        synchronized (this) {
-            if (closed) {
-                return;
+        synchronized (lifecycleLock) {
+            final List<Socket> sockets;
+            final Thread acceptor;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                sockets = new ArrayList<>(activeLocalSockets);
+                sockets.addAll(activeRemoteSockets);
+                activeLocalSockets.clear();
+                activeRemoteSockets.clear();
+                acceptor = acceptorThread;
+                acceptorThread = null;
+                if (serverSocket != null) {
+                    closeQuietly(serverSocket);
+                    serverSocket = null;
+                }
             }
-            closed = true;
-            sockets = new ArrayList<>(activeLocalSockets);
-            sockets.addAll(activeRemoteSockets);
-            activeLocalSockets.clear();
-            activeRemoteSockets.clear();
-            acceptor = acceptorThread;
-            acceptorThread = null;
-            if (serverSocket != null) {
-                closeQuietly(serverSocket);
-                serverSocket = null;
+            for (final Socket socket : sockets) {
+                closeQuietly(socket);
             }
-        }
-        for (final Socket socket : sockets) {
-            closeQuietly(socket);
-        }
-        if (acceptor != null && acceptor != Thread.currentThread()) {
-            try {
-                // Wait for the acceptor to observe the closed listener so the local port is
-                // guaranteed to stop accepting before close returns.
-                acceptor.join(TimeUnit.SECONDS.toMillis(5));
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (acceptor != null && acceptor != Thread.currentThread()) {
+                // Wait until the acceptor has observed closure and released the listener. Do not
+                // let interruption or a timeout return while the old port may still accept;
+                // concurrent close callers serialize on lifecycleLock and only return after the
+                // first closer has completed the teardown.
+                boolean interrupted = false;
+                while (acceptor.isAlive()) {
+                    try {
+                        acceptor.join();
+                    } catch (final InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }

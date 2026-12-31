@@ -321,6 +321,47 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     }
 
     @Test
+    void tunnelCloseWaitsForAcceptorAndRestartDoesNotReuseOldListener() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext clientContext =
+                RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
+        final RemoteJdbcClientTunnel tunnel = new RemoteJdbcClientTunnel("localhost", 1, clientContext);
+        tunnel.start();
+        final int oldPort = tunnel.getLocalPort();
+        final Thread firstCloser = new Thread(tunnel::close, "SecureTunnelCloserOne");
+        final Thread secondCloser = new Thread(tunnel::close, "SecureTunnelCloserTwo");
+        firstCloser.start();
+        secondCloser.start();
+        firstCloser.join(TimeUnit.SECONDS.toMillis(5));
+        secondCloser.join(TimeUnit.SECONDS.toMillis(5));
+        assertFalse(firstCloser.isAlive(), "first tunnel close must complete after acceptor teardown");
+        assertFalse(secondCloser.isAlive(), "concurrent tunnel close must wait for the same teardown");
+        assertThrows(IOException.class, () -> connectLocalPort(oldPort),
+                "closed tunnel port must reject new connections when close returns");
+
+        tunnel.start();
+        final int newPort = tunnel.getLocalPort();
+        try {
+            assertTrue(newPort > 0);
+            try (Socket accepted = new Socket()) {
+                accepted.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), newPort), 1000);
+            }
+            assertThrows(IOException.class, () -> connectLocalPort(oldPort),
+                    "restarted tunnel must not keep its old listener accepting");
+        } finally {
+            tunnel.close();
+        }
+        assertThrows(IOException.class, () -> connectLocalPort(newPort),
+                "restarted tunnel close must refuse new connections on return");
+    }
+
+    private static void connectLocalPort(final int port) throws IOException {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 1000);
+        }
+    }
+
+    @Test
     void internalDatabaseBackendsBindOnlyToLoopback() throws Exception {
         final char[] password = "Loopback-DB-Password-123".toCharArray();
         final String h2File = createH2Database("gateway-h2-loopback", password);

@@ -20,6 +20,7 @@ package jgnash.engine;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Locale;
@@ -28,10 +29,11 @@ import java.util.Locale;
  * Directory-entry durability barrier shared by ledger and attachment storage.
  *
  * <p>Unix filesystems persist a renamed directory entry only after the parent directory is
- * forced. Java's {@link FileChannel} cannot open a directory on Windows and always throws
- * {@link AccessDeniedException} there, so directory forcing is unavailable on that platform
- * and callers rely on NTFS metadata journaling while still forcing the file content itself.
- * Every other platform and failure remains fail-closed.</p>
+ * forced. Java's {@link FileChannel} cannot open a directory on Windows and throws
+ * {@link AccessDeniedException} when opening the channel there. Only that open-time failure on
+ * a validated NTFS file store is tolerated, relying on NTFS metadata journaling while callers
+ * still force the file content itself. Force and close failures, every non-NTFS filesystem, and
+ * every other platform remain fail-closed.</p>
  */
 public final class DirectoryDurability {
 
@@ -42,25 +44,36 @@ public final class DirectoryDurability {
     }
 
     public static void forceDirectory(final Path directory) throws IOException {
-        forceDirectory(directory, WINDOWS);
-    }
-
-    static void forceDirectory(final Path directory, final boolean windows) throws IOException {
         if (directory == null) {
             throw new IOException("Directory durability sync requires a directory");
         }
-        try (final FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-            channel.force(true);
+        final String fileStoreType = WINDOWS ? Files.getFileStore(directory).type() : null;
+        forceDirectory(directory, WINDOWS, fileStoreType);
+    }
+
+    static void forceDirectory(final Path directory, final boolean windows,
+                               final String fileStoreType) throws IOException {
+        if (directory == null) {
+            throw new IOException("Directory durability sync requires a directory");
+        }
+        final boolean tolerateWindowsOpenFailure = windows && "ntfs".equalsIgnoreCase(fileStoreType);
+        final FileChannel channel;
+        try {
+            channel = FileChannel.open(directory, StandardOpenOption.READ);
         } catch (final AccessDeniedException e) {
-            if (windows) {
+            if (tolerateWindowsOpenFailure) {
                 return;
             }
             throw e;
         } catch (final UnsupportedOperationException e) {
-            if (windows) {
+            if (tolerateWindowsOpenFailure) {
                 return;
             }
             throw new IOException("Directory durability sync is not supported by this filesystem", e);
+        }
+        // Once the channel is open, force and close failures are always fatal.
+        try (channel) {
+            channel.force(true);
         }
     }
 }

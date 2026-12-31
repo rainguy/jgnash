@@ -439,7 +439,7 @@ public class JpaNetworkServer {
             }
             Thread.sleep(25L);
         }
-        hsqlServer.stop();
+        hsqlServer.shutdown();
         throw new EngineException("HSQLDB backend did not start");
     }
 
@@ -667,7 +667,11 @@ public class JpaNetworkServer {
             }
             if (hsqlServer != null) {
                 try {
-                    hsqlServer.stop();
+                    // Server.stop() only releases the listener socket and returns while the
+                    // database is still shutting down asynchronously. Server.shutdown()
+                    // releases the catalog and waits for connection threads, so database
+                    // files are no longer locked when server cleanup returns.
+                    hsqlServer.shutdown();
                 } catch (final RuntimeException e) {
                     logger.log(Level.FINE, "Error stopping the HSQLDB backend", e);
                 }

@@ -453,6 +453,14 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         assertEquals("127.0.0.1", hsqlSocket.getInetAddress().getHostAddress());
         assertEquals("127.0.0.1", hsqlServer.getClass().getMethod("getAddress").invoke(hsqlServer),
                 "internal HSQLDB backend must configure loopback only");
+        hsqlHandle.close();
+        serverHandle = null;
+        final int shutdownState = Class.forName("org.hsqldb.server.ServerConstants")
+                .getField("SERVER_STATE_SHUTDOWN").getInt(null);
+        assertEquals(shutdownState,
+                hsqlServer.getClass().getMethod("getState").invoke(hsqlServer),
+                "internal HSQLDB backend must be fully shut down before server cleanup returns");
+        assertTrue(hsqlSocket.isClosed(), "internal HSQLDB listener must be closed by synchronous shutdown");
     }
 
     @Test

@@ -30,6 +30,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -453,6 +454,19 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         assertEquals("127.0.0.1", hsqlSocket.getInetAddress().getHostAddress());
         assertEquals("127.0.0.1", hsqlServer.getClass().getMethod("getAddress").invoke(hsqlServer),
                 "internal HSQLDB backend must configure loopback only");
+        hsqlHandle.close();
+        serverHandle = null;
+        final int shutdownState = Class.forName("org.hsqldb.server.ServerConstants")
+                .getField("SERVER_STATE_SHUTDOWN").getInt(null);
+        assertEquals(shutdownState,
+                hsqlServer.getClass().getMethod("getState").invoke(hsqlServer),
+                "internal HSQLDB backend must be fully shut down before server cleanup returns");
+        assertTrue(hsqlSocket.isClosed(), "internal HSQLDB listener must be closed by synchronous shutdown");
+        final String hsqlBase = hsqlFile.substring(0, hsqlFile.length() - ".script".length());
+        assertFalse(Files.exists(Path.of(hsqlBase + ".lck")),
+                "internal HSQLDB catalog lock file must be released by synchronous cleanup");
+        assertFalse(Files.exists(Path.of(hsqlBase + ".log")),
+                "internal HSQLDB log file must be closed by synchronous cleanup");
     }
 
     @Test

@@ -1061,6 +1061,75 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     }
 
     @Test
+    void staleGatewayGenerationBarrierFailureDoesNotPoisonRestartedGateway() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final CountDownLatch barrierEntered = new CountDownLatch(1);
+            final CountDownLatch releaseBarrier = new CountDownLatch(1);
+            final CountDownLatch barrierReturned = new CountDownLatch(1);
+            final AtomicInteger barrierCalls = new AtomicInteger();
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort <= 0) {
+                            return true;
+                        }
+                        if (barrierCalls.incrementAndGet() == 1) {
+                            barrierEntered.countDown();
+                            while (true) {
+                                try {
+                                    releaseBarrier.await();
+                                    break;
+                                } catch (final InterruptedException ignored) {
+                                    // simulate a barrier that ignores shutdown interruption
+                                }
+                            }
+                            barrierReturned.countDown();
+                            throw new IOException("stale generation backend barrier failure");
+                        }
+                        return true;
+                    });
+            gateway.start();
+            try {
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L, () -> { }, error -> { });
+                    assertTrue(barrierEntered.await(5, TimeUnit.SECONDS));
+                    assertNotNull(peer);
+                }
+                gateway.stop();
+                gateway.start();
+                releaseBarrier.countDown();
+                assertTrue(barrierReturned.await(5, TimeUnit.SECONDS));
+                Thread.sleep(150L);
+
+                final CountDownLatch confirmed = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                try (RemoteSecurityTestSupport.RawTlsClient fresh = connectRawGatewayClient(gatewayPort);
+                     Socket freshPeer = backend.accept()) {
+                    assertFalse(fresh.isClosedByPeer(),
+                            "a stale generation barrier failure must not fence the restarted gateway");
+                    assertNotNull(freshPeer);
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L,
+                            confirmed::countDown, failure::set);
+                    assertTrue(confirmed.await(5, TimeUnit.SECONDS),
+                            "restarted gateway fence must still confirm after stale barrier failure");
+                    assertNull(failure.get());
+                }
+            } finally {
+                releaseBarrier.countDown();
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
     void admittedRelayTeardownIsReservedAtAdmissionDespiteCapacityPressure() throws Exception {
         final RemoteLimits limits = bootLimits();
         final RemoteSecurityContext serverContext =

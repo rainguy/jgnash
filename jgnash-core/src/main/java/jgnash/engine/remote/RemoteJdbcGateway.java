@@ -107,6 +107,7 @@ public final class RemoteJdbcGateway {
 
     private static final class FenceState {
         private final String fingerprint;
+        private final long generation;
         private final List<GatewayRelayHandler> relays = new ArrayList<>();
         private final List<Runnable> confirmed = new ArrayList<>();
         private final List<Consumer<Throwable>> failed = new ArrayList<>();
@@ -117,8 +118,9 @@ public final class RemoteJdbcGateway {
         private boolean failedPermanently;
         private Throwable permanentFailure;
 
-        private FenceState(final String fingerprint) {
+        private FenceState(final String fingerprint, final long generation) {
             this.fingerprint = fingerprint;
+            this.generation = generation;
         }
     }
 
@@ -154,7 +156,14 @@ public final class RemoteJdbcGateway {
         synchronized (lifecycleLock) {
             final EventLoopGroup newBoss = new NioEventLoopGroup(1);
             final EventLoopGroup newWorkers = new NioEventLoopGroup();
-            stopped = false;
+            final long generation;
+            synchronized (identityFenceLock) {
+                generation = fenceEpoch.incrementAndGet();
+                stopped = false;
+                identityFences.clear();
+                activeRelays.clear();
+                pendingRelayTerminations.set(0);
+            }
             bossGroup = newBoss;
             workerGroup = newWorkers;
             final ServerBootstrap bootstrap = new ServerBootstrap();
@@ -171,7 +180,8 @@ public final class RemoteJdbcGateway {
                             final SslHandler sslHandler = new SslHandler(security.newServerEngine());
                             sslHandler.setHandshakeTimeoutMillis(limits.handshakeTimeoutMillis());
                             socketChannel.pipeline().addLast("ssl", sslHandler);
-                            final GatewayRelayHandler relayHandler = new GatewayRelayHandler(guard, newWorkers);
+                            final GatewayRelayHandler relayHandler = new GatewayRelayHandler(guard, newWorkers,
+                                    generation);
                             socketChannel.pipeline().addLast("relay", relayHandler);
                             sslHandler.handshakeFuture().addListener(future -> {
                                 if (future.isSuccess()) {
@@ -254,7 +264,7 @@ public final class RemoteJdbcGateway {
         synchronized (identityFenceLock) {
             FenceState existing = identityFences.get(fingerprint);
             if (existing == null) {
-                existing = new FenceState(fingerprint);
+                existing = new FenceState(fingerprint, fenceEpoch.get());
                 identityFences.put(fingerprint, existing);
                 if (stopped) {
                     existing.failedPermanently = true;
@@ -318,10 +328,10 @@ public final class RemoteJdbcGateway {
         }
     }
 
-    private ScheduledExecutorService fenceExecutor() {
+    private ScheduledExecutorService fenceExecutor(final long generation) {
         synchronized (fenceExecutorLock) {
-            if (stopped) {
-                throw new RejectedExecutionException("JDBC gateway is stopped");
+            if (stopped || fenceEpoch.get() != generation) {
+                throw new RejectedExecutionException("JDBC gateway generation is stopped");
             }
             if (fenceExecutor == null || fenceExecutor.isShutdown()) {
                 fenceExecutor = Executors.newScheduledThreadPool(2,
@@ -334,7 +344,7 @@ public final class RemoteJdbcGateway {
     private void scheduleFence(final FenceState state, final long timeoutMillis) {
         final ScheduledExecutorService executor;
         try {
-            executor = fenceExecutor();
+            executor = fenceExecutor(state.generation);
         } catch (final RuntimeException e) {
             failFencePermanently(state, e);
             return;
@@ -382,7 +392,7 @@ public final class RemoteJdbcGateway {
             state.callbackDrainScheduled = true;
         }
         try {
-            fenceExecutor().execute(() -> drainConfirmedCallbacks(state));
+            fenceExecutor(state.generation).execute(() -> drainConfirmedCallbacks(state));
         } catch (final RuntimeException e) {
             synchronized (identityFenceLock) {
                 state.callbackDrainScheduled = false;
@@ -422,15 +432,19 @@ public final class RemoteJdbcGateway {
         }
     }
 
-    private void failIdentityPermanently(final String fingerprint, final Throwable error) {
+    private void failIdentityPermanentlyIfCurrent(final String fingerprint, final Throwable error,
+                                                  final long generation) {
         if (fingerprint == null) {
             return;
         }
         FenceState state;
         synchronized (identityFenceLock) {
+            if (fenceEpoch.get() != generation) {
+                return;
+            }
             state = identityFences.get(fingerprint);
             if (state == null) {
-                state = new FenceState(fingerprint);
+                state = new FenceState(fingerprint, generation);
                 identityFences.put(fingerprint, state);
             }
         }
@@ -510,24 +524,29 @@ public final class RemoteJdbcGateway {
 
     private boolean registerRelay(final String fingerprint, final GatewayRelayHandler relay) {
         synchronized (identityFenceLock) {
-            if (stopped || identityFences.containsKey(fingerprint)
+            if (stopped || fenceEpoch.get() != relay.generation
+                    || identityFences.containsKey(fingerprint)
                     || !reservePendingTermination()) {
                 return false;
             }
             activeRelays.computeIfAbsent(fingerprint, ignored -> new HashSet<>()).add(relay);
             relay.teardownReserved = true;
-            relay.teardownReservationEpoch = fenceEpoch.get();
+            relay.teardownReservationEpoch = relay.generation;
             relay.registered = true;
             return true;
         }
     }
 
-    private void confirmRelayTermination(final String fingerprint, final GatewayRelayHandler relay) {
+    private void confirmRelayTermination(final String fingerprint, final GatewayRelayHandler relay,
+                                         final long generation) {
         if (fingerprint == null) {
             return;
         }
         FenceState drainState = null;
         synchronized (identityFenceLock) {
+            if (fenceEpoch.get() != generation) {
+                return;
+            }
             final Set<GatewayRelayHandler> active = activeRelays.get(fingerprint);
             if (active != null) {
                 active.remove(relay);
@@ -602,6 +621,7 @@ public final class RemoteJdbcGateway {
 
         private final RemotePreTlsGuard guard;
         private final EventLoopGroup relayWorkerGroup;
+        private final long generation;
         private final Object lock = new Object();
         private final Deque<ByteBuf> pending = new ArrayDeque<>();
         private final AtomicLong frontendToBackendBytes = new AtomicLong();
@@ -621,9 +641,11 @@ public final class RemoteJdbcGateway {
         private final AtomicBoolean terminationScheduled = new AtomicBoolean();
         private final CompletableFuture<Void> terminated = new CompletableFuture<>();
 
-        private GatewayRelayHandler(final RemotePreTlsGuard guard, final EventLoopGroup relayWorkerGroup) {
+        private GatewayRelayHandler(final RemotePreTlsGuard guard, final EventLoopGroup relayWorkerGroup,
+                                    final long generation) {
             this.guard = guard;
             this.relayWorkerGroup = relayWorkerGroup;
+            this.generation = generation;
         }
 
         @Override
@@ -915,11 +937,15 @@ public final class RemoteJdbcGateway {
                 return;
             }
             boolean stoppedNow;
+            boolean staleGeneration = false;
             boolean capacityExhausted = false;
             long reservationEpoch = 0L;
             synchronized (identityFenceLock) {
+                staleGeneration = fenceEpoch.get() != generation;
                 stoppedNow = stopped;
-                if (stoppedNow) {
+                if (staleGeneration) {
+                    teardownReserved = false;
+                } else if (stoppedNow) {
                     teardownReserved = false;
                 } else if (teardownReserved) {
                     // Admission already reserved this relay's teardown slot; ordinary close
@@ -927,10 +953,14 @@ public final class RemoteJdbcGateway {
                     teardownReserved = false;
                     reservationEpoch = teardownReservationEpoch;
                 } else if (reservePendingTermination()) {
-                    reservationEpoch = fenceEpoch.get();
+                    reservationEpoch = generation;
                 } else {
                     capacityExhausted = true;
                 }
+            }
+            if (staleGeneration) {
+                termination.completeExceptionally(new IllegalStateException("JDBC gateway generation stopped"));
+                return;
             }
             if (stoppedNow) {
                 termination.completeExceptionally(new IllegalStateException("JDBC gateway is stopped"));
@@ -941,7 +971,7 @@ public final class RemoteJdbcGateway {
                         "JDBC relay termination capacity exhausted; retaining identity fence");
                 termination.completeExceptionally(error);
                 if (fingerprint != null) {
-                    failIdentityPermanently(fingerprint, error);
+                    failIdentityPermanentlyIfCurrent(fingerprint, error, generation);
                 }
                 return;
             }
@@ -952,7 +982,7 @@ public final class RemoteJdbcGateway {
 
                 private void start() {
                     try {
-                        final ScheduledFuture<?> future = fenceExecutor().scheduleWithFixedDelay(
+                        final ScheduledFuture<?> future = fenceExecutor(generation).scheduleWithFixedDelay(
                                 this, 0L, FENCE_BARRIER_POLL_MILLIS, TimeUnit.MILLISECONDS);
                         scheduled.set(future);
                         if (settled.get()) {
@@ -966,6 +996,10 @@ public final class RemoteJdbcGateway {
                 @Override
                 public void run() {
                     if (settled.get()) {
+                        return;
+                    }
+                    if (fenceEpoch.get() != generation) {
+                        settle(false, new IllegalStateException("JDBC gateway generation stopped"));
                         return;
                     }
                     if (stopped) {
@@ -995,14 +1029,19 @@ public final class RemoteJdbcGateway {
                     if (future != null) {
                         future.cancel(false);
                     }
-                    releasePendingTermination(epoch);
+                    final boolean stale = fenceEpoch.get() != generation;
+                    if (!stale) {
+                        releasePendingTermination(epoch);
+                    }
                     if (success) {
-                        confirmRelayTermination(fingerprint, GatewayRelayHandler.this);
+                        if (!stale) {
+                            confirmRelayTermination(fingerprint, GatewayRelayHandler.this, generation);
+                        }
                         termination.complete(null);
                     } else {
                         termination.completeExceptionally(error);
-                        if (!stopped && fingerprint != null) {
-                            failIdentityPermanently(fingerprint, error);
+                        if (!stale && !stopped && fingerprint != null) {
+                            failIdentityPermanentlyIfCurrent(fingerprint, error, generation);
                         }
                     }
                 }

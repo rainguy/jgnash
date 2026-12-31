@@ -355,6 +355,9 @@ public final class AttachmentMigration {
                 throw new IOException("Attachment migration name collision for case-equivalent legacy "
                         + "references including '" + legacy + "'");
             }
+            final boolean sourceExists = Files.exists(source, LinkOption.NOFOLLOW_LINKS);
+            final boolean targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS);
+            final boolean resumedTarget = journalExists && journalMapping.containsKey(legacy);
             final List<String> sourceReferences = referencesByIdentity.get(sourceIdentity);
             if (sourceReferences != null) {
                 for (final String reference : sourceReferences) {
@@ -373,17 +376,19 @@ public final class AttachmentMigration {
                                 + "' -> '" + target + "'; stored attachment reference '" + reference
                                 + "' resolves to the migration target");
                     }
+                    if (!(resumedTarget && targetExists && !sourceExists)) {
+                        throw new IOException("Attachment migration name collision for '" + legacy
+                                + "' -> '" + target + "'; a transaction already references the migration "
+                                + "target and the journaled move is not in a consistent recovery state");
+                    }
                 }
             }
-            final boolean sourceExists = Files.exists(source, LinkOption.NOFOLLOW_LINKS);
-            final boolean targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS);
             if (sourceExists) {
                 requireRegular(source, "Legacy attachment '" + legacy + "'");
             }
             if (targetExists) {
                 requireRegular(targetPath, "Attachment migration target '" + target + "'");
             }
-            final boolean resumedTarget = journalExists && journalMapping.containsKey(legacy);
             if (sourceExists && targetExists) {
                 throw new IOException("Attachment migration name collision for '" + legacy + "' -> '"
                         + target + "'; both the legacy and target files exist");

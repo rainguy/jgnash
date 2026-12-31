@@ -116,6 +116,9 @@ class JpaConfiguration {
         properties.setProperty(JAVAX_PERSISTENCE_JDBC_URL, urlBuilder.toString());
         properties.setProperty(JAVAX_PERSISTENCE_JDBC_USER, DEFAULT_USER);
         properties.setProperty(JAVAX_PERSISTENCE_JDBC_PASSWORD, new String(password));
+        if (dataStoreType == DataStoreType.HSQL_DATABASE) {
+            JpaDatabasePaths.registerHsql(urlBuilder.toString(), FileUtils.stripFileExtension(fileName));
+        }
 
         return properties;
     }

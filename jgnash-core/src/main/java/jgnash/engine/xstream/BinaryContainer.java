@@ -24,8 +24,10 @@ import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -64,6 +66,59 @@ class BinaryContainer extends AbstractXStreamContainer {
     @Override
     void commit() {
         writeBinary();
+    }
+
+    @Override
+    void commitDurably() throws IOException {
+        readWriteLock.writeLock().lock();
+        try {
+            ensureOpen();
+            final List<StoredObject> list = storableObjects();
+            final Path parent = path.toAbsolutePath().getParent();
+            if (parent == null) {
+                throw new IOException("Binary durability barrier requires a parent directory");
+            }
+            releaseFileLock();
+            Path temp = null;
+            try {
+                temp = Files.createTempFile(parent, "." + path.getFileName() + ".", ".tmp");
+                try (final OutputStream os = new BufferedOutputStream(Files.newOutputStream(temp))) {
+                    final XStream xstream = configureXStream(new XStreamOut(
+                            new PureJavaReflectionProvider(), new BinaryStreamDriver()));
+                    try (final ObjectOutputStream out = xstream.createObjectOutputStream(os)) {
+                        out.writeObject(list);
+                        out.flush();
+                    }
+                    os.flush();
+                }
+                forceFileDurably(temp);
+                try {
+                    Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (final AtomicMoveNotSupportedException e) {
+                    throw new IOException("Atomic binary database replacement is not supported", e);
+                }
+                temp = null;
+                forceParentDirectoryDurably(path);
+            } catch (final IOException e) {
+                throw e;
+            } catch (final RuntimeException e) {
+                throw new IOException("Unable to write durable binary database", e);
+            } finally {
+                if (temp != null) {
+                    try {
+                        Files.deleteIfExists(temp);
+                    } catch (final IOException ignored) {
+                        // best effort temp cleanup
+                    }
+                }
+                if (!acquireFileLock()) { // lock the file on open
+                    Logger.getLogger(BinaryContainer.class.getName()).severe("Could not acquire the file lock");
+                }
+            }
+        } finally {
+            readWriteLock.writeLock().unlock();
+        }
     }
 
     private synchronized void writeBinary() {

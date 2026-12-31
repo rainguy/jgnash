@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -47,6 +48,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
     private volatile AttachmentTransferClient fileClient;
     private final Object lookupLock = new Object();
     private final Set<LookupFuture> activeLookups = new HashSet<>();
+    private final Set<Path> deliveredResults = ConcurrentHashMap.newKeySet();
     private boolean disconnected;
     private boolean cacheCleanupPending;
 
@@ -277,6 +279,11 @@ public class DistributedAttachmentManager implements AttachmentManager {
                     || future.isCancelled() || future.isDone()) {
                 return;
             }
+            if (result != null) {
+                // Retain the delivered cache file across disconnect cleanup so the caller can
+                // open the path returned by the completed future.
+                deliveredResults.add(result.toAbsolutePath().normalize());
+            }
             future.complete(result);
         }
     }
@@ -375,19 +382,32 @@ public class DistributedAttachmentManager implements AttachmentManager {
         if (cacheRoot == null) {
             return;
         }
+        boolean retained = false;
         try (final DirectoryStream<Path> stream = Files.newDirectoryStream(cacheRoot)) {
             for (final Path path : stream) {
-                if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                    Files.deleteIfExists(path);
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
                 }
+                final Path normalized = path.toAbsolutePath().normalize();
+                if (deliveredResults.contains(normalized)) {
+                    if (!retained) {
+                        cacheRoot.toFile().deleteOnExit();
+                    }
+                    normalized.toFile().deleteOnExit();
+                    retained = true;
+                    continue;
+                }
+                Files.deleteIfExists(path);
             }
         } catch (final IOException e) {
             logger.log(Level.FINE, "Unable to clean attachment cache", e);
         }
-        try {
-            Files.deleteIfExists(cacheRoot);
-        } catch (final IOException e) {
-            logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
+        if (!retained) {
+            try {
+                Files.deleteIfExists(cacheRoot);
+            } catch (final IOException e) {
+                logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
+            }
         }
     }
 }

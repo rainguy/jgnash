@@ -50,6 +50,7 @@ import jgnash.engine.SecurityHistoryEvent;
 import jgnash.engine.SecurityHistoryNode;
 import jgnash.engine.SecurityNode;
 import jgnash.engine.StoredObject;
+import jgnash.engine.StoredObjectComparator;
 import jgnash.engine.Tag;
 import jgnash.engine.Transaction;
 import jgnash.engine.TransactionEntry;
@@ -63,6 +64,7 @@ import jgnash.engine.TransactionEntrySellX;
 import jgnash.engine.TransactionEntrySplitX;
 import jgnash.engine.budget.Budget;
 import jgnash.engine.budget.BudgetGoal;
+import jgnash.engine.recurring.Reminder;
 import jgnash.time.Period;
 import jgnash.util.FileLocker;
 import jgnash.util.FileUtils;
@@ -93,6 +95,7 @@ abstract class AbstractXStreamContainer {
 	final List<StoredObject> objects = new ArrayList<>();
     final ReadWriteLock readWriteLock = new ReentrantReadWriteLock(true);
     final Path path;
+    private volatile boolean closed;
 
     private final FileLocker fileLocker = new FileLocker();
 
@@ -249,22 +252,46 @@ abstract class AbstractXStreamContainer {
     abstract void commit();
 
     /**
-     * Forces the committed XStream backing file and its directory entry to durable storage.
+     * Writes the full container state through a checked temporary file, fsyncs it, atomically
+     * replaces the backing file, and fsyncs the parent directory. Rejects a closed container
+     * before writing anything.
      *
-     * @throws IOException if the backing file cannot be confirmed durable
+     * @throws IOException if the container is closed or the write/durability barrier fails
      */
-    void syncDurably() throws IOException {
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("XStream durability barrier requires a regular database file");
+    abstract void commitDurably() throws IOException;
+
+    final void ensureOpen() throws IOException {
+        if (closed) {
+            throw new IOException("XStream database is closed");
         }
+    }
+
+    final List<StoredObject> storableObjects() {
+        final List<StoredObject> list = new ArrayList<>();
+        list.addAll(query(objects, Budget.class));
+        list.addAll(query(objects, Config.class));
+        list.addAll(query(objects, CommodityNode.class));
+        list.addAll(query(objects, ExchangeRate.class));
+        list.addAll(query(objects, RootAccount.class));
+        list.addAll(query(objects, Reminder.class));
+        list.addAll(query(objects, Tag.class));
+        list.removeIf(StoredObject::isMarkedForRemoval);
+        list.sort(new StoredObjectComparator());
+        return list;
+    }
+
+    static void forceFileDurably(final Path file) throws IOException {
         try {
-            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
                 channel.force(true);
             }
         } catch (final IOException | UnsupportedOperationException e) {
             throw new IOException("XStream durability barrier could not sync the database file", e);
         }
-        final Path parent = path.toAbsolutePath().getParent();
+    }
+
+    static void forceParentDirectoryDurably(final Path file) throws IOException {
+        final Path parent = file.toAbsolutePath().getParent();
         if (parent == null) {
             throw new IOException("XStream durability barrier requires a parent directory");
         }
@@ -335,6 +362,12 @@ abstract class AbstractXStreamContainer {
     }
 
     void close() {
+        readWriteLock.writeLock().lock();
+        try {
+            closed = true;
+        } finally {
+            readWriteLock.writeLock().unlock();
+        }
         releaseFileLock();
     }
 

@@ -192,6 +192,7 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
                 throw new IOException("JPA provider did not expose a JDBC session for attachment durability barrier");
             }
             final AtomicReference<SQLException> sqlFailure = new AtomicReference<>();
+            final AtomicReference<String> hsqlUrl = new AtomicReference<>();
             try {
                 session.doWork(connection -> {
                     try {
@@ -199,6 +200,7 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
                         final String barrier;
                         if (product != null && product.toUpperCase(Locale.ROOT).contains("HSQL")) {
                             barrier = "CHECKPOINT";
+                            hsqlUrl.set(connection.getMetaData().getURL());
                         } else if (product != null && product.toUpperCase(Locale.ROOT).contains("H2")) {
                             barrier = "CHECKPOINT SYNC";
                         } else {
@@ -219,6 +221,11 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
             final SQLException failure = sqlFailure.get();
             if (failure != null) {
                 throw new IOException("Unable to confirm durable attachment reference commit", failure);
+            }
+            if (hsqlUrl.get() != null) {
+                // HSQLDB's CHECKPOINT writer logs and swallows force IOException failures, so
+                // confirm durability directly against the database files before returning.
+                JpaDatabasePaths.syncHsqlDatabaseFiles(hsqlUrl.get());
             }
         } catch (final RuntimeException e) {
             throw new IOException("Unable to confirm durable attachment reference commit", e);

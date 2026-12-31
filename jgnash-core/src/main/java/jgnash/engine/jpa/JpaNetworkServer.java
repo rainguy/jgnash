@@ -401,6 +401,8 @@ public class JpaNetworkServer {
                     hsqlServer.setDatabasePath(0, "file:" + basePath);
                     hsqlServer.start();
                     waitForHsqlOnline(hsqlServer);
+                    JpaDatabasePaths.registerHsql("jdbc:hsqldb:hsql://" + LOOPBACK + ":" + backendPort
+                            + "/" + JpaConfiguration.UNIT_NAME, basePath);
                     logger.log(Level.INFO,
                             "Internal loopback HSQLDB backend started on port: {0}", backendPort);
                     return new DatabaseBackend(backendPort, null, hsqlServer);

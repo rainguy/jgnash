@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.LocalDate;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -41,9 +42,11 @@ import jgnash.engine.jpa.JpaHsqlDataStore;
 import jgnash.engine.remote.RemoteLimits;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -359,6 +362,108 @@ class AttachmentMigrationSecurityTest {
         assertEquals(target, recovered.get("r\u00e9sum\u00e9.pdf"));
         assertFalse(Files.exists(AttachmentMigration.journalPath(root)),
                 "successful barrier confirmation must remove the recovery journal");
+    }
+
+    @Test
+    void migrationDestinationAlreadyReferencedByAnotherTransactionIsRejected() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-target-ref"), limits());
+        final Path root = store.ensureRoot();
+        final String legacy = "r\u00e9sum\u00e9.pdf";
+        final String target = AttachmentMigration.migratedName(legacy, 128);
+        Files.writeString(root.resolve(legacy), "legacy-data");
+        final LedgerContext ledger = createLedger("target-ref-ledger", legacy, target);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("collision")
+                        || failure.getMessage().contains("already references"),
+                "existing destination reference must be rejected: " + failure.getMessage());
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)),
+                "destination reference rejection must occur before writing a journal");
+        assertTrue(Files.exists(root.resolve(legacy)));
+        assertFalse(Files.exists(root.resolve(target)),
+                "rejected migration must not place a different attachment at the referenced target");
+        assertEquals(legacy,
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+        assertEquals(target,
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
+    void journalRecoveryWithAlreadyCommittedTargetReferencesCompletes() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-target-recovery"), limits());
+        final Path root = store.ensureRoot();
+        final String legacy = "r\u00e9sum\u00e9.pdf";
+        final String target = AttachmentMigration.migratedName(legacy, 128);
+        Files.writeString(root.resolve(target), "recovered-data");
+        final LedgerContext ledger = createLedger("target-recovery-ledger", legacy, "valid-attachment.txt");
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put(legacy, target);
+        AttachmentMigration.writeJournal(AttachmentMigration.journalPath(root), mapping);
+        ledger.engine.updateTransactionAttachments(Map.of(ledger.first.getUuid(), target));
+
+        final Map<String, String> recovered = AttachmentMigration.migrate(store, ledger.engine);
+        assertEquals(target, recovered.get(legacy));
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)));
+        assertTrue(Files.exists(root.resolve(target)));
+        assertFalse(Files.exists(root.resolve(legacy)));
+        assertEquals(target,
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+    }
+
+    @Test
+    void xstreamFailedDurableFlushRetainsJournalUntilConfirmed() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-xml-flush"), limits());
+        final Path root = store.ensureRoot();
+        final String legacy = "caf\u00e9.txt";
+        final String target = AttachmentMigration.migratedName(legacy, 128);
+        Files.writeString(root.resolve(legacy), "xml-data");
+        final Path ledgerDir = Files.createDirectories(tempDir.resolve("xml-flush-ledger"));
+        final Path database = ledgerDir.resolve("flush-failure.xml");
+        final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                EngineFactory.EMPTY_PASSWORD, DataStoreType.XML);
+        assertNotNull(engine);
+        final LedgerContext ledger = populateLedger(engine, legacy, "valid-attachment.txt");
+        try {
+            Files.setPosixFilePermissions(ledgerDir, PosixFilePermissions.fromString("r-x------"));
+            final IOException failure = assertThrows(IOException.class,
+                    () -> AttachmentMigration.migrate(store, ledger.engine));
+            assertTrue(failure.getMessage().contains("journal retained"),
+                    "failed XStream durability flush must report the retained journal: "
+                            + failure.getMessage());
+            assertTrue(Files.exists(AttachmentMigration.journalPath(root)),
+                    "migration journal must remain when the checked XStream flush fails");
+            assertTrue(Files.exists(root.resolve(target)));
+            assertFalse(Files.exists(root.resolve(legacy)));
+        } finally {
+            Files.setPosixFilePermissions(ledgerDir, PosixFilePermissions.fromString("rwx------"));
+        }
+        final Map<String, String> recovered = AttachmentMigration.migrate(store, ledger.engine);
+        assertEquals(target, recovered.get(legacy));
+        assertFalse(Files.exists(AttachmentMigration.journalPath(root)));
+        assertEquals(target,
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+    }
+
+    @Test
+    void closedXStreamStoresRejectDurabilityBarrierWithoutRewriting() throws Exception {
+        for (final DataStoreType type : new DataStoreType[]{DataStoreType.XML, DataStoreType.BINARY_XSTREAM}) {
+            final Path ledgerDir = Files.createDirectories(tempDir.resolve("closed-" + type.name().toLowerCase()));
+            final Path database = ledgerDir.resolve("closed." + type.getDataStore().getFileExt());
+            final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                    EngineFactory.EMPTY_PASSWORD, type);
+            assertNotNull(engine);
+            final LedgerContext ledger = populateLedger(engine, "first.txt", "second.txt");
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+            final byte[] before = Files.readAllBytes(database);
+            final IOException failure = assertThrows(IOException.class,
+                    ledger.engine::confirmAttachmentReferencesDurable);
+            assertTrue(failure.getMessage().contains("closed"),
+                    "closed store durability barrier must fail closed: " + failure.getMessage());
+            assertArrayEquals(before, Files.readAllBytes(database),
+                    "closed store durability barrier must not rewrite the ledger: " + type);
+        }
     }
 
     @Test

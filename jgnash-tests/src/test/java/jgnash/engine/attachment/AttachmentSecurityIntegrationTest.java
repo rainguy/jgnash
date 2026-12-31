@@ -2648,13 +2648,17 @@ class AttachmentSecurityIntegrationTest {
             assertTrue(Files.exists(marker),
                     "cache cleanup must be deferred while a committed move is unresolved");
 
-            final Path outcome = tempDir.resolve("disconnect-outcome.bin");
+            final Path outcome = cacheDir.resolve("disconnect.bin");
             Files.writeString(outcome, "committed-outcome");
             download.complete(outcome);
-            assertEquals(outcome, lookup.get(5, TimeUnit.SECONDS),
+            final Path delivered = lookup.get(5, TimeUnit.SECONDS);
+            assertEquals(outcome, delivered,
                     "disconnect must report the committed transfer outcome instead of failure");
+            assertEquals("committed-outcome", Files.readString(delivered),
+                    "the delivered in-cache result must remain readable after disconnect cleanup");
             await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(marker));
-            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+            assertTrue(Files.exists(delivered),
+                    "delivered result must survive deferred cache cleanup for caller handoff");
         } finally {
             manager.disconnectFromServer();
         }

@@ -95,8 +95,7 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
 
     @Override
     public void confirmAttachmentReferencesDurable() throws IOException {
-        commitAndReset();
-        container.syncDurably();
+        container.commitDurably();
     }
 
     @Override

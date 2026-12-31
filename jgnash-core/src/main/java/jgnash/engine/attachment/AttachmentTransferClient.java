@@ -512,8 +512,14 @@ class AttachmentTransferClient {
                 if (state.deadline != null) {
                     state.deadline.cancel(false);
                 }
-                downloads.remove(state.requestId, state);
-                state.future.complete(finalPath);
+                try {
+                    // Keep the committed state tracked while completion callbacks run so a
+                    // concurrent disconnect lets the serial worker finish the handoff instead
+                    // of interrupting it.
+                    state.future.complete(finalPath);
+                } finally {
+                    downloads.remove(state.requestId, state);
+                }
             } catch (final IOException e) {
                 if (state.lifecycle.compareAndSet(DOWNLOAD_COMMITTED, DOWNLOAD_CANCELLED)) {
                     finishCancelled(state, e);

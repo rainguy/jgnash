@@ -362,13 +362,19 @@ public class DistributedAttachmentManager implements AttachmentManager {
         } finally {
             endHandoff();
         }
+        boolean discard = false;
         synchronized (future.lock) {
             if (future.cancelBeforeDownload || future.closedBeforeDownload
                     || future.isCancelled() || future.isDone()) {
-                discardDeliveredResult(handoff);
-                return;
+                discard = true;
+            } else {
+                future.complete(handoff);
             }
-            future.complete(handoff);
+        }
+        if (discard) {
+            // Decide under the monitor, then perform the unlink outside it so disconnect or
+            // cancellation never waits on stalled storage I/O.
+            discardDeliveredResult(handoff);
         }
     }
 
@@ -428,7 +434,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
         deliveredByName.computeIfAbsent(name, ignored -> ConcurrentHashMap.newKeySet()).add(handoff);
     }
 
-    private void discardDeliveredResult(final Path handoff) {
+    void discardDeliveredResult(final Path handoff) {
         if (handoff == null) {
             return;
         }

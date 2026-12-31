@@ -2774,6 +2774,82 @@ class AttachmentSecurityIntegrationTest {
         }
     }
 
+    @Test
+    void committedDownloadHandoffSurvivesDisconnectWithoutInterruption() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-handoff-disconnect");
+        final Path serverFile = attachmentRoot.resolve("interruptible.bin");
+        Files.writeString(serverFile, "interruptible-content");
+        final InterruptibleHandoffManager manager = new InterruptibleHandoffManager("localhost", port,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        try {
+            assertTrue(manager.connectToServer());
+            final Future<Path> lookup = manager.getAttachment("interruptible.bin");
+            assertTrue(manager.copyStarted.await(5, TimeUnit.SECONDS),
+                    "download completion must reach the handoff copy on the serial worker");
+            assertTimeout(Duration.ofSeconds(2), manager::disconnectFromServer,
+                    "disconnect must not wait for the committed handoff copy");
+            Thread.sleep(200);
+            assertFalse(manager.copyInterrupted,
+                    "disconnect must allow a committed handoff copy to finish");
+            assertFalse(lookup.isDone(),
+                    "disconnect must not complete a committed lookup with a failed handoff");
+            manager.allowCopy.countDown();
+            final Path delivered = lookup.get(5, TimeUnit.SECONDS);
+            assertNotNull(delivered, "committed handoff must remain available after disconnect");
+            assertFalse(delivered.startsWith(cacheDir));
+            assertEquals("interruptible-content", Files.readString(delivered));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+            assertTrue(Files.exists(delivered));
+        } finally {
+            manager.allowCopy.countDown();
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void stalledDiscardDoesNotHoldLookupMonitor() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final StalledDiscardManager manager = new StalledDiscardManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path deliveredRoot = (Path) getField(manager, "deliveredAttachmentPath");
+        Files.writeString(cacheDir.resolve("discard.bin"), "discard-content");
+        try {
+            final Future<Path> lookup = manager.getAttachment("discard.bin");
+            assertTrue(manager.copyStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(lookup.cancel(true),
+                    "caller cancellation must win while the cached handoff copy is stalled");
+            manager.allowCopy.countDown();
+            assertTrue(manager.discardStarted.await(5, TimeUnit.SECONDS),
+                    "canceled lookup must enter handoff discard after the copy settles");
+            assertTrue(lookup.isDone());
+            assertTimeout(Duration.ofSeconds(2),
+                    () -> assertFalse(lookup.cancel(true),
+                            "completed lookup cancellation must not acquire a held monitor"));
+            manager.allowDiscard.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> directoryEmpty(deliveredRoot));
+            assertTimeout(Duration.ofSeconds(2), manager::disconnectFromServer,
+                    "disconnect must not wait for stalled storage I/O");
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+        } finally {
+            manager.allowCopy.countDown();
+            manager.allowDiscard.countDown();
+            manager.disconnectFromServer();
+        }
+    }
+
     private static boolean directoryEmpty(final Path directory) {
         try (Stream<Path> entries = Files.list(directory)) {
             return entries.findAny().isEmpty();
@@ -2827,6 +2903,72 @@ class AttachmentSecurityIntegrationTest {
                 throw new IllegalStateException("interrupted waiting to release handoff copy", e);
             }
             return super.copyDeliveredResult(source, deliveredRoot);
+        }
+    }
+
+    private static class InterruptibleHandoffManager extends DistributedAttachmentManager {
+        private final CountDownLatch copyStarted = new CountDownLatch(1);
+        private final CountDownLatch allowCopy = new CountDownLatch(1);
+        private volatile boolean copyInterrupted;
+
+        private InterruptibleHandoffManager(final String host, final int port,
+                                            final RemoteSecurityContext security) {
+            super(host, port, security);
+        }
+
+        @Override
+        Path copyDeliveredResult(final Path source, final Path deliveredRoot) {
+            copyStarted.countDown();
+            try {
+                if (!allowCopy.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting to release handoff copy");
+                }
+            } catch (final InterruptedException e) {
+                copyInterrupted = true;
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("handoff copy was interrupted", e);
+            }
+            return super.copyDeliveredResult(source, deliveredRoot);
+        }
+    }
+
+    private static final class StalledDiscardManager extends DistributedAttachmentManager {
+        private final CountDownLatch copyStarted = new CountDownLatch(1);
+        private final CountDownLatch allowCopy = new CountDownLatch(1);
+        private final CountDownLatch discardStarted = new CountDownLatch(1);
+        private final CountDownLatch allowDiscard = new CountDownLatch(1);
+
+        private StalledDiscardManager(final String host, final int port,
+                                      final RemoteSecurityContext security) {
+            super(host, port, security);
+        }
+
+        @Override
+        Path copyDeliveredResult(final Path source, final Path deliveredRoot) {
+            copyStarted.countDown();
+            try {
+                if (!allowCopy.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting to release handoff copy");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting to release handoff copy", e);
+            }
+            return super.copyDeliveredResult(source, deliveredRoot);
+        }
+
+        @Override
+        void discardDeliveredResult(final Path handoff) {
+            discardStarted.countDown();
+            try {
+                if (!allowDiscard.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting to release handoff discard");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting to release handoff discard", e);
+            }
+            super.discardDeliveredResult(handoff);
         }
     }
 

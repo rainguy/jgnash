@@ -56,8 +56,7 @@ public class BinaryXStreamDataStore implements DataStore {
      */
     @Override
     public void closeEngine() {
-        container.commit(); // force a commit
-        container.close();
+        container.commitAndClose(); // force a commit serialized with in-flight batches
 
         container = null;
     }

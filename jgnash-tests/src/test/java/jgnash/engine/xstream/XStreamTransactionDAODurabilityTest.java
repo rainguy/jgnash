@@ -18,7 +18,9 @@
 package jgnash.engine.xstream;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -35,6 +37,7 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -108,6 +111,230 @@ class XStreamTransactionDAODurabilityTest {
         assertEquals(List.of("legacy-name.txt"), container.committedAttachments,
                 "ordinary writer may only publish the rolled-back legacy reference");
         assertEquals("legacy-name.txt", transaction.getAttachment());
+    }
+
+    @Test
+    void closeEngineXmlCommitWaitsForInFlightBatchMutation() throws Exception {
+        final MutationPauseTransaction first = new MutationPauseTransaction();
+        first.setAttachment("legacy-one.txt");
+        final MutationPauseTransaction second = new MutationPauseTransaction();
+        second.setAttachment("legacy-two.txt");
+        final CountDownLatch mutationEntered = new CountDownLatch(1);
+        final CountDownLatch allowMutation = new CountDownLatch(1);
+        second.enablePause("new-two.txt", mutationEntered, allowMutation);
+        final ClosePausingContainer container = new ClosePausingContainer(
+                tempDir.resolve("close-ledger.xml"), first, second);
+        final XMLDataStore store = new XMLDataStore();
+        setContainer(store, container);
+
+        assertCloseCommitSerialized(store, container, first, second, mutationEntered, allowMutation);
+    }
+
+    @Test
+    void closeEngineBinaryCommitWaitsForInFlightBatchMutation() throws Exception {
+        final MutationPauseTransaction first = new MutationPauseTransaction();
+        first.setAttachment("legacy-one.txt");
+        final MutationPauseTransaction second = new MutationPauseTransaction();
+        second.setAttachment("legacy-two.txt");
+        final CountDownLatch mutationEntered = new CountDownLatch(1);
+        final CountDownLatch allowMutation = new CountDownLatch(1);
+        second.enablePause("new-two.txt", mutationEntered, allowMutation);
+        final ClosePausingBinaryContainer container = new ClosePausingBinaryContainer(
+                tempDir.resolve("close-ledger.bxds"), first, second);
+        final BinaryXStreamDataStore store = new BinaryXStreamDataStore();
+        setContainer(store, container);
+
+        assertCloseCommitSerialized(store, container, first, second, mutationEntered, allowMutation);
+    }
+
+    private static void assertCloseCommitSerialized(final Object store,
+                                                    final SnapshotSource container,
+                                                    final MutationPauseTransaction first,
+                                                    final MutationPauseTransaction second,
+                                                    final CountDownLatch mutationEntered,
+                                                    final CountDownLatch allowMutation)
+            throws Exception {
+        final XStreamTransactionDAO dao = new XStreamTransactionDAO(container.container());
+        final Map<UUID, String> updates = new LinkedHashMap<>();
+        updates.put(first.getUuid(), "new-one.txt");
+        updates.put(second.getUuid(), "new-two.txt");
+
+        final CountDownLatch batchDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> batchFailure = new AtomicReference<>();
+        final Thread batchWriter = new Thread(() -> {
+            try {
+                dao.updateTransactionAttachments(updates);
+            } catch (final Throwable e) {
+                batchFailure.set(e);
+            } finally {
+                batchDone.countDown();
+            }
+        }, "close-race-batch-writer");
+        batchWriter.start();
+        assertTrue(mutationEntered.await(5, TimeUnit.SECONDS),
+                "batch must pause after mutating the first reference");
+
+        final CountDownLatch closeStarted = new CountDownLatch(1);
+        final CountDownLatch closeDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> closeFailure = new AtomicReference<>();
+        final Thread closer = new Thread(() -> {
+            closeStarted.countDown();
+            try {
+                if (store instanceof XMLDataStore xmlStore) {
+                    xmlStore.closeEngine();
+                } else {
+                    ((BinaryXStreamDataStore) store).closeEngine();
+                }
+            } catch (final Throwable e) {
+                closeFailure.set(e);
+            } finally {
+                closeDone.countDown();
+            }
+        }, "close-race-closer");
+        closer.start();
+        assertTrue(closeStarted.await(5, TimeUnit.SECONDS));
+        assertFalse(closeDone.await(200, TimeUnit.MILLISECONDS),
+                "closeEngine must wait for the checked batch before committing");
+        assertTrue(container.snapshots().isEmpty(),
+                "closeEngine commit must not observe the half-mutated batch");
+
+        allowMutation.countDown();
+        assertTrue(batchDone.await(5, TimeUnit.SECONDS));
+        assertNull(batchFailure.get());
+        assertTrue(closeDone.await(5, TimeUnit.SECONDS));
+        assertNull(closeFailure.get());
+
+        final List<List<String>> snapshots = container.snapshots();
+        assertNotNull(snapshots);
+        assertFalse(snapshots.isEmpty());
+        for (final List<String> snapshot : snapshots) {
+            assertEquals(List.of("new-one.txt", "new-two.txt"), snapshot,
+                    "close and batch commits must only publish complete reference sets");
+        }
+    }
+
+    private static void setContainer(final Object store, final Object container) throws Exception {
+        final Field field = store.getClass().getDeclaredField("container");
+        field.setAccessible(true);
+        field.set(store, container);
+    }
+
+    private interface SnapshotSource {
+        AbstractXStreamContainer container();
+
+        List<List<String>> snapshots();
+    }
+
+    private static final class MutationPauseTransaction extends Transaction {
+        private volatile String pauseValue;
+        private volatile CountDownLatch gateEntered;
+        private volatile CountDownLatch gateAllowed;
+
+        private void enablePause(final String value, final CountDownLatch entered,
+                                 final CountDownLatch allowed) {
+            this.pauseValue = value;
+            this.gateEntered = entered;
+            this.gateAllowed = allowed;
+        }
+
+        @Override
+        public void setAttachment(final String attachment) {
+            final String target = pauseValue;
+            if (target != null && target.equals(attachment) && gateEntered != null) {
+                pauseValue = null;
+                gateEntered.countDown();
+                try {
+                    if (!gateAllowed.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("timed out waiting to release batch mutation");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted waiting to release batch mutation", e);
+                }
+            }
+            super.setAttachment(attachment);
+        }
+    }
+
+    private static final class ClosePausingContainer extends XMLContainer implements SnapshotSource {
+        private final List<List<String>> snapshots = new CopyOnWriteArrayList<>();
+        private final Transaction first;
+        private final Transaction second;
+
+        private ClosePausingContainer(final Path path, final Transaction first,
+                                      final Transaction second) {
+            super(path);
+            this.first = first;
+            this.second = second;
+            objects.add(first);
+            objects.add(second);
+        }
+
+        private void recordSnapshot() {
+            snapshots.add(List.of(String.valueOf(first.getAttachment()),
+                    String.valueOf(second.getAttachment())));
+        }
+
+        @Override
+        void commit() {
+            recordSnapshot();
+        }
+
+        @Override
+        void commitDurably() {
+            recordSnapshot();
+        }
+
+        @Override
+        public AbstractXStreamContainer container() {
+            return this;
+        }
+
+        @Override
+        public List<List<String>> snapshots() {
+            return snapshots;
+        }
+    }
+
+    private static final class ClosePausingBinaryContainer extends BinaryContainer
+            implements SnapshotSource {
+        private final List<List<String>> snapshots = new CopyOnWriteArrayList<>();
+        private final Transaction first;
+        private final Transaction second;
+
+        private ClosePausingBinaryContainer(final Path path, final Transaction first,
+                                            final Transaction second) {
+            super(path);
+            this.first = first;
+            this.second = second;
+            objects.add(first);
+            objects.add(second);
+        }
+
+        private void recordSnapshot() {
+            snapshots.add(List.of(String.valueOf(first.getAttachment()),
+                    String.valueOf(second.getAttachment())));
+        }
+
+        @Override
+        void commit() {
+            recordSnapshot();
+        }
+
+        @Override
+        void commitDurably() {
+            recordSnapshot();
+        }
+
+        @Override
+        public AbstractXStreamContainer container() {
+            return this;
+        }
+
+        @Override
+        public List<List<String>> snapshots() {
+            return snapshots;
+        }
     }
 
     private static final class PausingTransaction extends Transaction {

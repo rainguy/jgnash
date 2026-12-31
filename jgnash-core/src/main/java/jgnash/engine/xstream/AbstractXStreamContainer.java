@@ -249,6 +249,20 @@ abstract class AbstractXStreamContainer {
         fileLocker.release();
     }
 
+    /**
+     * Commits the final state and closes the container while holding the shared commit lock so
+     * an in-flight checked attachment reference batch cannot be partially persisted.
+     */
+    final void commitAndClose() {
+        AbstractXStreamDAO.commitLock.lock();
+        try {
+            commit();
+            close();
+        } finally {
+            AbstractXStreamDAO.commitLock.unlock();
+        }
+    }
+
     abstract void commit();
 
     /**

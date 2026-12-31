@@ -25,6 +25,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import io.netty.channel.ChannelFuture;
@@ -35,6 +37,11 @@ import io.netty.channel.ChannelHandlerContext;
  * bounded pending outbound byte budget.
  */
 final class NettyRemoteSession implements RemoteSession {
+
+    private static final int WRITE_QUEUED = 0;
+    private static final int WRITE_SUBMITTED = 1;
+    private static final int WRITE_CANCELLED = 2;
+    private static final long WRITE_CLOSE_SETTLE_MILLIS = 500L;
 
     private final ChannelHandlerContext context;
     private final RemoteChannel channel;
@@ -112,10 +119,11 @@ final class NettyRemoteSession implements RemoteSession {
         if (!reserveOutbound(reservedBytes)) {
             throw new RemoteSecurityException("Outbound remote frame queue is full");
         }
+        final Runnable release = () -> releaseOutbound(reservedBytes);
         try {
-            context.executor().execute(() -> writeFrame(opcode, payload, reservedBytes, null));
+            context.executor().execute(() -> writeFrame(opcode, payload, release, null));
         } catch (final RejectedExecutionException e) {
-            releaseOutbound(reservedBytes);
+            release.run();
             throw new RemoteSecurityException("Remote connection is closed");
         }
     }
@@ -154,20 +162,34 @@ final class NettyRemoteSession implements RemoteSession {
         }
 
         final CompletableFuture<Void> written = new CompletableFuture<>();
+        final AtomicBoolean released = new AtomicBoolean(false);
+        final Runnable releaseOnce = () -> {
+            if (released.compareAndSet(false, true)) {
+                releaseOutbound(reservedBytes);
+            }
+        };
+        final AtomicInteger writeState = new AtomicInteger(WRITE_QUEUED);
         try {
-            context.executor().execute(() -> writeFrame(opcode, payload, reservedBytes, written));
+            context.executor().execute(() -> {
+                if (!writeState.compareAndSet(WRITE_QUEUED, WRITE_SUBMITTED)) {
+                    releaseOnce.run();
+                    written.completeExceptionally(new WriteCancelledException());
+                    return;
+                }
+                writeFrame(opcode, payload, releaseOnce, written);
+            });
         } catch (final RejectedExecutionException e) {
-            releaseOutbound(reservedBytes);
+            releaseOnce.run();
             throw new RemoteSecurityException("Remote connection is closed");
         }
 
         while (!written.isDone()) {
             if (!isAwaitable(cancelled)) {
-                return false;
+                return cancelOrAwaitSubmitted(writeState, written, releaseOnce);
             }
             final long remaining = deadlineNanos - System.nanoTime();
             if (remaining <= 0) {
-                return false;
+                return cancelOrAwaitSubmitted(writeState, written, releaseOnce);
             }
             try {
                 written.get(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100L)), TimeUnit.NANOSECONDS);
@@ -181,7 +203,44 @@ final class NettyRemoteSession implements RemoteSession {
             written.get();
             return true;
         } catch (final ExecutionException e) {
+            if (e.getCause() instanceof WriteCancelledException) {
+                return false;
+            }
             throw new RemoteSecurityException("Remote write failed", e.getCause());
+        }
+    }
+
+    private boolean cancelOrAwaitSubmitted(final AtomicInteger writeState, final CompletableFuture<Void> written,
+                                           final Runnable releaseOnce) {
+        if (writeState.compareAndSet(WRITE_QUEUED, WRITE_CANCELLED)) {
+            releaseOnce.run();
+            written.completeExceptionally(new WriteCancelledException());
+            return false;
+        }
+        // The frame has already been handed to the event loop and may have reached the transport.
+        // Close the connection so no queued or unflushed write can run later, then make a single
+        // terminal decision from the actual write outcome. A concurrent successful write is
+        // reported as committed; a failed or still-unsettled write is reported as aborted only
+        // after the transport is closed, so a late frame cannot arrive as OK after an abort.
+        context.close();
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    written.get(WRITE_CLOSE_SETTLE_MILLIS, TimeUnit.MILLISECONDS);
+                    return true;
+                } catch (final TimeoutException e) {
+                    return false;
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                } catch (final ExecutionException e) {
+                    return false;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -232,10 +291,10 @@ final class NettyRemoteSession implements RemoteSession {
         return maxPendingOutboundBytes;
     }
 
-    private void writeFrame(final String opcode, final byte[] payload, final long reservedBytes,
+    private void writeFrame(final String opcode, final byte[] payload, final Runnable releaseReservation,
                             final CompletableFuture<Void> completion) {
         if (!context.channel().isActive()) {
-            releaseOutbound(reservedBytes);
+            releaseReservation.run();
             if (completion != null) {
                 completion.completeExceptionally(new RemoteSecurityException("Remote connection is closed"));
             }
@@ -249,7 +308,7 @@ final class NettyRemoteSession implements RemoteSession {
             final ChannelFuture future = context.writeAndFlush(line + "\n");
             lastWriteNanos = System.nanoTime();
             future.addListener(result -> {
-                releaseOutbound(reservedBytes);
+                releaseReservation.run();
                 if (!result.isSuccess()) {
                     context.close();
                     if (completion != null) {
@@ -260,11 +319,17 @@ final class NettyRemoteSession implements RemoteSession {
                 }
             });
         } catch (final RemoteSecurityException | RuntimeException e) {
-            releaseOutbound(reservedBytes);
+            releaseReservation.run();
             context.close();
             if (completion != null) {
                 completion.completeExceptionally(e);
             }
+        }
+    }
+
+    private static final class WriteCancelledException extends Exception {
+        private WriteCancelledException() {
+            super("Remote write was cancelled before submission");
         }
     }
 

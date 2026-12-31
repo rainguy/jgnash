@@ -38,6 +38,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -58,6 +59,7 @@ public class AttachmentStore {
     private static final String TEMP_PREFIX = ".jgnash-upload-";
     private static final String TEMP_SUFFIX = ".tmp";
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Set<Path> ACTIVE_TEMP_PATHS = ConcurrentHashMap.newKeySet();
 
     private final Path configuredRoot;
     private final RemoteLimits limits;
@@ -313,8 +315,19 @@ public class AttachmentStore {
     public void cleanupTemporaryFiles() {
         try {
             final Path root = ensureRoot();
+            final Set<Path> protectedTemps = new HashSet<>();
+            for (final UploadHandle handle : activeUploads.values()) {
+                final Path tempPath = handle.tempPath();
+                if (tempPath != null) {
+                    protectedTemps.add(tempPath.toAbsolutePath().normalize());
+                }
+            }
             try (final DirectoryStream<Path> stream = Files.newDirectoryStream(root, TEMP_PREFIX + "*" + TEMP_SUFFIX)) {
                 for (final Path path : stream) {
+                    final Path normalized = path.toAbsolutePath().normalize();
+                    if (protectedTemps.contains(normalized) || ACTIVE_TEMP_PATHS.contains(normalized)) {
+                        continue;
+                    }
                     try {
                         if (!Files.isSymbolicLink(path) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
                             Files.deleteIfExists(path);
@@ -359,10 +372,15 @@ public class AttachmentStore {
             this.tempPath = tempPath;
             this.channel = channel;
             this.declaredSize = declaredSize;
+            ACTIVE_TEMP_PATHS.add(tempPath.toAbsolutePath().normalize());
         }
 
         public String name() {
             return name;
+        }
+
+        Path tempPath() {
+            return tempPath;
         }
 
         public long declaredSize() {
@@ -428,6 +446,7 @@ public class AttachmentStore {
             } finally {
                 if (finished) {
                     store.removeActiveUpload(name, this);
+                    ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
                     physicalCleanupStarted.set(true);
                     physicalCleanupDone.countDown();
                 }
@@ -480,6 +499,7 @@ public class AttachmentStore {
                 cleanupTemp();
             } finally {
                 store.removeActiveUpload(name, this);
+                ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
                 physicalCleanupDone.countDown();
             }
         }

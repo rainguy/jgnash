@@ -53,6 +53,9 @@ import jgnash.util.NotNull;
 public class DistributedLockManager implements LockManager {
 
     private static final Logger logger = Logger.getLogger(DistributedLockManager.class.getName());
+    private static final int MAX_UNLOCK_BUSY_ATTEMPTS = 8;
+    private static final long INITIAL_UNLOCK_RETRY_DELAY_MILLIS = 10L;
+    private static final long MAX_UNLOCK_RETRY_DELAY_MILLIS = 250L;
 
     private final Map<String, DistributedReadWriteLock> lockMap = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
@@ -118,9 +121,40 @@ public class DistributedLockManager implements LockManager {
     }
 
     private void unlock(final String lockId, final boolean write) {
-        final String status = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
+        final String status = releaseLockState(lockId, write);
         if (!"OK".equals(status)) {
-            logger.log(Level.WARNING, "Remote unlock failed for lock: {0} ({1})", new Object[]{lockId, status});
+            invalidateLockSession();
+            logger.log(Level.WARNING, "Remote unlock failed for lock: {0} ({1}); session invalidated",
+                    new Object[]{lockId, status});
+            throw new IllegalStateException("Unable to release remote lock for: " + lockId + " (" + status + ')');
+        }
+    }
+
+    private String releaseLockState(final String lockId, final boolean write) {
+        long delayMillis = INITIAL_UNLOCK_RETRY_DELAY_MILLIS;
+        String status = "ERROR";
+        for (int attempt = 1; attempt <= MAX_UNLOCK_BUSY_ATTEMPTS; attempt++) {
+            status = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
+            if (!"BUSY".equals(status) || attempt == MAX_UNLOCK_BUSY_ATTEMPTS) {
+                return status;
+            }
+            try {
+                Thread.sleep(delayMillis);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return "INTERRUPTED";
+            }
+            delayMillis = Math.min(MAX_UNLOCK_RETRY_DELAY_MILLIS, delayMillis * 2L);
+        }
+        return status;
+    }
+
+    private synchronized void invalidateLockSession() {
+        final RemoteClientConnection current = connection;
+        connection = null;
+        failPending(new RemoteSecurityException("Remote lock session invalidated after unlock failure"));
+        if (current != null) {
+            current.close();
         }
     }
 
@@ -247,8 +281,11 @@ public class DistributedLockManager implements LockManager {
 
             @Override
             public void unlock() {
-                DistributedLockManager.this.unlock(lockId, false);
-                super.unlock();
+                try {
+                    DistributedLockManager.this.unlock(lockId, false);
+                } finally {
+                    super.unlock();
+                }
             }
         }
 
@@ -266,8 +303,11 @@ public class DistributedLockManager implements LockManager {
 
             @Override
             public void unlock() {
-                DistributedLockManager.this.unlock(lockId, true);
-                super.unlock();
+                try {
+                    DistributedLockManager.this.unlock(lockId, true);
+                } finally {
+                    super.unlock();
+                }
             }
         }
     }

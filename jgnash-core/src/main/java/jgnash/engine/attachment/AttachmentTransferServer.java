@@ -76,6 +76,7 @@ public final class AttachmentTransferServer {
     private static final int UPLOAD_ABORTED = 3;
     private static final int CLEANUP_THREADS = 2;
     private static final int MAX_CLEANUP_QUEUE = 64;
+    private static final long DEFAULT_SESSION_DRAIN_TIMEOUT_MILLIS = 30_000L;
 
     private final int port;
     private final AttachmentStore store;
@@ -85,6 +86,7 @@ public final class AttachmentTransferServer {
     private final AttachmentManager attachmentManager;
     private final int cleanupThreads;
     private final int maxCleanupQueue;
+    private final long sessionDrainTimeoutMillis;
     private final ChannelGroup channelGroup = new DefaultChannelGroup("attachment-server", GlobalEventExecutor.INSTANCE);
     private final Set<AttachmentServerDelegate> delegates = ConcurrentHashMap.newKeySet();
     private final Set<ThreadPoolExecutor> sessionExecutors = ConcurrentHashMap.newKeySet();
@@ -120,8 +122,19 @@ public final class AttachmentTransferServer {
     AttachmentTransferServer(final int port, final RemoteSecurityContext security,
                              final RemoteConnectionLimiter limiter, final AttachmentStore store,
                              final int cleanupThreads, final int maxCleanupQueue) {
+        this(port, security, limiter, store, cleanupThreads, maxCleanupQueue,
+                DEFAULT_SESSION_DRAIN_TIMEOUT_MILLIS);
+    }
+
+    AttachmentTransferServer(final int port, final RemoteSecurityContext security,
+                             final RemoteConnectionLimiter limiter, final AttachmentStore store,
+                             final int cleanupThreads, final int maxCleanupQueue,
+                             final long sessionDrainTimeoutMillis) {
         if (cleanupThreads < 1 || maxCleanupQueue < 1) {
             throw new IllegalArgumentException("Attachment cleanup capacity must be positive");
+        }
+        if (sessionDrainTimeoutMillis < 1L) {
+            throw new IllegalArgumentException("Attachment session drain timeout must be positive");
         }
         this.port = port;
         this.security = security;
@@ -130,6 +143,7 @@ public final class AttachmentTransferServer {
         this.store = store;
         this.cleanupThreads = cleanupThreads;
         this.maxCleanupQueue = maxCleanupQueue;
+        this.sessionDrainTimeoutMillis = sessionDrainTimeoutMillis;
         this.attachmentManager = new StoreAttachmentManager(store);
     }
 
@@ -225,30 +239,53 @@ public final class AttachmentTransferServer {
             workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             workerGroup = null;
         }
-        drainSessionExecutors();
+        final boolean drained = drainSessionExecutors();
         shutdownCleanupExecutor();
         store.cleanupTemporaryFiles();
-        logger.info("Secure attachment server stopped");
+        if (drained) {
+            logger.info("Secure attachment server stopped");
+        } else {
+            logger.warning("Secure attachment server stopped with unresolved session finalizers; "
+                    + "their staging files remain protected");
+        }
     }
 
-    private void drainSessionExecutors() {
+    private boolean drainSessionExecutors() {
         final List<ThreadPoolExecutor> executors = new ArrayList<>(sessionExecutors);
+        boolean allDrained = true;
+        boolean interrupted = false;
+        final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(sessionDrainTimeoutMillis);
         for (final ThreadPoolExecutor executor : executors) {
             executor.shutdown();
+            if (executor.isTerminated()) {
+                continue;
+            }
+            final long deadlineNanos = System.nanoTime() + timeoutNanos;
             try {
-                if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
-                    logger.warning("Attachment session executor did not finish before shutdown deadline");
-                    executor.shutdownNow();
-                    if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                        logger.warning("Attachment session executor did not terminate cleanly");
+                while (!executor.isTerminated()) {
+                    final long remaining = deadlineNanos - System.nanoTime();
+                    if (remaining <= 0L) {
+                        logger.warning("Attachment session executor did not finish before shutdown deadline");
+                        executor.shutdownNow();
+                        allDrained = false;
+                        break;
+                    }
+                    if (executor.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+                        break;
                     }
                 }
             } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
+                interrupted = true;
+                allDrained = false;
                 executor.shutdownNow();
+                logger.warning("Attachment session executor drain interrupted");
+                break;
             }
-            sessionExecutors.remove(executor);
         }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return allDrained;
     }
 
     private void shutdownCleanupExecutor() {
@@ -292,6 +329,19 @@ public final class AttachmentTransferServer {
         final Semaphore slots = cleanupSlots;
         if (slots != null) {
             slots.release();
+        }
+    }
+
+    private final class TrackedSessionExecutor extends ThreadPoolExecutor {
+        private TrackedSessionExecutor() {
+            super(1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(MAX_QUEUED_FRAMES),
+                    new DefaultDaemonThreadFactory("jGnash Attachment Session"));
+        }
+
+        @Override
+        protected void terminated() {
+            sessionExecutors.remove(this);
         }
     }
 
@@ -374,9 +424,7 @@ public final class AttachmentTransferServer {
 
         @Override
         public void onSessionEstablished(final RemoteSession session) {
-            final ThreadPoolExecutor newExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-                    new ArrayBlockingQueue<>(MAX_QUEUED_FRAMES),
-                    new DefaultDaemonThreadFactory("jGnash Attachment Session"));
+            final ThreadPoolExecutor newExecutor = new TrackedSessionExecutor();
             synchronized (transferLock) {
                 if (closed.get()) {
                     newExecutor.shutdownNow();
@@ -391,39 +439,44 @@ public final class AttachmentTransferServer {
 
         @Override
         public void onFrame(final RemoteSession session, final RemoteFrame frame) {
-            final ThreadPoolExecutor current = executor;
-            if (current == null || closed.get()) {
-                return;
-            }
-            final int queued = queuedFrames.incrementAndGet();
-            if (queued >= PAUSE_READS_THRESHOLD) {
-                session.setReadsPaused(true);
-            }
-            try {
-                current.execute(() -> {
-                    try {
-                        process(session, frame);
-                    } catch (final RemoteSecurityException e) {
-                        logger.warning("Invalid attachment request payload");
-                        if (session.isOpen()) {
-                            session.failProtocol("Invalid attachment request payload");
-                        }
-                    } catch (final RuntimeException e) {
-                        logger.log(Level.FINE, "Attachment request failed", e);
-                        if (session.isOpen()) {
-                            session.failProtocol("Attachment request failed");
-                        }
-                    } finally {
-                        if (queuedFrames.decrementAndGet() <= RESUME_READS_THRESHOLD) {
-                            session.setReadsPaused(false);
-                        }
-                    }
-                });
-            } catch (final RejectedExecutionException e) {
-                queuedFrames.decrementAndGet();
-                if (session.isOpen()) {
-                    session.failProtocol("Too many pending attachment requests");
+            final ThreadPoolExecutor current;
+            final int queued;
+            synchronized (transferLock) {
+                current = executor;
+                if (current == null || closed.get()) {
+                    return;
                 }
+                queued = queuedFrames.incrementAndGet();
+                if (queued >= PAUSE_READS_THRESHOLD) {
+                    session.setReadsPaused(true);
+                }
+                try {
+                    current.execute(() -> {
+                        try {
+                            process(session, frame);
+                        } catch (final RemoteSecurityException e) {
+                            logger.warning("Invalid attachment request payload");
+                            if (session.isOpen()) {
+                                session.failProtocol("Invalid attachment request payload");
+                            }
+                        } catch (final RuntimeException e) {
+                            logger.log(Level.FINE, "Attachment request failed", e);
+                            if (session.isOpen()) {
+                                session.failProtocol("Attachment request failed");
+                            }
+                        } finally {
+                            if (queuedFrames.decrementAndGet() <= RESUME_READS_THRESHOLD) {
+                                session.setReadsPaused(false);
+                            }
+                        }
+                    });
+                    return;
+                } catch (final RejectedExecutionException e) {
+                    queuedFrames.decrementAndGet();
+                }
+            }
+            if (session.isOpen()) {
+                session.failProtocol("Too many pending attachment requests");
             }
         }
 
@@ -797,6 +850,14 @@ public final class AttachmentTransferServer {
                 uploads.clear();
                 activeDownloads = new ArrayList<>(downloads.values());
                 downloads.clear();
+                final ExecutorService current = executor;
+                executor = null;
+                if (current instanceof ThreadPoolExecutor pool) {
+                    pool.getQueue().clear();
+                    pool.shutdown();
+                } else if (current != null) {
+                    current.shutdown();
+                }
             }
             final RemoteSession currentSession = session;
             for (final ActiveUpload active : activeUploads) {
@@ -810,11 +871,6 @@ public final class AttachmentTransferServer {
             for (final ActiveDownload active : activeDownloads) {
                 active.timedOut.set(true);
                 completeDownload(currentSession, active, false, false);
-            }
-            final ExecutorService current = executor;
-            executor = null;
-            if (current != null) {
-                current.shutdown();
             }
             delegates.remove(this);
         }

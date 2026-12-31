@@ -1,0 +1,226 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.remote;
+
+import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
+import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class NettyRemoteSessionFlowControlTest {
+
+    private static final RemoteLimits LIMITS = RemoteLimits.defaults();
+
+    @Test
+    void timedOutQueuedWriteIsNeverSentAfterDeadline() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(false, false)) {
+            final NettyRemoteSession session = fixture.session();
+            final CountDownLatch blocked = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            fixture.context().executor().execute(() -> {
+                blocked.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+
+            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                    RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
+            assertFalse(result, "a write still queued at the deadline must not report success");
+            assertEquals(0, fixture.blocker().writes.get(),
+                    "the cancelled queued write must not reach the transport");
+
+            release.countDown();
+            fixture.context().executor().submit(() -> {
+            }).get(5, TimeUnit.SECONDS);
+            assertEquals(0, fixture.blocker().writes.get(),
+                    "the queued write must stay revoked when the event loop drains");
+            assertEquals(0L, session.pendingOutboundBytes());
+        }
+    }
+
+    @Test
+    void submittedWriteHeldPastDeadlineClosesTransportAndNeverReportsLateSuccess() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(true, false)) {
+            final NettyRemoteSession session = fixture.session();
+            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                    RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
+
+            assertFalse(result, "a transport-closed unresolved acknowledgement must not report success");
+            assertEquals(1, fixture.blocker().writes.get(),
+                    "the write was submitted before the deadline");
+            assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
+            assertFalse(fixture.blocker().heldPromise.get().isSuccess(),
+                    "the delayed write promise must not complete as a successful ACK");
+            awaitCondition(() -> !session.isOpen(), 5_000L);
+            assertFalse(session.isOpen(), "an unresolved submitted write must close the transport");
+            awaitCondition(() -> session.pendingOutboundBytes() == 0L, 5_000L);
+            assertEquals(0L, session.pendingOutboundBytes());
+        }
+    }
+
+    @Test
+    void submittedWriteUnresolvedAfterTransportCloseAbortsAndClosesConnection() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(true, true)) {
+            final NettyRemoteSession session = fixture.session();
+            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                    RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
+
+            assertFalse(result, "an unresolved submitted write must abort and close the transport");
+            assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
+            assertFalse(fixture.blocker().heldPromise.get().isSuccess(),
+                    "the held acknowledgement must not be reported as a successful write");
+            awaitCondition(() -> !session.isOpen(), 5_000L);
+            assertFalse(session.isOpen(), "unresolved submitted writes must close the transport");
+        }
+    }
+
+    private static void awaitCondition(final BooleanSupplier condition, final long timeoutMillis)
+            throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertTrue(condition.getAsBoolean());
+    }
+
+    private static final class ChannelFixture implements AutoCloseable {
+        private final EventLoopGroup serverGroup = new NioEventLoopGroup(1);
+        private final EventLoopGroup clientGroup = new NioEventLoopGroup(1);
+        private final HoldingOutboundHandler blocker;
+        private final Channel serverChannel;
+        private final Channel clientChannel;
+        private final ChannelHandlerContext context;
+        private final NettyRemoteSession session;
+
+        private ChannelFixture(final boolean holdWrites, final boolean ignoreHeldOnClose) throws Exception {
+            blocker = new HoldingOutboundHandler(holdWrites, ignoreHeldOnClose);
+
+            final ServerBootstrap serverBootstrap = new ServerBootstrap();
+            serverBootstrap.group(serverGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(final SocketChannel ch) {
+                            // Accept and keep the peer open while the client-side write is held.
+                        }
+                    });
+            serverChannel = serverBootstrap.bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
+
+            final AtomicReference<ChannelHandlerContext> contextRef = new AtomicReference<>();
+            final Bootstrap clientBootstrap = new Bootstrap();
+            clientBootstrap.group(clientGroup)
+                    .channel(NioSocketChannel.class)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(final SocketChannel ch) {
+                            ch.pipeline().addLast("blocker", blocker);
+                            ch.pipeline().addLast("session", new ChannelInboundHandlerAdapter());
+                            contextRef.set(ch.pipeline().context("session"));
+                        }
+                    });
+            clientChannel = clientBootstrap.connect(serverChannel.localAddress()).sync().channel();
+            context = contextRef.get();
+            session = new NettyRemoteSession(context, RemoteChannel.BUS,
+                    "0123456789abcdef0123456789abcdef", 'S', "principal",
+                    Collections.singleton(RemoteCapability.BUS), null, null, LIMITS, reason -> {
+                    });
+        }
+
+        private NettyRemoteSession session() {
+            return session;
+        }
+
+        private ChannelHandlerContext context() {
+            return context;
+        }
+
+        private HoldingOutboundHandler blocker() {
+            return blocker;
+        }
+
+        @Override
+        public void close() {
+            clientChannel.close().syncUninterruptibly();
+            serverChannel.close().syncUninterruptibly();
+            clientGroup.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).syncUninterruptibly();
+            serverGroup.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).syncUninterruptibly();
+        }
+    }
+
+    private static final class HoldingOutboundHandler extends ChannelOutboundHandlerAdapter {
+        private final boolean holdWrites;
+        private final boolean ignoreHeldOnClose;
+        private final AtomicInteger writes = new AtomicInteger();
+        private final CountDownLatch writeSeen = new CountDownLatch(1);
+        private final AtomicReference<ChannelPromise> heldPromise = new AtomicReference<>();
+
+        private HoldingOutboundHandler(final boolean holdWrites, final boolean ignoreHeldOnClose) {
+            this.holdWrites = holdWrites;
+            this.ignoreHeldOnClose = ignoreHeldOnClose;
+        }
+
+        @Override
+        public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) {
+            writes.incrementAndGet();
+            if (holdWrites) {
+                heldPromise.set(promise);
+                writeSeen.countDown();
+                return;
+            }
+            ctx.write(msg, promise);
+        }
+
+        @Override
+        public void close(final ChannelHandlerContext ctx, final ChannelPromise promise) {
+            final ChannelPromise held = heldPromise.get();
+            if (held != null && !ignoreHeldOnClose) {
+                held.tryFailure(new ClosedChannelException());
+            }
+            ctx.close(promise);
+        }
+    }
+}

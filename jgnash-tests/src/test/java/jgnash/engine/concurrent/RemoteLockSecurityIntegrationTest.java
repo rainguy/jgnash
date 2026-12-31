@@ -48,6 +48,8 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RemoteLockSecurityIntegrationTest {
@@ -287,6 +289,86 @@ class RemoteLockSecurityIntegrationTest {
                 }
             }
         }
+    }
+
+    @Test
+    void productionLockManagerRetriesTransientBusyUnlock() throws Exception {
+        final DistributedLockManager manager =
+                new DistributedLockManager("localhost", port, clientSecurity(support.lockOnlyClient));
+        assertTrue(manager.connectToServer());
+        final Semaphore releaseSlots = semaphoreField("pendingReleases");
+        int heldRelease = 0;
+        try {
+            final ReentrantReadWriteLock lock = manager.getLock("manager-retry-unlock");
+            lock.writeLock().lock();
+            while (releaseSlots.tryAcquire()) {
+                heldRelease++;
+            }
+            final Semaphore slots = releaseSlots;
+            final Thread releaser = new Thread(() -> {
+                try {
+                    Thread.sleep(150L);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                slots.release();
+            }, "lock-busy-retry-release");
+            releaser.start();
+            lock.writeLock().unlock();
+            releaser.join(3000L);
+            assertFalse(lock.isWriteLocked(), "local lock must be released after retried unlock");
+            assertNotNull(connectionField(manager), "successful retried unlock must keep the session usable");
+            final LockRegistry registry = registryField();
+            await().atMost(5, TimeUnit.SECONDS).until(
+                    () -> registry.acquire("manager-retry-unlock", "probe", true, 0L)
+                            == LockRegistry.Result.OK);
+            assertTrue(registry.release("manager-retry-unlock", "probe", true));
+            heldRelease--;
+        } finally {
+            if (heldRelease > 0) {
+                releaseSlots.release(heldRelease);
+            }
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void productionLockManagerInvalidatesSessionOnTerminalUnlockFailure() throws Exception {
+        final DistributedLockManager manager =
+                new DistributedLockManager("localhost", port, clientSecurity(support.lockOnlyClient));
+        assertTrue(manager.connectToServer());
+        final Semaphore releaseSlots = semaphoreField("pendingReleases");
+        int heldRelease = 0;
+        try {
+            final ReentrantReadWriteLock lock = manager.getLock("manager-terminal-unlock");
+            lock.writeLock().lock();
+            while (releaseSlots.tryAcquire()) {
+                heldRelease++;
+            }
+            final IllegalStateException failure =
+                    assertThrows(IllegalStateException.class, lock.writeLock()::unlock);
+            assertTrue(failure.getMessage().contains("BUSY"));
+            assertFalse(lock.isWriteLocked(),
+                    "local lock must be released even when the remote release fails terminally");
+            assertNull(connectionField(manager),
+                    "terminal unlock failure must invalidate the lock session");
+            final LockRegistry registry = registryField();
+            await().atMost(5, TimeUnit.SECONDS).until(
+                    () -> registry.acquire("manager-terminal-unlock", "probe", true, 0L)
+                            == LockRegistry.Result.OK);
+            assertTrue(registry.release("manager-terminal-unlock", "probe", true));
+        } finally {
+            if (heldRelease > 0) {
+                releaseSlots.release(heldRelease);
+            }
+            manager.disconnectFromServer();
+        }
+    }
+
+    private static Object connectionField(final DistributedLockManager manager) throws Exception {
+        final Field field = DistributedLockManager.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        return field.get(manager);
     }
 
     private Semaphore semaphoreField(final String name) throws Exception {

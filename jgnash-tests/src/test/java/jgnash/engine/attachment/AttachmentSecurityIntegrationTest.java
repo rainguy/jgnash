@@ -117,6 +117,13 @@ class AttachmentSecurityIntegrationTest {
     private void startAttachmentServer(final RemoteLimits limits, final String rootName,
                                        final AttachmentStore store,
                                        final int cleanupThreads, final int maxCleanupQueue) throws Exception {
+        startAttachmentServer(limits, rootName, store, cleanupThreads, maxCleanupQueue, 30_000L);
+    }
+
+    private void startAttachmentServer(final RemoteLimits limits, final String rootName,
+                                       final AttachmentStore store,
+                                       final int cleanupThreads, final int maxCleanupQueue,
+                                       final long sessionDrainTimeoutMillis) throws Exception {
         serverLimits = limits;
         attachmentRoot = tempDir.resolve(rootName);
         final RemoteSecurityContext serverSecurity =
@@ -124,8 +131,20 @@ class AttachmentSecurityIntegrationTest {
         port = RemoteSecurityTestSupport.freePort();
         server = new AttachmentTransferServer(port, serverSecurity,
                 new jgnash.engine.remote.RemoteConnectionLimiter(limits), store,
-                cleanupThreads, maxCleanupQueue);
+                cleanupThreads, maxCleanupQueue, sessionDrainTimeoutMillis);
         assertTrue(server.startServer());
+    }
+
+    private int trackedSessionExecutors() throws Exception {
+        final Field field = AttachmentTransferServer.class.getDeclaredField("sessionExecutors");
+        field.setAccessible(true);
+        return ((Set<?>) field.get(server)).size();
+    }
+
+    private static int trackedSessionExecutors(final AttachmentTransferServer target) throws Exception {
+        final Field field = AttachmentTransferServer.class.getDeclaredField("sessionExecutors");
+        field.setAccessible(true);
+        return ((Set<?>) field.get(target)).size();
     }
 
     private RemoteSecurityContext clientSecurity(final RemoteSecurityTestSupport.Identity identity,
@@ -549,6 +568,204 @@ class AttachmentSecurityIntegrationTest {
             } finally {
                 store.releaseMove.countDown();
             }
+        }
+    }
+
+    @Test
+    void shutdownDeadlineKeepsUnresolvedCommittedFinalizerStagingProtected() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-shutdown-deadline"), limits);
+        store.ignoreMoveInterrupts.set(true);
+        store.stallMoveOnce.set(true);
+        startAttachmentServer(limits, "wire-shutdown-deadline", store, 2, 64, 200L);
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("deadline-move.bin") + " 4");
+            final String ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            final String transferId = ready.split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                    + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.moveEntered.getCount() == 0);
+            final Path staged = onlyTempFile();
+
+            final AttachmentTransferServer stopping = server;
+            server = null;
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-shutdown-deadline-test");
+            stopper.start();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS),
+                    "shutdown must respect its bounded session drain deadline");
+            assertNull(stopFailure.get());
+            assertTrue(Files.exists(staged),
+                    "shutdown deadline must not sweep an unresolved committed finalizer's staging file");
+            assertFalse(Files.exists(attachmentRoot.resolve("deadline-move.bin")));
+            assertEquals(1, trackedSessionExecutors(stopping),
+                    "unresolved finalizer executor must remain tracked until actual termination");
+            store.cleanupTemporaryFiles();
+            new AttachmentStore(attachmentRoot, storeLimits()).cleanupTemporaryFiles();
+            assertTrue(Files.exists(staged),
+                    "a stale/startup sweep must protect staging files of unresolved finalizers");
+
+            store.releaseMove.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(
+                    () -> Files.exists(attachmentRoot.resolve("deadline-move.bin")));
+            assertEquals("data", Files.readString(attachmentRoot.resolve("deadline-move.bin")));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors(stopping) == 0);
+            assertNoTempFiles(attachmentRoot);
+        } finally {
+            store.releaseMove.countDown();
+        }
+    }
+
+    @Test
+    void interruptedShutdownKeepsUnresolvedCommittedFinalizerStagingProtected() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-shutdown-interrupt"), limits);
+        store.ignoreMoveInterrupts.set(true);
+        store.stallMoveOnce.set(true);
+        startAttachmentServer(limits, "wire-shutdown-interrupt", store);
+
+        try (RawAttachmentSession session = new RawAttachmentSession(support.fullClient)) {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("interrupt-move.bin") + " 4");
+            final String ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            final String transferId = ready.split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                    + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.moveEntered.getCount() == 0);
+            final Path staged = onlyTempFile();
+
+            final AttachmentTransferServer stopping = server;
+            server = null;
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-shutdown-interrupt-test");
+            stopper.start();
+            Thread.sleep(500L);
+            stopper.interrupt();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS),
+                    "interrupted shutdown must stop waiting without sweeping unresolved staging");
+            assertNull(stopFailure.get());
+            assertTrue(Files.exists(staged),
+                    "interrupted shutdown must not sweep an unresolved committed finalizer's staging file");
+            assertFalse(Files.exists(attachmentRoot.resolve("interrupt-move.bin")));
+            assertEquals(1, trackedSessionExecutors(stopping),
+                    "interrupted drain must keep the unresolved executor tracked");
+            store.cleanupTemporaryFiles();
+            new AttachmentStore(attachmentRoot, storeLimits()).cleanupTemporaryFiles();
+            assertTrue(Files.exists(staged));
+
+            store.releaseMove.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(
+                    () -> Files.exists(attachmentRoot.resolve("interrupt-move.bin")));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors(stopping) == 0);
+            assertNoTempFiles(attachmentRoot);
+        } finally {
+            store.releaseMove.countDown();
+        }
+    }
+
+    @Test
+    void closedSessionsDeregisterAttachmentExecutors() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .attachmentTransferTimeoutMillis(5000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        startAttachmentServer(limits, "wire-executor-tracking");
+
+        for (int i = 0; i < 5; i++) {
+            try (RawAttachmentSession ignored = new RawAttachmentSession(support.fullClient)) {
+                await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors() >= 1);
+            }
+            await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors() == 0);
+        }
+    }
+
+    @Test
+    void queuedSessionRequestsAreDiscardedOnClose() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-discard-queued"), limits);
+        store.stallMoveOnce.set(true);
+        startAttachmentServer(limits, "wire-discard-queued", store);
+        Files.writeString(attachmentRoot.resolve("keep.txt"), "keep");
+
+        final RawAttachmentSession session = new RawAttachmentSession(support.fullClient);
+        try {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("queued-move.bin") + " 4");
+            final String ready = session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+            final String transferId = ready.split(" ")[1];
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                    + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.moveEntered.getCount() == 0);
+            session.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-2 " + RemoteProtocol.encodeBase64Url("keep.txt"));
+            Thread.sleep(100L);
+            session.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> delegates().isEmpty());
+            store.releaseMove.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors() == 0);
+            assertTrue(Files.exists(attachmentRoot.resolve("keep.txt")),
+                    "unstarted delete queued on a closed session must not execute");
+            assertEquals("data", Files.readString(attachmentRoot.resolve("queued-move.bin")));
+        } finally {
+            store.releaseMove.countDown();
+            session.close();
+        }
+    }
+
+    private Path onlyTempFile() throws IOException {
+        try (Stream<Path> stream = Files.list(attachmentRoot)) {
+            return stream.filter(path -> path.getFileName().toString().startsWith(TEMP_PREFIX))
+                    .findFirst().orElseThrow();
         }
     }
 
@@ -1326,6 +1543,7 @@ class AttachmentSecurityIntegrationTest {
         private final AtomicBoolean stallCloseOnce = new AtomicBoolean(false);
         private final AtomicBoolean stallMoveOnce = new AtomicBoolean(false);
         private final AtomicBoolean stallEveryClose = new AtomicBoolean(false);
+        private final AtomicBoolean ignoreMoveInterrupts = new AtomicBoolean(false);
         private final AtomicInteger createdUploads = new AtomicInteger();
         private final List<StallingUploadHandle> uploads = new CopyOnWriteArrayList<>();
         private final CountDownLatch forceEntered = new CountDownLatch(1);
@@ -1402,19 +1620,28 @@ class AttachmentSecurityIntegrationTest {
         protected void moveTempToTarget(final Path target) throws IOException {
             if (stallingStore.stallMoveOnce.compareAndSet(true, false)) {
                 stallingStore.moveEntered.countDown();
-                awaitLatch(stallingStore.releaseMove);
+                awaitLatch(stallingStore.releaseMove, stallingStore.ignoreMoveInterrupts.get());
             }
             super.moveTempToTarget(target);
         }
 
         private static void awaitLatch(final CountDownLatch latch) throws IOException {
-            try {
-                if (!latch.await(15, TimeUnit.SECONDS)) {
-                    throw new IOException("Timed out waiting to release stalled storage operation");
+            awaitLatch(latch, false);
+        }
+
+        private static void awaitLatch(final CountDownLatch latch, final boolean ignoreInterrupts) throws IOException {
+            while (true) {
+                try {
+                    if (!latch.await(15, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting to release stalled storage operation");
+                    }
+                    return;
+                } catch (final InterruptedException e) {
+                    if (!ignoreInterrupts) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted while stalled in storage operation", e);
+                    }
                 }
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while stalled in storage operation", e);
             }
         }
     }

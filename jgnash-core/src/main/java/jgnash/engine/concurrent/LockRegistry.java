@@ -56,6 +56,7 @@ public final class LockRegistry {
     private final int maxOwnersTotal;
     private final int maxHoldsPerOwner;
     private int totalOwners;
+    private int signalVisits;
 
     public LockRegistry() {
         this(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE);
@@ -199,7 +200,7 @@ public final class LockRegistry {
                     if (write) {
                         managedLock.waitingWriters = Math.max(0, managedLock.waitingWriters - 1);
                         if (!granted) {
-                            managedLock.changed.signalAll();
+                            signalLock(managedLock);
                         }
                     }
                 }
@@ -244,7 +245,7 @@ public final class LockRegistry {
             locks.remove(lockId, managedLock);
         }
         removeEmptySession(sessionId, session);
-        managedLock.changed.signalAll();
+        signalLock(managedLock);
     }
 
     public boolean release(final String lockId, final String owner, final boolean write) {
@@ -307,7 +308,7 @@ public final class LockRegistry {
                 locks.remove(lockId, managedLock);
             }
             removeEmptySession(sessionId, session);
-            managedLock.changed.signalAll();
+            signalLock(managedLock);
             return true;
         } finally {
             stateLock.unlock();
@@ -389,7 +390,7 @@ public final class LockRegistry {
                 }
             }
             for (final ManagedLock managedLock : signalled) {
-                managedLock.changed.signalAll();
+                signalLock(managedLock);
             }
             if (session.pendingReservations == 0) {
                 removeEmptySession(sessionId, session);
@@ -400,15 +401,30 @@ public final class LockRegistry {
         }
     }
 
+    private void signalLock(final ManagedLock managedLock) {
+        signalVisits++;
+        managedLock.changed.signalAll();
+    }
+
     /**
-     * Wakes all lock waiters so cancelled requests can observe cancellation promptly.
+     * Wakes all lock waiters so cancelled requests can observe cancellation promptly. Used by
+     * explicit cancellation only; session disconnect cleanup signals just the affected locks.
      */
     public void signalAll() {
         stateLock.lock();
         try {
             for (final ManagedLock managedLock : locks.values()) {
-                managedLock.changed.signalAll();
+                signalLock(managedLock);
             }
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    int signalVisits() {
+        stateLock.lock();
+        try {
+            return signalVisits;
         } finally {
             stateLock.unlock();
         }

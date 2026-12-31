@@ -21,6 +21,11 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -62,6 +67,9 @@ public final class RemoteJdbcGateway {
     private final RemoteConnectionLimiter limiter;
     private final RemoteDatabaseAttemptThrottle throttle;
     private final ChannelGroup channels = new DefaultChannelGroup("jdbc-gateway", GlobalEventExecutor.INSTANCE);
+    private final Object identityFenceLock = new Object();
+    private final Map<String, Set<GatewayRelayHandler>> activeRelays = new HashMap<>();
+    private final Set<String> fencingIdentities = new HashSet<>();
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -130,6 +138,70 @@ public final class RemoteJdbcGateway {
         }
     }
 
+    /**
+     * Terminates all active JDBC relay connections authenticated as the given certificate
+     * identity and waits up to the timeout for their teardown. Relay registration is rejected
+     * while the identity is fenced.
+     *
+     * @return {@code true} if all affected relays terminated within the timeout
+     */
+    public boolean fenceIdentity(final String fingerprint, final long timeoutMillis) {
+        if (fingerprint == null) {
+            return true;
+        }
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+        final Set<GatewayRelayHandler> relays = new HashSet<>();
+        synchronized (identityFenceLock) {
+            fencingIdentities.add(fingerprint);
+            final Set<GatewayRelayHandler> active = activeRelays.get(fingerprint);
+            if (active != null) {
+                relays.addAll(active);
+            }
+        }
+        boolean terminatedAll = true;
+        try {
+            for (final GatewayRelayHandler relay : relays) {
+                relay.terminateForFence();
+            }
+            for (final GatewayRelayHandler relay : relays) {
+                final long remaining = deadline - System.nanoTime();
+                if (!relay.awaitTerminated(remaining)) {
+                    terminatedAll = false;
+                }
+            }
+        } finally {
+            synchronized (identityFenceLock) {
+                fencingIdentities.remove(fingerprint);
+            }
+        }
+        return terminatedAll;
+    }
+
+    private boolean registerRelay(final String fingerprint, final GatewayRelayHandler relay) {
+        synchronized (identityFenceLock) {
+            if (fencingIdentities.contains(fingerprint)) {
+                return false;
+            }
+            activeRelays.computeIfAbsent(fingerprint, ignored -> new HashSet<>()).add(relay);
+            return true;
+        }
+    }
+
+    private void unregisterRelay(final String fingerprint, final GatewayRelayHandler relay) {
+        if (fingerprint == null) {
+            return;
+        }
+        synchronized (identityFenceLock) {
+            final Set<GatewayRelayHandler> active = activeRelays.get(fingerprint);
+            if (active != null) {
+                active.remove(relay);
+                if (active.isEmpty()) {
+                    activeRelays.remove(fingerprint);
+                }
+            }
+        }
+    }
+
     public synchronized void stop() {
         if (channels != null) {
             channels.close().syncUninterruptibly();
@@ -162,6 +234,8 @@ public final class RemoteJdbcGateway {
         private boolean tlsComplete;
         private Channel backendChannel;
         private RemoteDatabaseAttemptThrottle.Permit permit;
+        private volatile String identityFingerprint;
+        private final CompletableFuture<Void> terminated = new CompletableFuture<>();
 
         private GatewayRelayHandler(final RemotePreTlsGuard guard) {
             this.guard = guard;
@@ -225,6 +299,12 @@ public final class RemoteJdbcGateway {
                 tlsComplete = true;
 
                 final String fingerprint = RemoteAuthorizationPolicy.fingerprint(certificate);
+                identityFingerprint = fingerprint;
+                if (!registerRelay(fingerprint, this)) {
+                    logger.warning("Rejected database connection for a fenced certificate identity");
+                    context.close();
+                    return;
+                }
                 final String ip = RemotePreTlsGuard.remoteIp(context.channel().remoteAddress());
                 final RemoteDatabaseAttemptThrottle.Permit acquired = throttle.tryAcquire(fingerprint, ip);
                 if (acquired == null) {
@@ -422,6 +502,30 @@ public final class RemoteJdbcGateway {
             }
         }
 
+        void terminateForFence() {
+            closeBoth();
+        }
+
+        boolean awaitTerminated(final long timeoutNanos) {
+            if (terminated.isDone()) {
+                return true;
+            }
+            if (timeoutNanos <= 0L) {
+                return false;
+            }
+            try {
+                terminated.get(timeoutNanos, TimeUnit.NANOSECONDS);
+                return true;
+            } catch (final java.util.concurrent.TimeoutException e) {
+                return false;
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (final java.util.concurrent.ExecutionException e) {
+                return true;
+            }
+        }
+
         @Override
         public void channelWritabilityChanged(final ChannelHandlerContext ctx) throws Exception {
             updateFlowControl();
@@ -462,6 +566,13 @@ public final class RemoteJdbcGateway {
             backendToFrontendBytes.set(0);
             if (backend != null) {
                 backend.close();
+            }
+            unregisterRelay(identityFingerprint, this);
+            final CompletableFuture<Void> termination = terminated;
+            if (backend != null) {
+                backend.closeFuture().addListener(future -> termination.complete(null));
+            } else {
+                termination.complete(null);
             }
             ctx.fireChannelInactive();
         }

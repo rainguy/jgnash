@@ -22,6 +22,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -30,9 +31,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -55,12 +58,21 @@ final class AttachmentTransferClient {
 
     private static final Logger logger = Logger.getLogger(AttachmentTransferClient.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MAX_PENDING_FRAMES = 64;
+    private static final int PAUSE_READS_THRESHOLD = 48;
+    private static final int RESUME_READS_THRESHOLD = 16;
 
     private final Path tempDirectory;
-    private final ExecutorService serial =
-            Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("jGnash Attachment Client"));
+    private final ThreadPoolExecutor serial = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(MAX_PENDING_FRAMES),
+            new DefaultDaemonThreadFactory("jGnash Attachment Client"),
+            new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService cleanup =
+            Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("jGnash Attachment Client Cleanup"));
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor(new DefaultDaemonThreadFactory("jGnash Attachment Client Scheduler"));
+    private final AtomicInteger queuedFrames = new AtomicInteger();
+    private final AtomicBoolean terminated = new AtomicBoolean();
     private final Map<String, CompletableFuture<String>> uploadBegins = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<Boolean>> uploadDones = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<Boolean>> deleteDones = new ConcurrentHashMap<>();
@@ -73,20 +85,43 @@ final class AttachmentTransferClient {
     private final class AttachmentClientDelegate implements RemoteClientDelegate {
         @Override
         public void onConnected(final RemoteSession session) {
-            // no-op
+            terminated.set(false);
         }
 
         @Override
         public void onFrame(final RemoteSession session, final RemoteFrame frame) {
+            if (terminated.get()) {
+                return;
+            }
+            final int queued = queuedFrames.incrementAndGet();
+            if (queued >= PAUSE_READS_THRESHOLD) {
+                session.setReadsPaused(true);
+            }
             try {
-                serial.execute(() -> processFrame(session, frame));
-            } catch (final RejectedExecutionException ignored) {
-                // client is closing
+                serial.execute(() -> {
+                    try {
+                        if (!terminated.get()) {
+                            processFrame(session, frame);
+                        }
+                    } finally {
+                        final int remaining = queuedFrames.decrementAndGet();
+                        if (remaining <= RESUME_READS_THRESHOLD && !terminated.get()) {
+                            session.setReadsPaused(false);
+                        }
+                    }
+                });
+            } catch (final RejectedExecutionException e) {
+                queuedFrames.decrementAndGet();
+                if (!terminated.get() && session.isOpen()) {
+                    terminated.set(true);
+                    session.failOverload("Attachment client frame queue is full");
+                }
             }
         }
 
         @Override
         public void onClosed(final RemoteSession session) {
+            terminated.set(true);
             failAll(new IOException("Remote attachment connection closed"));
         }
     }
@@ -122,9 +157,14 @@ final class AttachmentTransferClient {
         final CompletableFuture<String> beginFuture = new CompletableFuture<>();
         uploadBegins.put(requestId, beginFuture);
         try {
-            if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+            final RemoteSession.FlowWriteResult beginResult = current.sendFlowControlled(
+                    RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
                     RemoteProtocol.payloadUtf8(requestId + " " + RemoteProtocol.encodeBase64Url(name) + " " + size),
-                    remainingMillis(deadlineNanos), () -> !current.isConnected())) {
+                    remainingMillis(deadlineNanos), () -> !current.isConnected());
+            if (beginResult != RemoteSession.FlowWriteResult.COMMITTED) {
+                if (beginResult == RemoteSession.FlowWriteResult.INDETERMINATE) {
+                    current.close();
+                }
                 throw new IOException("Attachment upload timed out before the server accepted it");
             }
             final String transferId = await(beginFuture, "Attachment upload was rejected",
@@ -139,10 +179,15 @@ final class AttachmentTransferClient {
                         if (read > 0) {
                             final String encoded = Base64.getEncoder()
                                     .encodeToString(java.util.Arrays.copyOf(buffer, read));
-                            if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
+                            final RemoteSession.FlowWriteResult chunkResult = current.sendFlowControlled(
+                                    RemoteOpcodes.ATTACH_UPLOAD_CHUNK,
                                     RemoteProtocol.payloadUtf8(transferId + " " + encoded),
                                     remainingMillis(deadlineNanos),
-                                    () -> doneFuture.isDone() || !current.isConnected())) {
+                                    () -> doneFuture.isDone() || !current.isConnected());
+                            if (chunkResult != RemoteSession.FlowWriteResult.COMMITTED) {
+                                if (chunkResult == RemoteSession.FlowWriteResult.INDETERMINATE) {
+                                    current.close();
+                                }
                                 if (doneFuture.isDone()) {
                                     break;
                                 }
@@ -163,9 +208,14 @@ final class AttachmentTransferClient {
                 if (doneFuture.isDone()) {
                     throw new IOException("Attachment upload was rejected");
                 }
-                if (!current.sendFlowControlled(RemoteOpcodes.ATTACH_UPLOAD_END,
+                final RemoteSession.FlowWriteResult endResult = current.sendFlowControlled(
+                        RemoteOpcodes.ATTACH_UPLOAD_END,
                         RemoteProtocol.payloadUtf8(transferId), remainingMillis(deadlineNanos),
-                        () -> doneFuture.isDone() || !current.isConnected())) {
+                        () -> doneFuture.isDone() || !current.isConnected());
+                if (endResult != RemoteSession.FlowWriteResult.COMMITTED) {
+                    if (endResult == RemoteSession.FlowWriteResult.INDETERMINATE) {
+                        current.close();
+                    }
                     if (doneFuture.isDone()) {
                         throw new IOException("Attachment upload was rejected");
                     }
@@ -301,6 +351,7 @@ final class AttachmentTransferClient {
             }
         } catch (final RemoteSecurityException e) {
             logger.warning("Malformed attachment server frame: " + e.getClass().getSimpleName());
+            terminated.set(true);
             session.failProtocol("Malformed attachment server payload");
         }
     }
@@ -323,7 +374,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled) {
+            if (state.settled || state.cancelled) {
                 return;
             }
             if (state.tempPath != null) {
@@ -365,7 +416,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled) {
+            if (state.settled || state.cancelled) {
                 return;
             }
             if (state.channel == null || state.expectedSize < 0
@@ -377,6 +428,9 @@ final class AttachmentTransferClient {
                 final ByteBuffer buffer = ByteBuffer.wrap(chunk);
                 while (buffer.hasRemaining()) {
                     state.channel.write(buffer);
+                }
+                if (state.cancelled) {
+                    return;
                 }
                 state.received += chunk.length;
             } catch (final IOException e) {
@@ -392,7 +446,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled) {
+            if (state.settled || state.cancelled) {
                 return;
             }
             if (state.channel == null || state.expectedSize < 0 || state.received != state.expectedSize
@@ -441,7 +495,7 @@ final class AttachmentTransferClient {
     }
 
     private void failDownloadLocked(final DownloadState state, final IOException error) {
-        if (state.settled) {
+        if (state.settled || state.cancelled) {
             return;
         }
         state.settled = true;
@@ -481,8 +535,54 @@ final class AttachmentTransferClient {
             deleteDones.remove(entry.getKey(), entry.getValue());
             entry.getValue().completeExceptionally(error);
         }
-        for (final DownloadState state : new ArrayList<>(downloads.values())) {
-            failDownload(state, error);
+        final List<DownloadState> states = new ArrayList<>(downloads.values());
+        downloads.clear();
+        for (final DownloadState state : states) {
+            state.cancelled = true;
+            final ScheduledFuture<?> deadline = state.deadline;
+            if (deadline != null) {
+                deadline.cancel(false);
+            }
+            state.future.completeExceptionally(error);
+            scheduleDownloadRelease(state);
+        }
+    }
+
+    private void scheduleDownloadRelease(final DownloadState state) {
+        try {
+            cleanup.execute(() -> releaseDownloadResources(state));
+        } catch (final RejectedExecutionException e) {
+            try {
+                Thread.ofVirtual().name("jGnash Attachment Client Release").start(
+                        () -> releaseDownloadResources(state));
+            } catch (final RuntimeException fallback) {
+                logger.log(Level.WARNING, "Unable to schedule attachment download cleanup", fallback);
+            }
+        }
+    }
+
+    private void releaseDownloadResources(final DownloadState state) {
+        synchronized (state) {
+            if (state.settled) {
+                return;
+            }
+            state.settled = true;
+            if (state.channel != null) {
+                try {
+                    state.channel.close();
+                } catch (final IOException ignored) {
+                    // ignore
+                }
+                state.channel = null;
+            }
+            if (state.tempPath != null) {
+                try {
+                    Files.deleteIfExists(state.tempPath);
+                } catch (final IOException ignored) {
+                    // ignore
+                }
+                state.tempPath = null;
+            }
         }
     }
 
@@ -533,6 +633,7 @@ final class AttachmentTransferClient {
     }
 
     void disconnectFromServer() {
+        terminated.set(true);
         final RemoteClientConnection current = connection;
         connection = null;
         if (current != null) {
@@ -541,6 +642,7 @@ final class AttachmentTransferClient {
         failAll(new IOException("Remote attachment connection closed"));
         serial.shutdownNow();
         scheduler.shutdownNow();
+        cleanup.shutdown();
         logger.info("Disconnected from the secure attachment server");
     }
 
@@ -553,6 +655,7 @@ final class AttachmentTransferClient {
         private long expectedSize = -1;
         private long received;
         private boolean settled;
+        private volatile boolean cancelled;
         private volatile ScheduledFuture<?> deadline;
 
         private DownloadState(final String requestId, final String name, final CompletableFuture<Path> future) {

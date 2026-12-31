@@ -28,9 +28,11 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
+import jgnash.engine.remote.RemoteAuthorizationPolicy;
 import jgnash.engine.remote.RemoteCapability;
 import jgnash.engine.remote.RemoteChannel;
 import jgnash.engine.remote.RemoteConnectionLimiter;
@@ -97,6 +99,7 @@ public class DistributedLockServer {
     private ExecutorService requestExecutor;
     private Semaphore pendingRequests;
     private Semaphore pendingReleases;
+    private volatile Consumer<String> identityFence;
     private volatile boolean started;
 
     public DistributedLockServer(final int port, final RemoteSecurityContext security) {
@@ -121,6 +124,14 @@ public class DistributedLockServer {
      */
     public LockManager getInProcessLockManager() {
         return inProcessLockManager;
+    }
+
+    /**
+     * Installs a fence invoked with the peer certificate fingerprint before a closed session's
+     * locks are released, ensuring stale backend work from that identity is terminated first.
+     */
+    public void setIdentityFence(final Consumer<String> fence) {
+        this.identityFence = fence;
     }
 
     public synchronized boolean startServer() {
@@ -349,8 +360,15 @@ public class DistributedLockServer {
                     cancelled.set(true);
                 }
             }
+            final Consumer<String> fence = identityFence;
+            if (fence != null && session.getPeerCertificate() != null) {
+                try {
+                    fence.accept(RemoteAuthorizationPolicy.fingerprint(session.getPeerCertificate()));
+                } catch (final Exception e) {
+                    logger.log(Level.WARNING, "Unable to fence closed lock session identity", e);
+                }
+            }
             final int released = registry.releaseSession(sessionId);
-            registry.signalAll();
             if (released > 0) {
                 logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
             }

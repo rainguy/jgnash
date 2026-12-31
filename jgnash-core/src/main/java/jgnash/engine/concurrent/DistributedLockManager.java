@@ -17,6 +17,9 @@
  */
 package jgnash.engine.concurrent;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -68,6 +71,8 @@ public class DistributedLockManager implements LockManager {
     private final RemoteSecurityContext security;
     private final RemoteLimits limits;
     private final Object connectLock = new Object();
+    private final Object holdLock = new Object();
+    private final Map<String, Deque<ConnectionGeneration>> holdGenerations = new HashMap<>();
     private volatile ConnectionGeneration connection;
     private volatile Runnable invalidationFence;
 
@@ -90,6 +95,7 @@ public class DistributedLockManager implements LockManager {
         private final RemoteClientConnection connection;
         private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
         private final AtomicBoolean fenceTriggered = new AtomicBoolean(false);
+        private final AtomicBoolean resourcesReaped = new AtomicBoolean(false);
         private volatile boolean retired;
 
         private ConnectionGeneration(final RemoteClientConnection connection) {
@@ -162,6 +168,7 @@ public class DistributedLockManager implements LockManager {
         if (wasCurrent) {
             triggerInvalidationFence(generation);
         }
+        reapGeneration(generation, true);
     }
 
     /**
@@ -215,7 +222,7 @@ public class DistributedLockManager implements LockManager {
         if (!keepNew) {
             generation.retired = true;
             failPending(generation, new RemoteSecurityException("Remote lock connection superseded"));
-            generation.connection.close();
+            reapGeneration(generation, true);
             return true;
         }
         if (previous != null) {
@@ -231,7 +238,18 @@ public class DistributedLockManager implements LockManager {
         }
         generation.retired = true;
         failPending(generation, new RemoteSecurityException(cause));
-        generation.connection.close();
+        reapGeneration(generation, false);
+    }
+
+    private void reapGeneration(final ConnectionGeneration generation, final boolean async) {
+        if (generation == null || !generation.resourcesReaped.compareAndSet(false, true)) {
+            return;
+        }
+        if (async) {
+            generation.connection.closeAsync();
+        } else {
+            generation.connection.close();
+        }
     }
 
     /**
@@ -255,7 +273,7 @@ public class DistributedLockManager implements LockManager {
     }
 
     private void lock(final String lockId, final boolean write) {
-        final LockReply reply = changeLockState(lockId, write, DistributedLockServer.LOCK);
+        final LockReply reply = changeLockState(lockId, write, DistributedLockServer.LOCK, connection);
         if (!"OK".equals(reply.status())) {
             if (!reply.serverReply()) {
                 // An interrupted, timed-out, or broken client-side wait leaves the server
@@ -272,10 +290,15 @@ public class DistributedLockManager implements LockManager {
             throw new IllegalStateException("Unable to acquire remote lock for: " + lockId
                     + " (" + reply.status() + ')');
         }
+        recordHoldGeneration(lockId, write, reply.generation());
     }
 
     private void unlock(final String lockId, final boolean write) {
-        final LockReply reply = releaseLockState(lockId, write);
+        ConnectionGeneration pinned = popHoldGeneration(lockId, write);
+        if (pinned == null) {
+            pinned = connection;
+        }
+        final LockReply reply = releaseLockState(lockId, write, pinned);
         final String status = reply.status();
         if (!"OK".equals(status)) {
             invalidateLockSession(reply.generation());
@@ -285,11 +308,12 @@ public class DistributedLockManager implements LockManager {
         }
     }
 
-    private LockReply releaseLockState(final String lockId, final boolean write) {
+    private LockReply releaseLockState(final String lockId, final boolean write,
+                                       final ConnectionGeneration pinnedGeneration) {
         long delayMillis = INITIAL_UNLOCK_RETRY_DELAY_MILLIS;
-        LockReply reply = new LockReply("ERROR", false, null);
+        LockReply reply = new LockReply("ERROR", false, pinnedGeneration);
         for (int attempt = 1; attempt <= MAX_UNLOCK_BUSY_ATTEMPTS; attempt++) {
-            reply = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
+            reply = changeLockState(lockId, write, DistributedLockServer.UNLOCK, pinnedGeneration);
             if (!reply.serverReply() || !"BUSY".equals(reply.status())
                     || attempt == MAX_UNLOCK_BUSY_ATTEMPTS) {
                 return reply;
@@ -298,11 +322,41 @@ public class DistributedLockManager implements LockManager {
                 Thread.sleep(delayMillis);
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return new LockReply("INTERRUPTED", false, reply.generation());
+                return new LockReply("INTERRUPTED", false, pinnedGeneration);
             }
             delayMillis = Math.min(MAX_UNLOCK_RETRY_DELAY_MILLIS, delayMillis * 2L);
         }
         return reply;
+    }
+
+    private static String holdKey(final String lockId, final boolean write) {
+        return lockId + '\0' + (write ? "W" : "R") + '\0' + Thread.currentThread().getId();
+    }
+
+    private void recordHoldGeneration(final String lockId, final boolean write,
+                                      final ConnectionGeneration generation) {
+        if (generation == null) {
+            return;
+        }
+        final String key = holdKey(lockId, write);
+        synchronized (holdLock) {
+            holdGenerations.computeIfAbsent(key, ignored -> new ArrayDeque<>()).addLast(generation);
+        }
+    }
+
+    private ConnectionGeneration popHoldGeneration(final String lockId, final boolean write) {
+        final String key = holdKey(lockId, write);
+        synchronized (holdLock) {
+            final Deque<ConnectionGeneration> generations = holdGenerations.get(key);
+            if (generations == null || generations.isEmpty()) {
+                return null;
+            }
+            final ConnectionGeneration generation = generations.removeLast();
+            if (generations.isEmpty()) {
+                holdGenerations.remove(key);
+            }
+            return generation;
+        }
     }
 
     private void invalidateLockSession(final ConnectionGeneration generation) {
@@ -318,10 +372,12 @@ public class DistributedLockManager implements LockManager {
             generation.retired = true;
         }
         failPending(generation, new RemoteSecurityException("Remote lock session invalidated"));
-        generation.connection.close();
         if (wasCurrent) {
+            // Fence other backend work before closing the lock transport so no new lock owner can
+            // observe stale in-flight backend operations from this session.
             triggerInvalidationFence(generation);
         }
+        reapGeneration(generation, true);
     }
 
     private void triggerInvalidationFence(final ConnectionGeneration generation) {
@@ -341,8 +397,8 @@ public class DistributedLockManager implements LockManager {
     private record LockReply(String status, boolean serverReply, ConnectionGeneration generation) {
     }
 
-    private LockReply changeLockState(final String lockId, final boolean write, final String action) {
-        final ConnectionGeneration generation = connection;
+    private LockReply changeLockState(final String lockId, final boolean write, final String action,
+                                      final ConnectionGeneration generation) {
         if (generation == null || generation.retired || !generation.connection.isConnected()) {
             return new LockReply("ERROR", false, generation);
         }

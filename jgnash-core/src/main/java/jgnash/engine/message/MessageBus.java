@@ -22,12 +22,16 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -56,7 +60,11 @@ public class MessageBus {
 
     private final ConcurrentMap<MessageChannel, Set<WeakReference<MessageListener>>> map = new ConcurrentHashMap<>();
 
-    private final ExecutorService pool = Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("Message Bus Executor"));
+    private static final int MAX_PENDING_EVENTS = 256;
+    private final ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(MAX_PENDING_EVENTS),
+            new DefaultDaemonThreadFactory("Message Bus Executor"),
+            new ThreadPoolExecutor.AbortPolicy());
 
     private volatile MessageBusClient messageBusClient = null;
 
@@ -262,8 +270,34 @@ public class MessageBus {
      * @return {@code Future} indicating when all listeners have processed the event
      */
     public Future<Void> fireEvent(final Message message) {
+        final Runnable dispatch = createDispatchTask(message);
+        try {
+            return pool.submit(Executors.callable(dispatch, null));
+        } catch (final RejectedExecutionException e) {
+            // Bounded listener handoff: apply backpressure by running the event on the caller
+            // when the bounded queue is saturated instead of accumulating unbounded work.
+            dispatch.run();
+            return CompletableFuture.completedFuture(null);
+        }
+    }
 
-        return pool.submit(() -> {
+    /**
+     * Submits a network-origin event to the bounded listener handoff queue without blocking.
+     *
+     * @param message remote message to dispatch
+     * @return {@code true} when queued; {@code false} when the bounded handoff queue is saturated
+     */
+    boolean fireRemoteEvent(final Message message) {
+        try {
+            pool.submit(createDispatchTask(message));
+            return true;
+        } catch (final RejectedExecutionException e) {
+            return false;
+        }
+    }
+
+    private Runnable createDispatchTask(final Message message) {
+        return () -> {
             final Set<WeakReference<MessageListener>> staleListener = new HashSet<>();
 
             // Look for and post to local listeners
@@ -294,8 +328,7 @@ public class MessageBus {
             if (!message.isRemote() && client != null && message.getChannel() != MessageChannel.SYSTEM) {
                 client.sendRemoteMessage(message);
             }
-
-            return null;
-        });
+        };
     }
+
 }

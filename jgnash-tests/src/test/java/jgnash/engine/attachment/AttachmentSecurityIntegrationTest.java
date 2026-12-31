@@ -74,6 +74,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AttachmentSecurityIntegrationTest {
 
     private static final String TEMP_PREFIX = ".jgnash-upload-";
+    private static final String STAGING_DIR = ".jgnash-staging";
 
     private static RemoteSecurityTestSupport support;
 
@@ -166,11 +167,12 @@ class AttachmentSecurityIntegrationTest {
         return new AttachmentStore(tempDir.resolve(name), limits).ensureRoot();
     }
 
+    private static Path stagingOf(final Path root) {
+        return root.resolve(STAGING_DIR);
+    }
+
     private static void assertNoTempFiles(final Path root) throws IOException {
-        try (Stream<Path> stream = Files.list(root)) {
-            assertFalse(stream.anyMatch(path -> path.getFileName().toString().startsWith(TEMP_PREFIX)),
-                    "temporary upload files must be cleaned");
-        }
+        assertFalse(hasTempFiles(root), "temporary upload files must be cleaned");
     }
 
     private static void awaitNoTempFiles(final Path root) throws Exception {
@@ -185,7 +187,11 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private static boolean hasTempFiles(final Path root) throws IOException {
-        try (Stream<Path> stream = Files.list(root)) {
+        final Path staging = stagingOf(root);
+        if (!Files.isDirectory(staging)) {
+            return false;
+        }
+        try (Stream<Path> stream = Files.list(staging)) {
             return stream.anyMatch(path -> path.getFileName().toString().startsWith(TEMP_PREFIX));
         }
     }
@@ -193,12 +199,14 @@ class AttachmentSecurityIntegrationTest {
     @Test
     void fileNameValidationRejectsTraversalAndUnsafeCharacters() throws Exception {
         AttachmentStore.validateFileName("statement.pdf", 128);
-        AttachmentStore.validateFileName("r\u00e9sum\u00e9.pdf", 128);
+        AttachmentStore.validateFileName("Report 2026-01.txt", 128);
 
         final String[] invalid = {
                 null, "", ".", "..", "../escape.txt", "dir/file.txt", "dir\\file.txt", "C:evil.txt",
                 "evil\u0000name", "bad\nname", ".jgnash-upload-abc.tmp", "/absolute.txt",
-                "a".repeat(256)
+                "a".repeat(256), STAGING_DIR, "r\u00e9sum\u00e9.pdf", "caf\u00e9.txt",
+                "cafe\u0301.txt", "CON", "NUL.txt", "trailing.", "trailing ", " leading.txt",
+                "tilde~1.txt"
         };
         for (final String name : invalid) {
             assertThrows(IOException.class, () -> AttachmentStore.validateFileName(name, 128),
@@ -542,11 +550,7 @@ class AttachmentSecurityIntegrationTest {
                     + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
             session.send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
             await().atMost(5, TimeUnit.SECONDS).until(() -> store.moveEntered.getCount() == 0);
-            final Path staged;
-            try (Stream<Path> stream = Files.list(attachmentRoot)) {
-                staged = stream.filter(path -> path.getFileName().toString().startsWith(TEMP_PREFIX))
-                        .findFirst().orElseThrow();
-            }
+            final Path staged = onlyTempFile();
             assertTrue(Files.exists(staged), "staging file must exist while the move is held");
 
             final AttachmentTransferServer stopping = server;
@@ -926,36 +930,32 @@ class AttachmentSecurityIntegrationTest {
     @Test
     void attachmentsReserveFilesystemEquivalentTargetNames() throws Exception {
         final Path root = tempDir.resolve("store-fs-alias");
-        final AttachmentStore insensitive = new AttachmentStore(root, storeLimits()) {
-            @Override
-            protected boolean isCaseInsensitiveFileSystem(final Path probeRoot) {
-                return true;
-            }
-        };
-        final AttachmentStore insensitivePeer = new AttachmentStore(root, storeLimits()) {
-            @Override
-            protected boolean isCaseInsensitiveFileSystem(final Path probeRoot) {
-                return true;
-            }
-        };
-        insensitive.ensureRoot();
-        final AttachmentStore.UploadHandle report = insensitive.openUpload("Report.TXT", 4);
-        assertThrows(IOException.class, () -> insensitive.openUpload("report.txt", 4),
+        final AttachmentStore portable = new AttachmentStore(root, storeLimits());
+        final Path created = portable.ensureRoot();
+        assertTrue(Files.isDirectory(stagingOf(created)),
+                "the attachment store must maintain a private non-addressable staging directory");
+        if (Files.getFileStore(created).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            assertEquals("rwx------",
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(stagingOf(created))));
+        }
+        final AttachmentStore peer = new AttachmentStore(root, storeLimits());
+        peer.ensureRoot();
+        final AttachmentStore.UploadHandle report = portable.openUpload("Cafe.txt", 4);
+        assertThrows(IOException.class, () -> portable.openUpload("cafe.txt", 4),
                 "case-equivalent names must share one reserved target identity");
-        assertThrows(IOException.class, () -> insensitivePeer.openUpload("REPORT.TXT", 4),
+        assertThrows(IOException.class, () -> peer.openUpload("CAFE.TXT", 4),
                 "filesystem-equivalent target reservations must be shared across stores");
         report.abort();
-        final AttachmentStore.UploadHandle reopened = insensitivePeer.openUpload("report.txt", 4);
+        final AttachmentStore.UploadHandle reopened = peer.openUpload("cafe.txt", 4);
         reopened.abort();
 
-        final Path nfcRoot = tempDir.resolve("store-nfc-alias");
-        final AttachmentStore nfcStore = new AttachmentStore(nfcRoot, storeLimits());
-        final AttachmentStore.UploadHandle composed = nfcStore.openUpload("caf\u00e9.txt", 4);
-        assertThrows(IOException.class, () -> nfcStore.openUpload("cafe\u0301.txt", 4),
-                "Unicode-normalized equivalent names must share one reserved target identity");
-        composed.abort();
-        final AttachmentStore.UploadHandle decomposed = nfcStore.openUpload("cafe\u0301.txt", 4);
-        decomposed.abort();
+        final String[] refused = {
+                STAGING_DIR, "caf\u00e9.txt", "cafe\u0301.txt", "CON", "nul.txt", "trailing.", "tild~1.txt"
+        };
+        for (final String name : refused) {
+            assertThrows(IOException.class, () -> portable.openUpload(name, 4),
+                    "portable attachment namespace must reject: " + name);
+        }
     }
 
     @Test
@@ -1087,6 +1087,89 @@ class AttachmentSecurityIntegrationTest {
     }
 
     @Test
+    void boundedStopLeavesStalledCleanupAccountedAndEvictsIdleRuntimeAfterCompletion() throws Exception {
+        final String rootName = "wire-bounded-stop-cleanup";
+        final RemoteLimits base = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve(rootName), base, true);
+        startAttachmentServer(base, rootName, store, 1, 1, 200L);
+        final AttachmentTransferServer stopping = server;
+        final RawAttachmentSession session = new RawAttachmentSession(support.fullClient);
+        try {
+            session.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("bounded-stop.bin") + " 4");
+            assertTrue(session.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).startsWith("req-1 "));
+            session.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.cleanupCloseEntered.getCount() == 0);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> stopping.pendingCleanups() == 1);
+
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-bounded-stop-test");
+            stopper.start();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS),
+                    "stopServer must respect its bounded cleanup drain deadline");
+            assertNull(stopFailure.get());
+            assertEquals(1, stopping.pendingCleanups(),
+                    "abandoned cleanup must remain accounted after a bounded stop");
+            final StallingUploadHandle handle = store.uploads().get(0);
+            assertFalse(handle.isChannelClosed(),
+                    "abandoned cleanup must continue asynchronously rather than run inline");
+            server = null;
+
+            store.releaseCleanupClose.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> stopping.pendingCleanups() == 0);
+            assertTrue(handle.isChannelClosed());
+            awaitNoTempFiles(tempDir.resolve(rootName));
+
+            final RemoteLimits wider = RemoteLimits.builder()
+                    .maxConnectionsTotal(4)
+                    .maxConnectionsPerChannel(4)
+                    .maxConnectionsPerIp(4)
+                    .maxAttachmentBytes(1024)
+                    .maxConcurrentAttachmentTransfers(2)
+                    .attachmentTransferTimeoutMillis(60_000)
+                    .failedAuthBackoffBaseMillis(1)
+                    .failedAuthBackoffMaxMillis(1)
+                    .failedAuthBlockDurationMillis(1)
+                    .build();
+            startAttachmentServer(wider, rootName,
+                    new AttachmentStore(tempDir.resolve(rootName), wider), 1, 1, 200L);
+            try (RawAttachmentSession restarted = new RawAttachmentSession(support.fullClient)) {
+                restarted.send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                        "req-2 " + RemoteProtocol.encodeBase64Url("after-stop.bin") + " 4");
+                assertTrue(restarted.readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY).startsWith("req-2 "),
+                        "the idle root runtime must be evicted after its final permit is released");
+            }
+        } finally {
+            store.releaseCleanupClose.countDown();
+            session.close();
+            if (server != null) {
+                server.stopServer();
+                server = null;
+            }
+        }
+    }
+
+    @Test
     void attachmentWorkerOverloadDoesNotChargeAuthenticationBackoff() throws Exception {
         final String rootName = "wire-overload-backoff";
         final RemoteLimits limits = RemoteLimits.builder()
@@ -1145,7 +1228,7 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private Path onlyTempFile() throws IOException {
-        try (Stream<Path> stream = Files.list(attachmentRoot)) {
+        try (Stream<Path> stream = Files.list(stagingOf(attachmentRoot))) {
             return stream.filter(path -> path.getFileName().toString().startsWith(TEMP_PREFIX))
                     .findFirst().orElseThrow();
         }

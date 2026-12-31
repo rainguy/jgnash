@@ -141,15 +141,15 @@ final class NettyRemoteSession implements RemoteSession {
     }
 
     @Override
-    public boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
-                                      final BooleanSupplier cancelled) throws RemoteSecurityException,
+    public FlowWriteResult sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
+                                              final BooleanSupplier cancelled) throws RemoteSecurityException,
             InterruptedException {
         validateOutbound(opcode, payload);
         if (cancelled != null && cancelled.getAsBoolean()) {
-            return false;
+            return FlowWriteResult.ABORTED;
         }
         if (!context.channel().isActive()) {
-            return false;
+            return FlowWriteResult.ABORTED;
         }
         final long reservedBytes = estimateFrameBytes(payload);
         if (reservedBytes > maxPendingOutboundBytes) {
@@ -159,16 +159,16 @@ final class NettyRemoteSession implements RemoteSession {
         synchronized (outboundLock) {
             while (pendingOutboundBytes + reservedBytes > maxPendingOutboundBytes) {
                 if (!isAwaitable(cancelled)) {
-                    return false;
+                    return FlowWriteResult.ABORTED;
                 }
                 final long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0) {
-                    return false;
+                    return FlowWriteResult.ABORTED;
                 }
                 outboundLock.wait(Math.max(1L, Math.min(100L, TimeUnit.NANOSECONDS.toMillis(remaining))));
             }
             if (!isAwaitable(cancelled)) {
-                return false;
+                return FlowWriteResult.ABORTED;
             }
             pendingOutboundBytes += reservedBytes;
         }
@@ -210,52 +210,56 @@ final class NettyRemoteSession implements RemoteSession {
             } catch (final InterruptedException e) {
                 // Interruption must not abandon an in-flight frame: settle it through the same
                 // terminal transport decision, then preserve the interrupt for the caller.
-                final boolean result = cancelOrAwaitSubmitted(writeState, written, releaseOnce);
+                final FlowWriteResult result = cancelOrAwaitSubmitted(writeState, written, releaseOnce);
                 Thread.currentThread().interrupt();
                 return result;
             } catch (final ExecutionException e) {
                 if (e.getCause() instanceof WriteCancelledException) {
-                    return false;
+                    return FlowWriteResult.ABORTED;
                 }
                 throw new RemoteSecurityException("Remote write failed", e.getCause());
             }
         }
         try {
             written.get();
-            return true;
+            return FlowWriteResult.COMMITTED;
         } catch (final ExecutionException e) {
             if (e.getCause() instanceof WriteCancelledException) {
-                return false;
+                return FlowWriteResult.ABORTED;
             }
             throw new RemoteSecurityException("Remote write failed", e.getCause());
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            return written.isDone() && !written.isCompletedExceptionally();
+            return written.isDone() && !written.isCompletedExceptionally()
+                    ? FlowWriteResult.COMMITTED : FlowWriteResult.ABORTED;
         }
     }
 
-    private boolean cancelOrAwaitSubmitted(final AtomicInteger writeState, final CompletableFuture<Void> written,
-                                           final Runnable releaseOnce) {
+    private FlowWriteResult cancelOrAwaitSubmitted(final AtomicInteger writeState,
+                                                   final CompletableFuture<Void> written,
+                                                   final Runnable releaseOnce) {
         if (writeState.compareAndSet(WRITE_QUEUED, WRITE_CANCELLED)) {
             releaseOnce.run();
             written.completeExceptionally(new WriteCancelledException());
-            return false;
+            return FlowWriteResult.ABORTED;
         }
         // The frame has already been handed to the event loop and may reach the transport even
         // after close is requested (for example a graceful TLS close flushing buffered bytes).
         // Request close and then wait for one terminal transport decision: either the actual write
         // future settles (success -> committed, failure -> aborted), or the transport is fully
         // closed while the write promise is still unresolved (it can no longer be delivered).
-        // Never report an abort while a successful delivery is still possible, and never let an
-        // interrupt escape without settling the outcome. If the graceful close request fails or
-        // does not settle, escalate to a bounded forced transport close.
+        // If graceful close does not settle the transport, escalate to a normal Netty close
+        // initiated directly on the event loop. Only classify the write as aborted after confirmed
+        // failure, cancellation before submission, or confirmed transport closure; if the bounded
+        // wait expires while the transport is still active and the write unresolved, report
+        // INDETERMINATE rather than claiming an abort.
         final ChannelFuture closeFuture = context.close();
         final long closeDeadlineNanos = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(TRANSPORT_CLOSE_TIMEOUT_MILLIS);
-        final long forcedCloseDeadlineNanos = closeDeadlineNanos
+        final long terminalCloseDeadlineNanos = closeDeadlineNanos
                 + TimeUnit.MILLISECONDS.toNanos(TRANSPORT_CLOSE_TIMEOUT_MILLIS);
         boolean interrupted = false;
-        boolean forced = false;
+        boolean terminalCloseRequested = false;
         try {
             while (true) {
                 if (written.isDone()) {
@@ -265,21 +269,21 @@ final class NettyRemoteSession implements RemoteSession {
                     return abortUnresolved(written, releaseOnce);
                 }
                 final long now = System.nanoTime();
-                if (!forced && ((closeFuture != null && closeFuture.isDone() && !closeFuture.isSuccess())
-                        || now - closeDeadlineNanos >= 0L)) {
-                    closeForcibly();
-                    forced = true;
-                } else if (forced && now - forcedCloseDeadlineNanos >= 0L) {
-                    // The transport did not confirm inactivity after a forced close; keep the
-                    // terminal outcome bounded and release the reservation exactly once.
-                    return abortUnresolved(written, releaseOnce);
+                if (!terminalCloseRequested && ((closeFuture != null && closeFuture.isDone()
+                        && !closeFuture.isSuccess()) || now - closeDeadlineNanos >= 0L)) {
+                    requestTerminalClose();
+                    terminalCloseRequested = true;
+                } else if (terminalCloseRequested && now - terminalCloseDeadlineNanos >= 0L) {
+                    // Transport closure was not confirmed and the submitted write may still
+                    // succeed; do not release its reservation or report a definitive abort.
+                    return FlowWriteResult.INDETERMINATE;
                 }
                 try {
                     written.get(50L, TimeUnit.MILLISECONDS);
                 } catch (final TimeoutException ignored) {
                     // poll the close state as well
                 } catch (final ExecutionException e) {
-                    return false;
+                    return FlowWriteResult.ABORTED;
                 } catch (final InterruptedException e) {
                     interrupted = true;
                 }
@@ -291,25 +295,38 @@ final class NettyRemoteSession implements RemoteSession {
         }
     }
 
-    private boolean resolveWritten(final CompletableFuture<Void> written) {
-        return written.isDone() && !written.isCompletedExceptionally();
+    private FlowWriteResult resolveWritten(final CompletableFuture<Void> written) {
+        return written.isDone() && !written.isCompletedExceptionally()
+                ? FlowWriteResult.COMMITTED : FlowWriteResult.ABORTED;
     }
 
-    private boolean abortUnresolved(final CompletableFuture<Void> written, final Runnable releaseOnce) {
+    private FlowWriteResult abortUnresolved(final CompletableFuture<Void> written, final Runnable releaseOnce) {
         releaseOnce.run();
         if (!written.completeExceptionally(new WriteCancelledException())) {
             return resolveWritten(written);
         }
-        return false;
+        return FlowWriteResult.ABORTED;
     }
 
-    private void closeForcibly() {
+    private void requestTerminalClose() {
         try {
             if (context.executor().inEventLoop()) {
-                context.channel().unsafe().closeForcibly();
+                closeNormallyOnEventLoop();
             } else {
-                context.executor().execute(() -> context.channel().unsafe().closeForcibly());
+                context.executor().execute(this::closeNormallyOnEventLoop);
             }
+        } catch (final RuntimeException e) {
+            context.close();
+        }
+    }
+
+    private void closeNormallyOnEventLoop() {
+        try {
+            // Invoke the normal Netty close path on the event loop. Unlike closeForcibly(),
+            // unsafe.close(promise) performs full teardown: the close future is completed,
+            // pending outbound writes are failed, and channelInactive is fired through the
+            // pipeline so admission reservations and delegates are released.
+            context.channel().unsafe().close(context.channel().newPromise());
         } catch (final RuntimeException e) {
             context.close();
         }

@@ -19,9 +19,12 @@ package jgnash.engine.message;
 
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
@@ -30,6 +33,7 @@ import jgnash.engine.remote.RemoteChannel;
 import jgnash.engine.remote.RemoteFrame;
 import jgnash.engine.remote.RemoteLimits;
 import jgnash.engine.remote.RemoteOpcodes;
+import jgnash.engine.remote.RemoteProtocol;
 import jgnash.engine.remote.RemoteSecurityContext;
 import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.engine.remote.RemoteSecurityTestSupport;
@@ -41,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MessageBusShutdownSecurityTest {
@@ -109,15 +114,130 @@ class MessageBusShutdownSecurityTest {
                 "shutdown must trigger once the acknowledgement write completes");
     }
 
+    @Test
+    void indeterminateShutdownAcknowledgementFencesSessionWithoutShutdown() throws Exception {
+        final CountDownLatch invoked = new CountDownLatch(1);
+        server.setShutdownHandler(invoked::countDown);
+
+        final FakeShutdownSession indeterminate =
+                new FakeShutdownSession(RemoteSession.FlowWriteResult.INDETERMINATE, false);
+        server.processFrame(indeterminate, shutdownFrame());
+        assertTrue(indeterminate.attempted.await(3, TimeUnit.SECONDS));
+        assertTrue(indeterminate.closed.await(3, TimeUnit.SECONDS),
+                "an indeterminate acknowledgement must fence and close the session");
+        Thread.sleep(250L);
+        assertEquals(1L, invoked.getCount(),
+                "an indeterminate acknowledgement must not trigger shutdown");
+
+        server.processFrame(indeterminate, shutdownFrame());
+        Thread.sleep(150L);
+        assertEquals(1, indeterminate.attempts.get(),
+                "a fenced session must not process a retried shutdown request");
+    }
+
+    @Test
+    void queuedBusWorkIsDiscardedAfterEarlierProtocolFailure() throws Exception {
+        final List<String> events = new CopyOnWriteArrayList<>();
+        server.addLocalListener(events::add);
+        final FakeShutdownSession failure = new FakeShutdownSession(
+                RemoteSession.FlowWriteResult.COMMITTED, false);
+        failure.failProtocol = true;
+        final RemoteFrame malformed = new RemoteFrame('C', RemoteChannel.BUS, "failure-session", 1L,
+                RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8("<Message>"));
+        final RemoteFrame valid = new RemoteFrame('C', RemoteChannel.BUS, "failure-session", 2L,
+                RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8(VALID_MESSAGE_XML));
+        server.processFrame(failure, malformed);
+        server.processFrame(failure, valid);
+        awaitCondition(() -> failure.protocolFailures.get() == 1, 3_000L);
+        Thread.sleep(250L);
+        assertTrue(events.isEmpty(), "queued frames after a protocol failure must be discarded");
+    }
+
+    @Test
+    void shutdownIsProcessedAfterEarlierQueuedMessagesFromSameSession() throws Exception {
+        final List<String> events = new CopyOnWriteArrayList<>();
+        server.addLocalListener(message -> events.add("message"));
+        server.setShutdownHandler(() -> events.add("shutdown"));
+        final FakeShutdownSession session = new FakeShutdownSession(
+                RemoteSession.FlowWriteResult.COMMITTED, false);
+        final RemoteFrame valid = new RemoteFrame('C', RemoteChannel.BUS, "shutdown-session", 1L,
+                RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8(VALID_MESSAGE_XML));
+        server.processFrame(session, valid);
+        server.processFrame(session, shutdownFrame());
+        awaitCondition(() -> events.contains("shutdown"), 5_000L);
+        assertEquals(List.of("message", "shutdown"), events,
+                "shutdown side effects must run after previously queued messages");
+    }
+
+    @Test
+    void remoteListenerHandoffIsBoundedAndReportsOverload() throws Exception {
+        final MessageBus bus = MessageBus.getInstance("bounded-handoff-test");
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final MessageListener blocking = message -> {
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        bus.registerListener(blocking, MessageChannel.TAG);
+        try {
+            final Message message = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-000000000001");
+            assertTrue(bus.fireRemoteEvent(message));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            int accepted = 0;
+            while (bus.fireRemoteEvent(message)) {
+                accepted++;
+                if (accepted > 1000) {
+                    break;
+                }
+            }
+            assertEquals(256, accepted,
+                    "network-origin listener handoff must be bounded and report overload");
+        } finally {
+            release.countDown();
+            bus.unregisterListener(blocking, MessageChannel.TAG);
+        }
+    }
+
+    private static void awaitCondition(final BooleanSupplier condition, final long timeoutMillis)
+            throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertTrue(condition.getAsBoolean());
+    }
+
+    private static final String VALID_MESSAGE_XML = "<Message><channel>TRANSACTION</channel>"
+            + "<event>TRANSACTION_ADD</event><source>00000000-0000-0000-0000-000000000001</source><properties>"
+            + "<property key=\"TRANSACTION\" type=\"Transaction\" "
+            + "uuid=\"00000000-0000-0000-0000-000000000002\"/>"
+            + "<property key=\"ACCOUNT\" type=\"Account\" "
+            + "uuid=\"00000000-0000-0000-0000-000000000003\"/></properties></Message>";
+
     private static final class FakeShutdownSession implements RemoteSession {
-        private final boolean acknowledged;
+        private final RemoteSession.FlowWriteResult writeResult;
         private final boolean delay;
         private final CountDownLatch attempted = new CountDownLatch(1);
         private final CountDownLatch releaseWrite = new CountDownLatch(1);
+        private final CountDownLatch closed = new CountDownLatch(1);
         private final AtomicLong timeoutMillis = new AtomicLong(-1L);
+        private final AtomicInteger attempts = new AtomicInteger();
+        private final AtomicInteger protocolFailures = new AtomicInteger();
+        private volatile boolean open = true;
+        private volatile boolean failProtocol;
 
         private FakeShutdownSession(final boolean acknowledged, final boolean delay) {
-            this.acknowledged = acknowledged;
+            this(acknowledged ? RemoteSession.FlowWriteResult.COMMITTED
+                    : RemoteSession.FlowWriteResult.ABORTED, delay);
+        }
+
+        private FakeShutdownSession(final RemoteSession.FlowWriteResult writeResult, final boolean delay) {
+            this.writeResult = writeResult;
             this.delay = delay;
         }
 
@@ -153,27 +273,29 @@ class MessageBusShutdownSecurityTest {
 
         @Override
         public boolean isOpen() {
-            return true;
+            return open;
         }
 
         @Override
         public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
             attempted.countDown();
-            if (!acknowledged) {
+            if (writeResult != RemoteSession.FlowWriteResult.COMMITTED) {
                 throw new RemoteSecurityException("Outbound remote frame queue is full");
             }
         }
 
         @Override
-        public boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
-                                          final BooleanSupplier cancelled)
+        public RemoteSession.FlowWriteResult sendFlowControlled(final String opcode, final byte[] payload,
+                                                               final long timeoutMillis,
+                                                               final BooleanSupplier cancelled)
                 throws RemoteSecurityException, InterruptedException {
+            attempts.incrementAndGet();
             this.timeoutMillis.set(timeoutMillis);
             attempted.countDown();
             if (delay && !releaseWrite.await(5, TimeUnit.SECONDS)) {
-                return false;
+                return RemoteSession.FlowWriteResult.INDETERMINATE;
             }
-            return acknowledged;
+            return writeResult;
         }
 
         @Override
@@ -185,12 +307,16 @@ class MessageBusShutdownSecurityTest {
 
         @Override
         public void failProtocol(final String reason) {
-            // no-op
+            protocolFailures.incrementAndGet();
+            if (failProtocol) {
+                open = false;
+            }
         }
 
         @Override
         public void close() {
-            // no-op
+            open = false;
+            closed.countDown();
         }
     }
 }

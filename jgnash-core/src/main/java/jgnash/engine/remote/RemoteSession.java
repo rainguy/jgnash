@@ -25,6 +25,21 @@ import java.util.Set;
  */
 public interface RemoteSession {
 
+    /**
+     * Terminal outcome of a flow-controlled write.
+     *
+     * <p>{@code COMMITTED} means the bytes were accepted by the transport and the write completed.
+     * {@code ABORTED} means the frame was never submitted or the transport was confirmed closed or
+     * failed before delivery. {@code INDETERMINATE} means the terminal wait expired while the
+     * transport was still active and the submitted write could still complete; callers must fence
+     * the session and must not assume the frame was either delivered or rejected.
+     */
+    enum FlowWriteResult {
+        COMMITTED,
+        ABORTED,
+        INDETERMINATE
+    }
+
     String getSessionId();
 
     String getPrincipal();
@@ -66,17 +81,18 @@ public interface RemoteSession {
      * @param payload frame payload
      * @param timeoutMillis maximum time to wait for capacity and write completion
      * @param cancelled cancellation predicate checked while waiting
-     * @return {@code true} when the frame was accepted and its write completed; {@code false} when
-     * cancelled, timed out, or closed first
+     * @return {@code COMMITTED} when the frame was accepted and its write completed; {@code ABORTED}
+     * when cancelled or confirmed undeliverable; {@code INDETERMINATE} when the terminal wait
+     * expired without confirmed delivery or confirmed transport closure
      */
-    default boolean sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
-                                       final java.util.function.BooleanSupplier cancelled)
+    default FlowWriteResult sendFlowControlled(final String opcode, final byte[] payload, final long timeoutMillis,
+                                               final java.util.function.BooleanSupplier cancelled)
             throws RemoteSecurityException, InterruptedException {
         if (cancelled != null && cancelled.getAsBoolean()) {
-            return false;
+            return FlowWriteResult.ABORTED;
         }
         send(opcode, payload);
-        return true;
+        return FlowWriteResult.COMMITTED;
     }
 
     default long pendingOutboundBytes() {

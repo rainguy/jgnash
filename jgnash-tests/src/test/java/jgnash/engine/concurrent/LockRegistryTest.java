@@ -95,6 +95,20 @@ class LockRegistryTest {
     }
 
     @Test
+    void releaseSessionSignalsOnlyAffectedLocks() {
+        final LockRegistry registry = new LockRegistry();
+        assertEquals(LockRegistry.Result.OK, registry.acquire("held", "sessA:1", true, 1000L));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("unrelated", "sessB:1", true, 1000L));
+        final int before = registry.signalVisits();
+        assertEquals(1, registry.releaseSession("sessA"));
+        assertEquals(before + 1, registry.signalVisits(),
+                "disconnect cleanup must signal only the lock whose state changed");
+        assertEquals(0, registry.releaseSession("sessA"));
+        assertEquals(before + 1, registry.signalVisits());
+        assertTrue(registry.release("unrelated", "sessB:1", true));
+    }
+
+    @Test
     void waitingWritersBlockNewReadersForFairness() throws Exception {
         final LockRegistry registry = new LockRegistry();
         final ExecutorService executor = Executors.newSingleThreadExecutor();

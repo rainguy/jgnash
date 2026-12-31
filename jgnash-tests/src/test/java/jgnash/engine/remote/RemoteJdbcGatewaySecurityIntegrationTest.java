@@ -548,6 +548,39 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         }
     }
 
+    @Test
+    void certificateIdentityFenceTerminatesActiveJdbcRelays() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits));
+            gateway.start();
+            try {
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    assertTrue(gateway.fenceIdentity(support.fullClient.fingerprint(), 2000L),
+                            "identity fence must terminate and await active relay teardown");
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                    assertTrue(client.isClosedByPeer(), "fenced relay must close the TLS frontend");
+                    peer.setSoTimeout(2000);
+                    assertEquals(-1, peer.getInputStream().read(),
+                            "fenced relay must close the backend socket");
+                }
+                assertTrue(gateway.fenceIdentity(support.fullClient.fingerprint(), 2000L),
+                        "fencing with no active relays must succeed");
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
     private RemoteSecurityTestSupport.RawTlsClient connectRawGatewayClient(final int gatewayPort) throws Exception {
         return new RemoteSecurityTestSupport.RawTlsClient("localhost", gatewayPort,
                 support.sslContext(support.fullClient, support.clientTrustStore, "TLSv1.3"));

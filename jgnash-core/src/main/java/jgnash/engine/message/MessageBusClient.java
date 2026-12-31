@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -83,6 +84,7 @@ class MessageBusClient {
     private volatile String ownSessionId;
     private volatile boolean closed;
     private volatile boolean shutdownOk;
+    private final AtomicBoolean sessionTerminated = new AtomicBoolean();
 
     static {
         logger.setLevel(Level.INFO);
@@ -132,6 +134,7 @@ class MessageBusClient {
     }
 
     void disconnectFromServer() {
+        sessionTerminated.set(true);
         final RemoteClientConnection current = connection;
         connection = null;
         if (current != null) {
@@ -206,21 +209,26 @@ class MessageBusClient {
         EngineFactory.closeEngine(name);
     }
 
-    private void processRemoteXml(final String xml) {
+    private boolean processRemoteXml(final String xml) {
+        if (closed || sessionTerminated.get()) {
+            return true;
+        }
         try {
             final RemoteMessageXmlValidator.ParsedMessage parsed =
                     RemoteMessageXmlValidator.parseMessageXml(xml, limits.maxMessageBytes());
             final Engine engine = EngineFactory.getEngine(name);
             if (engine == null) {
                 logger.fine("No engine is open for remote message refresh");
-                return;
+                return true;
             }
             final Message message = RemoteMessageCodec.decode(parsed, engine);
-            processRemoteMessage(message, engine);
+            return processRemoteMessage(message, engine);
         } catch (final RemoteSecurityException e) {
             logger.warning("Rejected malformed remote message XML");
+            return true;
         } catch (final RuntimeException e) {
             logger.log(Level.WARNING, "Unable to process remote message XML: " + e.getClass().getSimpleName());
+            return true;
         }
     }
 
@@ -229,10 +237,14 @@ class MessageBusClient {
         @Override
         public void onConnected(final RemoteSession session) {
             ownSessionId = session.getSessionId();
+            sessionTerminated.set(false);
         }
 
         @Override
         public void onFrame(final RemoteSession session, final RemoteFrame frame) {
+            if (closed || sessionTerminated.get()) {
+                return;
+            }
             try {
                 if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
                     return;
@@ -273,13 +285,21 @@ class MessageBusClient {
                     default -> throw new RemoteSecurityException("Unsupported message bus opcode");
                 }
             } catch (final RemoteSecurityException e) {
-                session.failProtocol(e.getMessage());
+                failProtocol(session, e.getMessage());
             } catch (final RuntimeException e) {
-                session.failProtocol("Malformed message bus frame");
+                failProtocol(session, "Malformed message bus frame");
             }
         }
 
+        private void failProtocol(final RemoteSession session, final String message) {
+            sessionTerminated.set(true);
+            session.failProtocol(message);
+        }
+
         private void handleMessage(final RemoteSession session, final RemoteFrame frame) throws RemoteSecurityException {
+            if (closed || sessionTerminated.get() || !session.isOpen()) {
+                return;
+            }
             final String payload = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
             final int separator = payload.indexOf(' ');
             if (separator <= 0 || separator == payload.length() - 1) {
@@ -292,9 +312,18 @@ class MessageBusClient {
                 return; // never re-apply our own message, regardless of Message.source
             }
             try {
-                executorService.execute(() -> processRemoteXml(xml));
+                executorService.execute(() -> {
+                    if (closed || sessionTerminated.get()) {
+                        return;
+                    }
+                    if (!processRemoteXml(xml) && !closed && !sessionTerminated.get() && session.isOpen()) {
+                        sessionTerminated.set(true);
+                        session.failOverload("Message bus listener handoff queue is full");
+                    }
+                });
             } catch (final RejectedExecutionException e) {
-                if (!executorService.isShutdown() && session.isOpen()) {
+                if (!sessionTerminated.get() && !executorService.isShutdown() && session.isOpen()) {
+                    sessionTerminated.set(true);
                     session.failOverload("Message bus client ingress queue is full");
                 }
             }
@@ -302,7 +331,9 @@ class MessageBusClient {
 
         @Override
         public void onClosed(final RemoteSession session) {
+            sessionTerminated.set(true);
             closed = true;
+            executorService.shutdownNow();
             metadataLatch.countDown();
             shutdownAck.countDown();
         }
@@ -314,13 +345,13 @@ class MessageBusClient {
      *
      * @param message Message to process and send
      */
-    private void processRemoteMessage(final Message message, final Engine engine) {
+    private boolean processRemoteMessage(final Message message, final Engine engine) {
         try {
             RemoteMessageXmlValidator.validateRemoteMessage(message.getChannel(), message.getEvent(),
                     message.propertyKeys());
         } catch (final RemoteSecurityException e) {
             logger.warning("Rejected remote message that is not allowed for remote delivery");
-            return;
+            return true;
         }
         logger.fine("processing a remote message");
 
@@ -442,6 +473,6 @@ class MessageBusClient {
         message.setRemote();
 
         logger.fine("fire remote message");
-        MessageBus.getInstance(name).fireEvent(message);
+        return MessageBus.getInstance(name).fireRemoteEvent(message);
     }
 }

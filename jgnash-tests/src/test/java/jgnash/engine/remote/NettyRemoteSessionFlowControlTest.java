@@ -49,6 +49,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NettyRemoteSessionFlowControlTest {
@@ -71,9 +72,10 @@ class NettyRemoteSessionFlowControlTest {
             });
             assertTrue(blocked.await(5, TimeUnit.SECONDS));
 
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
-            assertFalse(result, "a write still queued at the deadline must not report success");
+            assertEquals(RemoteSession.FlowWriteResult.ABORTED, result,
+                    "a write still queued at the deadline must be aborted");
             assertEquals(0, fixture.blocker().writes.get(),
                     "the cancelled queued write must not reach the transport");
 
@@ -90,10 +92,11 @@ class NettyRemoteSessionFlowControlTest {
     void submittedWriteHeldPastDeadlineClosesTransportAndNeverReportsLateSuccess() throws Exception {
         try (ChannelFixture fixture = new ChannelFixture(true, false)) {
             final NettyRemoteSession session = fixture.session();
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
 
-            assertFalse(result, "a transport-closed unresolved acknowledgement must not report success");
+            assertEquals(RemoteSession.FlowWriteResult.ABORTED, result,
+                    "a transport-closed unresolved acknowledgement must be aborted");
             assertEquals(1, fixture.blocker().writes.get(),
                     "the write was submitted before the deadline");
             assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
@@ -110,10 +113,11 @@ class NettyRemoteSessionFlowControlTest {
     void submittedWriteUnresolvedAfterTransportCloseAbortsAndClosesConnection() throws Exception {
         try (ChannelFixture fixture = new ChannelFixture(true, true)) {
             final NettyRemoteSession session = fixture.session();
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
 
-            assertFalse(result, "an unresolved submitted write must abort and close the transport");
+            assertEquals(RemoteSession.FlowWriteResult.ABORTED, result,
+                    "an unresolved submitted write must abort and close the transport");
             assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
             assertFalse(fixture.blocker().heldPromise.get().isSuccess(),
                     "the held acknowledgement must not be reported as a successful write");
@@ -129,10 +133,11 @@ class NettyRemoteSessionFlowControlTest {
     void lateSuccessfulWriteForwardsBytesToPeerBeforeReportingCommitted() throws Exception {
         try (ChannelFixture fixture = new ChannelFixture(true, false, 400L)) {
             final NettyRemoteSession session = fixture.session();
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
 
-            assertTrue(result, "a write that succeeds during graceful close must report success");
+            assertEquals(RemoteSession.FlowWriteResult.COMMITTED, result,
+                    "a write that succeeds during graceful close must report success");
             assertTrue(fixture.awaitPeerReceived(5_000L),
                     "the graceful close path must deliver the held frame to the peer before closing");
             assertTrue(fixture.received().contains("BUS_SHUTDOWN_ACK"),
@@ -146,17 +151,20 @@ class NettyRemoteSessionFlowControlTest {
         try (ChannelFixture fixture = new ChannelFixture(true, true, 0L, true)) {
             final NettyRemoteSession session = fixture.session();
             final long start = System.nanoTime();
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 200L, () -> false);
             final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-            assertFalse(result, "an unsettled close must terminate as an aborted write");
+            assertEquals(RemoteSession.FlowWriteResult.ABORTED, result,
+                    "an unsettled close must terminate as an aborted write");
             assertTrue(elapsedMillis < 5_000L,
                     "forced close fallback must bound the terminal wait, took " + elapsedMillis + "ms");
             awaitCondition(() -> !session.isOpen(), 5_000L);
             assertFalse(session.isOpen(), "forced fallback must close the transport");
             assertFalse(fixture.blocker().heldPromise.get().isSuccess(),
                     "an unresolved held write must never be reported as successful");
+            assertTrue(fixture.awaitChannelInactive(5_000L),
+                    "normal terminal close must complete channelInactive teardown");
             awaitCondition(() -> session.pendingOutboundBytes() == 0L, 5_000L);
             assertEquals(0L, session.pendingOutboundBytes());
         }
@@ -167,10 +175,11 @@ class NettyRemoteSessionFlowControlTest {
     void lateSuccessfulWriteDuringGracefulCloseIsReportedAsCommitted() throws Exception {
         try (ChannelFixture fixture = new ChannelFixture(true, false, 700L)) {
             final NettyRemoteSession session = fixture.session();
-            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
                     RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
 
-            assertTrue(result, "a submitted write that succeeds during close must be reported as committed");
+            assertEquals(RemoteSession.FlowWriteResult.COMMITTED, result,
+                    "a submitted write that succeeds during close must be reported as committed");
             assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
             assertTrue(fixture.blocker().heldPromise.get().isSuccess());
             awaitCondition(() -> session.pendingOutboundBytes() == 0L, 5_000L);
@@ -182,7 +191,7 @@ class NettyRemoteSessionFlowControlTest {
     void interruptionSettlesSubmittedWriteAndPreservesInterrupt() throws Exception {
         try (ChannelFixture fixture = new ChannelFixture(true, false, 700L)) {
             final NettyRemoteSession session = fixture.session();
-            final AtomicReference<Boolean> result = new AtomicReference<>();
+            final AtomicReference<RemoteSession.FlowWriteResult> result = new AtomicReference<>();
             final AtomicReference<Boolean> interruptPreserved = new AtomicReference<>();
             final AtomicReference<Throwable> failure = new AtomicReference<>();
             final Thread caller = new Thread(() -> {
@@ -202,9 +211,49 @@ class NettyRemoteSessionFlowControlTest {
             caller.join(5_000L);
             assertTrue(!caller.isAlive(), "interrupted flow-controlled send must settle");
             assertTrue(failure.get() == null, "interrupted send must not escape with an exception");
-            assertTrue(Boolean.TRUE.equals(result.get()),
+            assertEquals(RemoteSession.FlowWriteResult.COMMITTED, result.get(),
                     "an in-flight write that succeeds must still report its terminal outcome");
             assertTrue(Boolean.TRUE.equals(interruptPreserved.get()), "interrupt status must be preserved");
+        }
+    }
+
+
+    @Test
+    void stalledEventLoopWithSubmittedWriteReportsIndeterminateWithoutReleasingReservation() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(true, true)) {
+            final NettyRemoteSession session = fixture.session();
+            final AtomicReference<RemoteSession.FlowWriteResult> result = new AtomicReference<>();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Thread caller = new Thread(() -> {
+                try {
+                    result.set(session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                            RemoteProtocol.payloadUtf8("OK"), 150L, () -> false));
+                } catch (final Throwable t) {
+                    failure.set(t);
+                }
+            }, "netty-flow-control-stalled-loop-test");
+            caller.start();
+            assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
+            final CountDownLatch stalled = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            fixture.context().executor().execute(() -> {
+                stalled.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(stalled.await(5, TimeUnit.SECONDS));
+            caller.join(6_000L);
+            assertFalse(caller.isAlive(), "send must return when the terminal close deadline expires");
+            assertNull(failure.get(), "indeterminate send must not throw");
+            assertEquals(RemoteSession.FlowWriteResult.INDETERMINATE, result.get(),
+                    "an unresolved write on a stalled active transport must be indeterminate");
+            assertTrue(session.isOpen(), "indeterminate write must not pretend the transport closed");
+            assertTrue(session.pendingOutboundBytes() > 0L,
+                    "indeterminate write must retain its outbound reservation until transport teardown");
+            release.countDown();
         }
     }
 
@@ -227,6 +276,7 @@ class NettyRemoteSessionFlowControlTest {
         private final NettyRemoteSession session;
         private final StringBuffer received = new StringBuffer();
         private final CountDownLatch receivedLatch = new CountDownLatch(1);
+        private final CountDownLatch channelInactive = new CountDownLatch(1);
 
         private ChannelFixture(final boolean holdWrites, final boolean ignoreHeldOnClose) throws Exception {
             this(holdWrites, ignoreHeldOnClose, 0L, false);
@@ -273,7 +323,13 @@ class NettyRemoteSessionFlowControlTest {
                         protected void initChannel(final SocketChannel ch) {
                             ch.pipeline().addLast("encoder", new StringEncoder(StandardCharsets.UTF_8));
                             ch.pipeline().addLast("blocker", blocker);
-                            ch.pipeline().addLast("session", new ChannelInboundHandlerAdapter());
+                            ch.pipeline().addLast("session", new ChannelInboundHandlerAdapter() {
+                                @Override
+                                public void channelInactive(final ChannelHandlerContext ctx) throws Exception {
+                                    channelInactive.countDown();
+                                    super.channelInactive(ctx);
+                                }
+                            });
                             contextRef.set(ch.pipeline().context("session"));
                         }
                     });
@@ -305,6 +361,10 @@ class NettyRemoteSessionFlowControlTest {
             synchronized (received) {
                 return received.toString();
             }
+        }
+
+        private boolean awaitChannelInactive(final long timeoutMillis) throws InterruptedException {
+            return channelInactive.await(timeoutMillis, TimeUnit.MILLISECONDS);
         }
 
         @Override

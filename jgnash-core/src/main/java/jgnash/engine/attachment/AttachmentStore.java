@@ -61,6 +61,11 @@ public class AttachmentStore {
     private static final Logger logger = Logger.getLogger(AttachmentStore.class.getName());
     private static final String TEMP_PREFIX = ".jgnash-upload-";
     private static final String TEMP_SUFFIX = ".tmp";
+    static final String STAGING_DIRECTORY_NAME = ".jgnash-staging";
+    private static final Set<String> WINDOWS_RESERVED_NAMES = Set.of(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Set<Path> ACTIVE_TEMP_PATHS = ConcurrentHashMap.newKeySet();
     private static final Object TARGET_RESERVATION_LOCK = new Object();
@@ -72,6 +77,7 @@ public class AttachmentStore {
     private final ThreadLocal<TargetReservation> pendingUploadReservation = new ThreadLocal<>();
 
     private volatile Path realRoot;
+    private volatile Path stagingDirectory;
     private boolean posix;
     private volatile boolean caseInsensitive;
 
@@ -109,9 +115,29 @@ public class AttachmentStore {
         if (Files.isSymbolicLink(real) || !Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Attachment root is not a real directory");
         }
+        final Path staging = real.resolve(STAGING_DIRECTORY_NAME);
+        if (Files.isSymbolicLink(staging)) {
+            throw new IOException("Attachment staging directory must not be a symbolic link");
+        }
+        if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) {
+            final BasicFileAttributes attributes =
+                    Files.readAttributes(staging, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isSymbolicLink() || !attributes.isDirectory()) {
+                throw new IOException("Attachment staging path must be a real directory");
+            }
+        } else {
+            Files.createDirectory(staging, directoryAttributes(real));
+        }
+        final Path realStaging = staging.toRealPath();
+        if (Files.isSymbolicLink(realStaging) || !Files.isDirectory(realStaging, LinkOption.NOFOLLOW_LINKS)
+                || realStaging.getParent() == null || !realStaging.getParent().equals(real)) {
+            throw new IOException("Attachment staging directory is not a real directory inside the root");
+        }
         this.posix = Files.getFileStore(real).supportsFileAttributeView(PosixFileAttributeView.class);
-        this.caseInsensitive = isCaseInsensitiveFileSystem(real);
+        this.caseInsensitive = isCaseInsensitiveFileSystem(realStaging);
+        setOwnerOnlyDirectory(realStaging);
         setOwnerOnlyDirectory(real);
+        this.stagingDirectory = realStaging;
         realRoot = real;
         return realRoot;
     }
@@ -151,11 +177,13 @@ public class AttachmentStore {
     }
 
     private String targetIdentity(final Path target) {
-        String normalized = Normalizer.normalize(target.toAbsolutePath().normalize().toString(), Normalizer.Form.NFC);
-        if (caseInsensitive) {
-            normalized = normalized.toLowerCase(Locale.ROOT);
-        }
-        return normalized;
+        final String normalized = Normalizer.normalize(
+                target.toAbsolutePath().normalize().toString(), Normalizer.Form.NFC);
+        return normalized.toLowerCase(Locale.ROOT);
+    }
+
+    Path stagingDirectory() {
+        return stagingDirectory;
     }
 
     private static TargetReservation tryReserveTarget(final String identity) {
@@ -247,18 +275,32 @@ public class AttachmentStore {
         if (name.length() > 255 || name.getBytes(StandardCharsets.UTF_8).length > Math.min(maxBytes, 4096)) {
             throw new IOException("Attachment file name exceeds the configured maximum");
         }
-        if (".".equals(name) || "..".equals(name) || name.startsWith(TEMP_PREFIX)) {
+        if (".".equals(name) || "..".equals(name)) {
             throw new IOException("Attachment file name is not allowed");
         }
         if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0
                 || name.indexOf('\0') >= 0) {
             throw new IOException("Attachment file name contains forbidden path characters");
         }
+        if (name.charAt(0) == '.' || name.charAt(0) == ' ' || name.charAt(0) == '~'
+                || name.charAt(name.length() - 1) == '.' || name.charAt(name.length() - 1) == ' ') {
+            throw new IOException("Attachment file name has forbidden leading or trailing characters");
+        }
         for (int i = 0; i < name.length(); i++) {
             final char c = name.charAt(i);
             if (c < 0x20 || c == 0x7f) {
                 throw new IOException("Attachment file name contains control characters");
             }
+            final boolean allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ' ';
+            if (!allowed) {
+                throw new IOException("Attachment file name uses unsupported characters");
+            }
+        }
+        final int dot = name.indexOf('.');
+        final String base = (dot > 0 ? name.substring(0, dot) : name).replaceAll("[ .]+$", "").toUpperCase(Locale.ROOT);
+        if (WINDOWS_RESERVED_NAMES.contains(base)) {
+            throw new IOException("Attachment file name is reserved");
         }
         try {
             final Path path = Path.of(name);
@@ -308,7 +350,7 @@ public class AttachmentStore {
         try {
             rejectUnsafeExistingTarget(target);
             pendingUploadReservation.set(reservation);
-            tempPath = createTempFile(root);
+            tempPath = createTempFile();
             channel = openTempChannel(tempPath);
             handle = createUploadHandle(name, tempPath, channel, declaredSize);
             pendingUploadReservation.remove();
@@ -350,7 +392,11 @@ public class AttachmentStore {
         return new UploadHandle(this, name, tempPath, channel, declaredSize);
     }
 
-    private Path createTempFile(final Path root) throws IOException {
+    private Path createTempFile() throws IOException {
+        final Path staging = stagingDirectory;
+        if (staging == null) {
+            throw new IOException("Attachment staging directory is not initialized");
+        }
         for (int attempt = 0; attempt < 10; attempt++) {
             final byte[] random = new byte[16];
             RANDOM.nextBytes(random);
@@ -359,7 +405,7 @@ public class AttachmentStore {
                 token.append(Character.forDigit((value >> 4) & 0xf, 16));
                 token.append(Character.forDigit(value & 0xf, 16));
             }
-            final Path candidate = root.resolve(TEMP_PREFIX + token + TEMP_SUFFIX);
+            final Path candidate = staging.resolve(TEMP_PREFIX + token + TEMP_SUFFIX);
             final Path normalized = candidate.toAbsolutePath().normalize();
             if (!ACTIVE_TEMP_PATHS.add(normalized)) {
                 continue;
@@ -475,7 +521,11 @@ public class AttachmentStore {
 
     public void cleanupTemporaryFiles() {
         try {
-            final Path root = ensureRoot();
+            ensureRoot();
+            final Path staging = stagingDirectory;
+            if (staging == null) {
+                return;
+            }
             final Set<Path> protectedTemps = new HashSet<>();
             for (final UploadHandle handle : activeUploads.values()) {
                 final Path tempPath = handle.tempPath();
@@ -483,7 +533,7 @@ public class AttachmentStore {
                     protectedTemps.add(tempPath.toAbsolutePath().normalize());
                 }
             }
-            try (final DirectoryStream<Path> stream = Files.newDirectoryStream(root, TEMP_PREFIX + "*" + TEMP_SUFFIX)) {
+            try (final DirectoryStream<Path> stream = Files.newDirectoryStream(staging, TEMP_PREFIX + "*" + TEMP_SUFFIX)) {
                 for (final Path path : stream) {
                     final Path normalized = path.toAbsolutePath().normalize();
                     if (protectedTemps.contains(normalized) || ACTIVE_TEMP_PATHS.contains(normalized)) {

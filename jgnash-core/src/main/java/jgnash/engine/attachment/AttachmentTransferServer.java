@@ -80,6 +80,8 @@ public final class AttachmentTransferServer {
     private static final long DEFAULT_SESSION_DRAIN_TIMEOUT_MILLIS = 30_000L;
     private static final Object ROOT_RUNTIME_LOCK = new Object();
     private static final Map<String, RootRuntime> ROOT_RUNTIMES = new HashMap<>();
+    private static final ExecutorService OVERFLOW_CLEANUP = Executors.newCachedThreadPool(
+            new DefaultDaemonThreadFactory("jGnash Attachment Cleanup Overflow"));
 
     private final int port;
     private final AttachmentStore store;
@@ -108,6 +110,7 @@ public final class AttachmentTransferServer {
     private volatile RootRuntime runtime;
 
     private static final class RootRuntime {
+        private final String rootKey;
         private final int workerCapacity;
         private final int transferCapacity;
         private final int cleanupCapacity;
@@ -116,13 +119,33 @@ public final class AttachmentTransferServer {
         private final Semaphore cleanupSlots;
         private int activeServers;
 
-        private RootRuntime(final int workerCapacity, final int transferCapacity, final int cleanupCapacity) {
+        private RootRuntime(final String rootKey, final int workerCapacity, final int transferCapacity,
+                            final int cleanupCapacity) {
+            this.rootKey = rootKey;
             this.workerCapacity = workerCapacity;
             this.transferCapacity = transferCapacity;
             this.cleanupCapacity = cleanupCapacity;
-            this.workerPermits = new Semaphore(workerCapacity);
-            this.transferPermits = new Semaphore(transferCapacity);
-            this.cleanupSlots = new Semaphore(cleanupCapacity);
+            this.workerPermits = new AccountedSemaphore(workerCapacity);
+            this.transferPermits = new AccountedSemaphore(transferCapacity);
+            this.cleanupSlots = new AccountedSemaphore(cleanupCapacity);
+        }
+
+        private final class AccountedSemaphore extends Semaphore {
+            private AccountedSemaphore(final int permits) {
+                super(permits);
+            }
+
+            @Override
+            public void release() {
+                super.release();
+                evictIfIdle(RootRuntime.this);
+            }
+
+            @Override
+            public void release(final int permits) {
+                super.release(permits);
+                evictIfIdle(RootRuntime.this);
+            }
         }
 
         private boolean sameCapacity(final int workers, final int transfers, final int cleanups) {
@@ -136,19 +159,27 @@ public final class AttachmentTransferServer {
         }
     }
 
+    private static void evictIfIdle(final RootRuntime candidate) {
+        synchronized (ROOT_RUNTIME_LOCK) {
+            if (candidate.activeServers == 0 && candidate.isIdle()) {
+                ROOT_RUNTIMES.remove(candidate.rootKey, candidate);
+            }
+        }
+    }
+
     private RootRuntime acquireRootRuntime(final String rootKey, final int workerCapacity,
                                            final int transferCapacity, final int cleanupCapacity) {
         synchronized (ROOT_RUNTIME_LOCK) {
             RootRuntime existing = ROOT_RUNTIMES.get(rootKey);
             if (existing == null) {
-                existing = new RootRuntime(workerCapacity, transferCapacity, cleanupCapacity);
+                existing = new RootRuntime(rootKey, workerCapacity, transferCapacity, cleanupCapacity);
                 ROOT_RUNTIMES.put(rootKey, existing);
             } else if (!existing.sameCapacity(workerCapacity, transferCapacity, cleanupCapacity)) {
                 if (!existing.isIdle()) {
                     logger.severe("Attachment server capacity mismatch while prior work for this root is still live");
                     return null;
                 }
-                existing = new RootRuntime(workerCapacity, transferCapacity, cleanupCapacity);
+                existing = new RootRuntime(rootKey, workerCapacity, transferCapacity, cleanupCapacity);
                 ROOT_RUNTIMES.put(rootKey, existing);
             }
             existing.activeServers++;
@@ -156,14 +187,14 @@ public final class AttachmentTransferServer {
         }
     }
 
-    private void releaseRootRuntime(final RootRuntime released, final String rootKey) {
+    private void releaseRootRuntime(final RootRuntime released) {
         if (released == null) {
             return;
         }
         synchronized (ROOT_RUNTIME_LOCK) {
             released.activeServers = Math.max(0, released.activeServers - 1);
             if (released.activeServers == 0 && released.isIdle()) {
-                ROOT_RUNTIMES.remove(rootKey, released);
+                ROOT_RUNTIMES.remove(released.rootKey, released);
             }
         }
     }
@@ -331,13 +362,7 @@ public final class AttachmentTransferServer {
         final RootRuntime releasedRuntime = runtime;
         runtime = null;
         if (releasedRuntime != null) {
-            String rootKey = null;
-            try {
-                rootKey = store.rootIdentity();
-            } catch (final RuntimeException e) {
-                logger.log(Level.FINE, "Unable to compute attachment root identity for runtime release", e);
-            }
-            releaseRootRuntime(releasedRuntime, rootKey);
+            releaseRootRuntime(releasedRuntime);
         }
         if (drained) {
             logger.info("Secure attachment server stopped");
@@ -403,30 +428,22 @@ public final class AttachmentTransferServer {
             current = cleanupExecutor;
             cleanupExecutor = null;
         }
-        if (current instanceof ThreadPoolExecutor pool) {
-            pool.shutdown();
+        if (current != null) {
+            current.shutdown();
+        }
+        drainDeferredCleanups();
+        if (current != null) {
             try {
-                if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
-                    final List<Runnable> abandoned = pool.shutdownNow();
-                    for (final Runnable task : abandoned) {
-                        runCleanupTask(task);
-                    }
-                    if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
-                        logger.warning("Attachment cleanup executor did not terminate cleanly");
-                    }
+                if (!current.awaitTermination(sessionDrainTimeoutMillis, TimeUnit.MILLISECONDS)) {
+                    logger.warning("Attachment cleanup executor did not finish before shutdown deadline; "
+                            + "abandoned cleanup continues asynchronously");
                 }
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
-                for (final Runnable task : pool.shutdownNow()) {
-                    runCleanupTask(task);
-                }
-            }
-        } else if (current != null) {
-            for (final Runnable task : current.shutdownNow()) {
-                runCleanupTask(task);
+                logger.warning("Attachment cleanup executor drain interrupted; "
+                        + "abandoned cleanup continues asynchronously");
             }
         }
-        drainDeferredCleanups();
     }
 
     private final class TrackedSessionExecutor extends ThreadPoolExecutor {
@@ -457,7 +474,25 @@ public final class AttachmentTransferServer {
     private void drainDeferredCleanups() {
         Runnable task;
         while ((task = deferredCleanups.poll()) != null) {
-            runCleanupTask(task);
+            submitOverflowCleanup(task);
+        }
+    }
+
+    private void submitOverflowCleanup(final Runnable task) {
+        try {
+            OVERFLOW_CLEANUP.execute(task);
+        } catch (final RuntimeException e) {
+            try {
+                Thread.ofVirtual().name("jGnash Attachment Cleanup Overflow").start(() -> {
+                    try {
+                        task.run();
+                    } catch (final RuntimeException ex) {
+                        logger.log(Level.WARNING, "Attachment cleanup task failed", ex);
+                    }
+                });
+            } catch (final RuntimeException fallback) {
+                logger.log(Level.WARNING, "Unable to schedule overflow attachment cleanup task", fallback);
+            }
         }
     }
 
@@ -470,30 +505,26 @@ public final class AttachmentTransferServer {
                 pendingCleanups.decrementAndGet();
             }
         };
-        boolean runInline = false;
-        boolean queued = false;
+        final ExecutorService executor;
         synchronized (cleanupShutdownLock) {
-            final ExecutorService executor = cleanupExecutor;
-            if (executor == null) {
-                runInline = true;
-            } else {
-                try {
-                    executor.execute(wrapped);
-                    queued = true;
-                } catch (final RejectedExecutionException e) {
-                    if (executor.isShutdown()) {
-                        runInline = true;
-                    } else {
-                        deferredCleanups.add(wrapped);
-                        logger.warning("Attachment cleanup queue is full; deferred cleanup retained for shutdown drain");
-                    }
-                }
+            executor = cleanupExecutor;
+        }
+        if (executor == null || executor.isShutdown()) {
+            submitOverflowCleanup(wrapped);
+            return true;
+        }
+        try {
+            executor.execute(wrapped);
+            return true;
+        } catch (final RejectedExecutionException e) {
+            if (executor.isShutdown()) {
+                submitOverflowCleanup(wrapped);
+                return true;
             }
+            deferredCleanups.add(wrapped);
+            logger.warning("Attachment cleanup queue is full; deferred cleanup retained for shutdown drain");
+            return false;
         }
-        if (runInline) {
-            runCleanupTask(wrapped);
-        }
-        return queued || runInline;
     }
 
     private final class AttachmentServerDelegate implements RemoteServerDelegate {
@@ -835,9 +866,16 @@ public final class AttachmentTransferServer {
         private boolean sendDownloadFrame(final RemoteSession session, final String opcode, final String text,
                                           final ActiveDownload active)
                 throws RemoteSecurityException, InterruptedException {
-            return session.sendFlowControlled(opcode, RemoteProtocol.payloadUtf8(text),
-                    limits.attachmentTransferTimeoutMillis(),
+            final RemoteSession.FlowWriteResult result = session.sendFlowControlled(opcode,
+                    RemoteProtocol.payloadUtf8(text), limits.attachmentTransferTimeoutMillis(),
                     () -> active.timedOut.get() || closed.get() || !session.isOpen());
+            if (result == RemoteSession.FlowWriteResult.INDETERMINATE) {
+                if (session.isOpen()) {
+                    session.close();
+                }
+                return false;
+            }
+            return result == RemoteSession.FlowWriteResult.COMMITTED;
         }
 
         private void handleDelete(final RemoteSession session, final String text) throws RemoteSecurityException {

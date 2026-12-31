@@ -210,6 +210,12 @@ public class JpaNetworkServer {
             jdbcGateway.start();
 
             distributedLockServer = new DistributedLockServer(port + LOCK_SERVER_INCREMENT, security, limiter);
+            distributedLockServer.setIdentityFence(fingerprint -> {
+                final RemoteJdbcGateway gateway = jdbcGateway;
+                if (gateway != null && !gateway.fenceIdentity(fingerprint, 5_000L)) {
+                    logger.warning("Timed out fencing JDBC relay connections for a closed lock session identity");
+                }
+            });
             if (!distributedLockServer.startServer()) {
                 throw new EngineException("Failed to start the secure lock server");
             }

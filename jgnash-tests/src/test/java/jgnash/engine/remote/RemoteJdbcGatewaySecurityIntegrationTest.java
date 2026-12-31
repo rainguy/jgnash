@@ -736,6 +736,176 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     }
 
     @Test
+    void stoppedGatewayFailsPendingFenceWithoutConfirmationOrPolling() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final AtomicBoolean backendTerminated = new AtomicBoolean(false);
+            final AtomicInteger barrierCalls = new AtomicInteger();
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort > 0) {
+                            barrierCalls.incrementAndGet();
+                        }
+                        return backendTerminated.get();
+                    });
+            gateway.start();
+            try {
+                final CountDownLatch confirmed = new CountDownLatch(1);
+                final CountDownLatch failed = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L,
+                            confirmed::countDown, error -> {
+                                failure.set(error);
+                                failed.countDown();
+                            });
+                    await().atMost(5, TimeUnit.SECONDS).until(() -> barrierCalls.get() > 0);
+                    gateway.stop();
+                    assertTrue(failed.await(5, TimeUnit.SECONDS),
+                            "gateway shutdown must fail an unconfirmed identity fence");
+                    assertTrue(failure.get() instanceof IllegalStateException,
+                            "shutdown fence failure must report a terminal error: " + failure.get());
+                    assertFalse(confirmed.await(200, TimeUnit.MILLISECONDS),
+                            "shutdown must never confirm an unresolved identity fence");
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                    Thread.sleep(150L);
+                    final int settledCalls = barrierCalls.get();
+                    Thread.sleep(200L);
+                    assertEquals(settledCalls, barrierCalls.get(),
+                            "shutdown must end barrier polling without spinning");
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
+    void terminalBarrierFailureEndsFenceWithoutConfirmationAndRetainsMarker() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final AtomicInteger barrierCalls = new AtomicInteger();
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort > 0) {
+                            barrierCalls.incrementAndGet();
+                        }
+                        throw new IOException("simulated backend barrier failure");
+                    });
+            gateway.start();
+            try {
+                final CountDownLatch confirmed = new CountDownLatch(1);
+                final CountDownLatch failed = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L,
+                            confirmed::countDown, error -> {
+                                failure.set(error);
+                                failed.countDown();
+                            });
+                    assertTrue(failed.await(5, TimeUnit.SECONDS),
+                            "a terminal barrier failure must fail the fence promptly");
+                    assertTrue(failure.get() instanceof IOException,
+                            "barrier failure must be reported: " + failure.get());
+                    assertFalse(confirmed.await(200, TimeUnit.MILLISECONDS),
+                            "a terminal barrier failure must never confirm the fence");
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                    Thread.sleep(100L);
+                    final int settledCalls = barrierCalls.get();
+                    Thread.sleep(150L);
+                    assertEquals(settledCalls, barrierCalls.get(),
+                            "a terminal barrier failure must stop the fence worker without retrying");
+                }
+                try (RemoteSecurityTestSupport.RawTlsClient fenced = connectRawGatewayClient(gatewayPort)) {
+                    await().atMost(5, TimeUnit.SECONDS).until(fenced::isClosedByPeer);
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
+    void fenceCallbackAndRelayTerminationCapacityAreBounded() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final AtomicBoolean backendTerminated = new AtomicBoolean(false);
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> backendTerminated.get());
+            gateway.start();
+            try {
+                final Method reserve = RemoteJdbcGateway.class.getDeclaredMethod("reservePendingTermination");
+                reserve.setAccessible(true);
+                final Method release = RemoteJdbcGateway.class.getDeclaredMethod("releasePendingTermination");
+                release.setAccessible(true);
+                int reserved = 0;
+                try {
+                    while ((boolean) reserve.invoke(gateway)) {
+                        reserved++;
+                    }
+                    assertEquals(64, reserved,
+                            "outstanding relay teardown must be bounded independently of live sockets");
+                    try (RemoteSecurityTestSupport.RawTlsClient rejected =
+                                 connectRawGatewayClient(gatewayPort)) {
+                        await().atMost(5, TimeUnit.SECONDS).until(rejected::isClosedByPeer);
+                    }
+                } finally {
+                    for (int i = 0; i < reserved; i++) {
+                        release.invoke(gateway);
+                    }
+                }
+
+                final CountDownLatch confirmed = new CountDownLatch(1);
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    final AtomicInteger overflowCallbacks = new AtomicInteger();
+                    final AtomicReference<Throwable> overflowError = new AtomicReference<>();
+                    for (int i = 0; i < 70; i++) {
+                        gateway.fenceIdentity(support.fullClient.fingerprint(), 60_000L, null, error -> {
+                            if (error.getMessage() != null
+                                    && error.getMessage().contains("Too many pending JDBC identity fence callbacks")) {
+                                overflowError.set(error);
+                                overflowCallbacks.incrementAndGet();
+                            }
+                        });
+                    }
+                    assertEquals(6, overflowCallbacks.get(),
+                            "retained fence callbacks must be bounded and reject excess callbacks");
+                    assertNotNull(overflowError.get());
+                    assertFalse(confirmed.await(100, TimeUnit.MILLISECONDS));
+                    gateway.stop();
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
+    }
+
+    @Test
     void failedLaterServiceBindRollsBackEarlierListenersAndAllowsRestart() throws Exception {
         final char[] password = "Bind-Failure-Password-123".toCharArray();
         final String databaseFile = createH2Database("gateway-bind-failure", password);

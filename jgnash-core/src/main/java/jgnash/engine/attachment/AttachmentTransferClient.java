@@ -259,6 +259,11 @@ final class AttachmentTransferClient {
         final String requestId = nextRequestId();
         final DownloadState state = new DownloadState(requestId, name, future);
         downloads.put(requestId, state);
+        future.whenComplete((ignored, error) -> {
+            if (future.isCancelled()) {
+                failDownload(state, new IOException("Attachment download cancelled"));
+            }
+        });
         state.deadline = scheduler.schedule(() -> failDownload(state, new IOException("Attachment download timeout")),
                 limits.attachmentTransferTimeoutMillis(), TimeUnit.MILLISECONDS);
         try {
@@ -397,7 +402,7 @@ final class AttachmentTransferClient {
                 state.channel = FileChannel.open(temp, options, attributes.toArray(new FileAttribute<?>[0]));
                 state.tempPath = temp;
             } catch (final IOException | RuntimeException e) {
-                failDownloadLocked(state, new IOException("Unable to create attachment download temp file", e));
+                failDownload(state, new IOException("Unable to create attachment download temp file", e));
             }
         }
     }
@@ -424,7 +429,7 @@ final class AttachmentTransferClient {
             }
             if (state.channel == null || state.expectedSize < 0
                     || state.received + chunk.length > state.expectedSize) {
-                failDownloadLocked(state, new IOException("Attachment download exceeds declared size"));
+                failDownload(state, new IOException("Attachment download exceeds declared size"));
                 return;
             }
             try {
@@ -437,7 +442,7 @@ final class AttachmentTransferClient {
                 }
                 state.received += chunk.length;
             } catch (final IOException e) {
-                failDownloadLocked(state, new IOException("Unable to write attachment download chunk", e));
+                failDownload(state, new IOException("Unable to write attachment download chunk", e));
             }
         }
     }
@@ -454,7 +459,7 @@ final class AttachmentTransferClient {
             }
             if (state.channel == null || state.expectedSize < 0 || state.received != state.expectedSize
                     || state.tempPath == null) {
-                failDownloadLocked(state, new IOException("Attachment download size mismatch"));
+                failDownload(state, new IOException("Attachment download size mismatch"));
                 return;
             }
             try {
@@ -494,23 +499,23 @@ final class AttachmentTransferClient {
                 if (state.lifecycle.compareAndSet(DOWNLOAD_COMMITTED, DOWNLOAD_CANCELLED)) {
                     finishCancelled(state, e);
                 } else {
-                    failDownloadLocked(state, e);
+                    failDownload(state, e);
                 }
             }
         }
     }
 
     private void failDownload(final DownloadState state, final IOException error) {
-        synchronized (state) {
-            failDownloadLocked(state, error);
-        }
-    }
-
-    private void failDownloadLocked(final DownloadState state, final IOException error) {
         if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_CANCELLED)) {
             return;
         }
-        finishCancelled(state, error);
+        downloads.remove(state.requestId, state);
+        final ScheduledFuture<?> deadline = state.deadline;
+        if (deadline != null) {
+            deadline.cancel(false);
+        }
+        state.future.completeExceptionally(error);
+        scheduleDownloadRelease(state);
     }
 
     private void finishCancelled(final DownloadState state, final IOException error) {
@@ -555,16 +560,7 @@ final class AttachmentTransferClient {
             // Cancellation is an atomic CAS independent of the state monitor so a blocked disk
             // operation cannot delay failure reporting. A download that already crossed the
             // commit boundary keeps its monitor protected move and reports its actual outcome.
-            if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_CANCELLED)) {
-                continue;
-            }
-            downloads.remove(state.requestId, state);
-            final ScheduledFuture<?> deadline = state.deadline;
-            if (deadline != null) {
-                deadline.cancel(false);
-            }
-            state.future.completeExceptionally(error);
-            scheduleDownloadRelease(state);
+            failDownload(state, error);
         }
     }
 

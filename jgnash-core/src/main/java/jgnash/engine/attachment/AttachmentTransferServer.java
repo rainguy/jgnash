@@ -119,6 +119,9 @@ public final class AttachmentTransferServer {
         private final Semaphore transferPermits;
         private final Semaphore cleanupSlots;
         private int activeServers;
+        private boolean sweepRunning;
+        private boolean sweepRequested;
+        private int sweepHolds;
 
         private RootRuntime(final String rootKey, final int workerCapacity, final int transferCapacity,
                             final int cleanupCapacity) {
@@ -154,7 +157,8 @@ public final class AttachmentTransferServer {
         }
 
         private boolean isIdle() {
-            return activeServers == 0 && workerPermits.availablePermits() == workerCapacity
+            return activeServers == 0 && !sweepRunning && sweepHolds == 0
+                    && workerPermits.availablePermits() == workerCapacity
                     && transferPermits.availablePermits() == transferCapacity
                     && cleanupSlots.availablePermits() == cleanupCapacity;
         }
@@ -285,7 +289,6 @@ public final class AttachmentTransferServer {
         final String rootKey;
         try {
             store.ensureRoot();
-            store.cleanupTemporaryFiles();
             rootKey = store.rootIdentity();
         } catch (final IOException e) {
             logger.log(Level.SEVERE, "Unable to prepare the attachment store", e);
@@ -303,6 +306,23 @@ public final class AttachmentTransferServer {
         transferPermits = acquired.transferPermits;
         cleanupSlots = acquired.cleanupSlots;
         workerPermits = acquired.workerPermits;
+
+        // Acquire the per-root runtime before sweeping. If a prior stop's asynchronous sweep is
+        // still running for this root, skip the duplicate startup sweep instead of overlapping
+        // it or blocking startup on the same filesystem.
+        final boolean runStartupSweep;
+        synchronized (ROOT_RUNTIME_LOCK) {
+            if (acquired.sweepRunning) {
+                runStartupSweep = false;
+            } else {
+                acquired.sweepRunning = true;
+                acquired.sweepRequested = false;
+                runStartupSweep = true;
+            }
+        }
+        if (runStartupSweep) {
+            runSweepLoop(acquired, store);
+        }
 
         scheduler = Executors.newSingleThreadScheduledExecutor(
                 new DefaultDaemonThreadFactory("jGnash Attachment Scheduler"));
@@ -389,21 +409,46 @@ public final class AttachmentTransferServer {
     }
 
     private void scheduleStagingSweep(final RootRuntime retainedRuntime, final boolean drained) {
+        if (retainedRuntime == null) {
+            logStopped(drained);
+            return;
+        }
+        final boolean startRunner;
+        synchronized (ROOT_RUNTIME_LOCK) {
+            retainedRuntime.sweepHolds++;
+            if (retainedRuntime.sweepRunning) {
+                retainedRuntime.sweepRequested = true;
+                startRunner = false;
+            } else {
+                retainedRuntime.sweepRunning = true;
+                retainedRuntime.sweepRequested = false;
+                startRunner = true;
+            }
+        }
+        if (!startRunner) {
+            logStopped(drained);
+            return;
+        }
         final Runnable sweep = () -> {
             try {
-                store.cleanupTemporaryFiles();
-            } catch (final RuntimeException e) {
-                logger.log(Level.WARNING, "Attachment staging sweep failed during shutdown", e);
+                runSweepLoop(retainedRuntime, store);
             } finally {
-                releaseRootRuntime(retainedRuntime);
-                if (drained) {
-                    logger.info("Secure attachment server stopped");
-                } else {
-                    logger.warning("Secure attachment server stopped with unresolved session finalizers; "
-                            + "their staging files remain protected");
-                }
+                logStopped(drained);
             }
         };
+        executeAsyncSweep(sweep);
+    }
+
+    private void logStopped(final boolean drained) {
+        if (drained) {
+            logger.info("Secure attachment server stopped");
+        } else {
+            logger.warning("Secure attachment server stopped with unresolved session finalizers; "
+                    + "their staging files remain protected");
+        }
+    }
+
+    private static void executeAsyncSweep(final Runnable sweep) {
         try {
             OVERFLOW_CLEANUP.execute(sweep);
         } catch (final RuntimeException e) {
@@ -412,6 +457,37 @@ public final class AttachmentTransferServer {
             } catch (final RuntimeException fallback) {
                 logger.log(Level.WARNING, "Unable to schedule attachment staging sweep", fallback);
                 sweep.run();
+            }
+        }
+    }
+
+    private static void runSweepLoop(final RootRuntime target, final AttachmentStore sweepStore) {
+        while (true) {
+            try {
+                sweepStore.cleanupTemporaryFiles();
+            } catch (final RuntimeException e) {
+                logger.log(Level.WARNING, "Attachment staging sweep failed", e);
+            }
+            final boolean repeat;
+            final int holdsToRelease;
+            synchronized (ROOT_RUNTIME_LOCK) {
+                if (target.sweepRequested) {
+                    target.sweepRequested = false;
+                    repeat = true;
+                    holdsToRelease = 0;
+                } else {
+                    target.sweepRunning = false;
+                    repeat = false;
+                    holdsToRelease = target.sweepHolds;
+                    target.sweepHolds = 0;
+                    target.activeServers = Math.max(0, target.activeServers - holdsToRelease);
+                    if (target.activeServers == 0 && target.isIdle()) {
+                        ROOT_RUNTIMES.remove(target.rootKey, target);
+                    }
+                }
+            }
+            if (!repeat) {
+                return;
             }
         }
     }

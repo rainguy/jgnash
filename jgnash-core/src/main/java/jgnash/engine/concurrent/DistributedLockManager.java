@@ -71,9 +71,12 @@ public class DistributedLockManager implements LockManager {
     private final RemoteSecurityContext security;
     private final RemoteLimits limits;
     private final Object connectLock = new Object();
+    private final Object connectMutex = new Object();
     private final Object holdLock = new Object();
     private final Map<String, Deque<ConnectionGeneration>> holdGenerations = new HashMap<>();
     private volatile ConnectionGeneration connection;
+    private ConnectionGeneration pendingConnect;
+    private long lifecycleEpoch;
     private volatile Runnable invalidationFence;
 
     public DistributedLockManager(final String host, final int port, final RemoteSecurityContext security) {
@@ -162,6 +165,9 @@ public class DistributedLockManager implements LockManager {
             if (wasCurrent) {
                 connection = null;
             }
+            if (pendingConnect == generation) {
+                pendingConnect = null;
+            }
             generation.retired = true;
         }
         failPending(generation, new RemoteSecurityException("Remote lock connection closed"));
@@ -183,64 +189,102 @@ public class DistributedLockManager implements LockManager {
             logger.severe("Distributed lock manager requires a client security context");
             return false;
         }
-        ConnectionGeneration stale = null;
-        synchronized (connectLock) {
-            final ConnectionGeneration current = connection;
-            if (current != null && !current.retired && current.connection.isConnected()) {
-                return true;
-            }
-            if (current != null) {
-                connection = null;
-                stale = current;
-            }
-        }
-        if (stale != null) {
-            retireGeneration(stale, "Remote lock connection replaced");
-        }
-
-        final LockClientDelegate delegate = new LockClientDelegate();
-        final RemoteClientConnection newConnection = new RemoteClientConnection(security, host, port,
-                RemoteChannel.LOCK, delegate);
-        final ConnectionGeneration generation = new ConnectionGeneration(newConnection);
-        delegate.generation = generation;
-        if (!newConnection.connect()) {
-            newConnection.close();
-            return false;
-        }
-
-        ConnectionGeneration previous = null;
-        boolean keepNew = true;
-        synchronized (connectLock) {
-            final ConnectionGeneration current = connection;
-            if (current != null && !current.retired && current.connection.isConnected()) {
-                keepNew = false;
-            } else if (generation.retired || !generation.connection.isConnected()) {
-                // The new generation was retired or closed while the secure handshake was in
-                // progress (for example a concurrent close raced publication). Never install a
-                // dead generation.
-                keepNew = false;
-            } else {
-                previous = current;
-                connection = generation;
-            }
-        }
-        if (!keepNew) {
-            generation.retired = true;
-            failPending(generation, new RemoteSecurityException("Remote lock connection superseded"));
-            reapGeneration(generation, true);
+        synchronized (connectMutex) {
+            ConnectionGeneration stale = null;
+            final long attemptEpoch;
             synchronized (connectLock) {
                 final ConnectionGeneration current = connection;
                 if (current != null && !current.retired && current.connection.isConnected()) {
                     return true;
                 }
+                if (current != null) {
+                    connection = null;
+                    stale = current;
+                }
+                attemptEpoch = lifecycleEpoch;
             }
-            return false;
+            if (stale != null) {
+                retireGeneration(stale, "Remote lock connection replaced");
+            }
+
+            final LockClientDelegate delegate = new LockClientDelegate();
+            final RemoteClientConnection newConnection = new RemoteClientConnection(security, host, port,
+                    RemoteChannel.LOCK, delegate);
+            final ConnectionGeneration generation = new ConnectionGeneration(newConnection);
+            delegate.generation = generation;
+            final boolean registered;
+            synchronized (connectLock) {
+                registered = lifecycleEpoch == attemptEpoch;
+                if (registered) {
+                    pendingConnect = generation;
+                }
+            }
+            if (!registered) {
+                generation.retired = true;
+                failPending(generation, new RemoteSecurityException("Remote lock connection closed during connect"));
+                reapGeneration(generation, true);
+                return false;
+            }
+            try {
+                if (!newConnection.connect()) {
+                    newConnection.close();
+                    synchronized (connectLock) {
+                        if (pendingConnect == generation) {
+                            pendingConnect = null;
+                        }
+                        generation.retired = true;
+                    }
+                    return false;
+                }
+
+                ConnectionGeneration previous = null;
+                boolean keepNew = true;
+                synchronized (connectLock) {
+                    if (pendingConnect == generation) {
+                        pendingConnect = null;
+                    }
+                    final ConnectionGeneration current = connection;
+                    if (lifecycleEpoch != attemptEpoch) {
+                        // disconnectFromServer() ran while the handshake was in progress.
+                        keepNew = false;
+                    } else if (current != null && !current.retired && current.connection.isConnected()) {
+                        keepNew = false;
+                    } else if (generation.retired || !generation.connection.isConnected()) {
+                        // The new generation was retired or closed while the secure handshake was
+                        // in progress (for example a concurrent close raced publication). Never
+                        // install a dead generation.
+                        keepNew = false;
+                    } else {
+                        previous = current;
+                        connection = generation;
+                    }
+                }
+                if (!keepNew) {
+                    generation.retired = true;
+                    failPending(generation, new RemoteSecurityException("Remote lock connection superseded"));
+                    reapGeneration(generation, true);
+                    synchronized (connectLock) {
+                        final ConnectionGeneration current = connection;
+                        if (lifecycleEpoch == attemptEpoch && current != null && !current.retired
+                                && current.connection.isConnected()) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if (previous != null) {
+                    retireGeneration(previous, "Remote lock connection replaced");
+                }
+                logger.info("Secure connection made with Distributed Lock Server");
+                return true;
+            } finally {
+                synchronized (connectLock) {
+                    if (pendingConnect == generation) {
+                        pendingConnect = null;
+                    }
+                }
+            }
         }
-        if (previous != null) {
-            retireGeneration(previous, "Remote lock connection replaced");
-        }
-        logger.info("Secure connection made with Distributed Lock Server");
-        return true;
     }
 
     private void retireGeneration(final ConnectionGeneration generation, final String cause) {
@@ -268,12 +312,19 @@ public class DistributedLockManager implements LockManager {
      */
     public void disconnectFromServer() {
         final ConnectionGeneration current;
+        final ConnectionGeneration pending;
         synchronized (connectLock) {
             current = connection;
             connection = null;
+            pending = pendingConnect;
+            pendingConnect = null;
+            lifecycleEpoch++;
         }
         if (current != null) {
             retireGeneration(current, "Remote lock connection closed");
+        }
+        if (pending != null) {
+            retireGeneration(pending, "Remote lock connection closed during connect");
         }
         logger.info("Disconnected from the Distributed Lock Server");
     }

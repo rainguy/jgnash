@@ -1319,6 +1319,103 @@ class AttachmentSecurityIntegrationTest {
         }
     }
 
+    @Test
+    void sameRootRestartSkipsDuplicateSweepWhileOriginalStagingSweepIsStalled() throws Exception {
+        final String rootName = "wire-restart-stalled-sweep";
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final BlockingSweepStore store = new BlockingSweepStore(tempDir.resolve(rootName), limits);
+        startAttachmentServer(limits, rootName, store, 1, 1, 200L);
+        final AttachmentTransferServer first = server;
+        server = null;
+        store.blockSweep.set(true);
+        try {
+            final CountDownLatch firstStopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    first.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    firstStopped.countDown();
+                }
+            }, "attachment-first-stalled-sweep-stop");
+            stopper.start();
+            assertTrue(firstStopped.await(5, TimeUnit.SECONDS),
+                    "first shutdown must not block on the staging sweep");
+            assertNull(stopFailure.get());
+            assertTrue(store.sweepEntered.await(5, TimeUnit.SECONDS),
+                    "first staging sweep must start asynchronously");
+            final int sweepsBeforeRestart = store.sweepCalls.get();
+            assertEquals(2, sweepsBeforeRestart,
+                    "startup sweep and asynchronous shutdown sweep must be the only sweeps so far");
+            assertTrue(AttachmentTransferServer.hasRootRuntime(store),
+                    "root runtime must be retained while the staged sweep is stalled");
+
+            final RemoteSecurityContext serverSecurity = RemoteSecurityContext.server(
+                    support.serverConfig(limits, support.attachmentPolicy()));
+            final int secondPort = RemoteSecurityTestSupport.freePort();
+            final AttachmentTransferServer second = new AttachmentTransferServer(secondPort, serverSecurity,
+                    new jgnash.engine.remote.RemoteConnectionLimiter(limits), store, 1, 1, 200L);
+            server = second;
+            final CountDownLatch secondStarted = new CountDownLatch(1);
+            final AtomicReference<Throwable> startFailure = new AtomicReference<>();
+            final Thread starter = new Thread(() -> {
+                try {
+                    if (!second.startServer()) {
+                        throw new IllegalStateException("restart failed");
+                    }
+                } catch (final Throwable t) {
+                    startFailure.set(t);
+                } finally {
+                    secondStarted.countDown();
+                }
+            }, "attachment-restart-during-stalled-sweep");
+            starter.start();
+            assertTrue(secondStarted.await(3, TimeUnit.SECONDS),
+                    "same-root restart must not block on the stalled staging sweep");
+            assertNull(startFailure.get(), "same-root restart must start cleanly");
+            assertEquals(sweepsBeforeRestart, store.sweepCalls.get(),
+                    "same-root restart must skip a duplicate sweep while the prior sweep is stalled");
+
+            final CountDownLatch secondStopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> secondStopFailure = new AtomicReference<>();
+            final Thread secondStopper = new Thread(() -> {
+                try {
+                    second.stopServer();
+                } catch (final Throwable t) {
+                    secondStopFailure.set(t);
+                } finally {
+                    secondStopped.countDown();
+                }
+            }, "attachment-second-stalled-sweep-stop");
+            secondStopper.start();
+            assertTrue(secondStopped.await(5, TimeUnit.SECONDS),
+                    "second shutdown must not block while the first sweep is stalled");
+            assertNull(secondStopFailure.get());
+            assertEquals(sweepsBeforeRestart, store.sweepCalls.get(),
+                    "second shutdown must coalesce its sweep request into the retained sweep");
+            assertTrue(AttachmentTransferServer.hasRootRuntime(store),
+                    "root runtime must stay retained until coalesced sweeps finish");
+
+            store.releaseSweep.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.sweepCalls.get() > sweepsBeforeRestart);
+            awaitRootRuntimeEvicted(store);
+        } finally {
+            store.releaseSweep.countDown();
+        }
+    }
+
     private static boolean invokeSubmitCleanup(final AttachmentTransferServer target, final Runnable task)
             throws Exception {
         final Method method = AttachmentTransferServer.class.getDeclaredMethod("submitCleanup", Runnable.class);
@@ -1330,6 +1427,7 @@ class AttachmentSecurityIntegrationTest {
         private final AtomicBoolean blockSweep = new AtomicBoolean(false);
         private final CountDownLatch sweepEntered = new CountDownLatch(1);
         private final CountDownLatch releaseSweep = new CountDownLatch(1);
+        private final AtomicInteger sweepCalls = new AtomicInteger();
 
         private BlockingSweepStore(final Path root, final RemoteLimits limits) {
             super(root, limits);
@@ -1337,6 +1435,7 @@ class AttachmentSecurityIntegrationTest {
 
         @Override
         public void cleanupTemporaryFiles() {
+            sweepCalls.incrementAndGet();
             if (blockSweep.get()) {
                 sweepEntered.countDown();
                 try {

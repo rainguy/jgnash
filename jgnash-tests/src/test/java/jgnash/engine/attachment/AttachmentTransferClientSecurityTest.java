@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -199,12 +200,81 @@ class AttachmentTransferClientSecurityTest {
         client.disconnectFromServer();
     }
 
+    @Test
+    void expiredDeadlineCancelsStalledFinalizerWithoutDisconnectOrPublication() throws Exception {
+        final AttachmentTransferClient client = new AttachmentTransferClient(tempDir);
+        final RemoteClientDelegate delegate = delegate(client);
+        final FakeSession session = new FakeSession();
+        delegate.onConnected(session);
+
+        final Path temp = tempDir.resolve(".download-deadline.tmp");
+        Files.writeString(temp, "content");
+        final StallingFileChannel channel = new StallingFileChannel(
+                FileChannel.open(temp, StandardOpenOption.WRITE));
+        final CompletableFuture<Path> future = new CompletableFuture<>();
+        final Object state = downloadState("req-deadline", "timed-out.bin", future, temp, channel);
+        downloads(client).put("req-deadline", state);
+
+        final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
+        final Thread handler = new Thread(() -> {
+            try {
+                invokeHandleDownloadEnd(client, "req-deadline");
+            } catch (final Throwable t) {
+                handlerFailure.set(t);
+            }
+        }, "attachment-client-deadline-finalizer");
+        handler.start();
+        assertTrue(channel.forceEntered.await(5, TimeUnit.SECONDS),
+                "download finalizer must reach the forced flush while holding the state monitor");
+
+        final ScheduledExecutorService scheduler = scheduler(client);
+        scheduler.schedule(() -> {
+            try {
+                invokeFailDownload(client, state, new IOException("Attachment download timeout"));
+            } catch (final Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }, 100L, TimeUnit.MILLISECONDS);
+
+        awaitCondition(future::isDone, 5_000L);
+        assertTrue(future.isCompletedExceptionally(),
+                "an expired deadline must fail an OPEN download without waiting for the stalled finalizer");
+        assertTrue(downloads(client).isEmpty(),
+                "a deadline-cancelled download must leave the active download map");
+
+        channel.releaseForce.countDown();
+        handler.join(5_000L);
+        assertFalse(handler.isAlive(), "stalled finalizer must finish once the flush is released");
+        assertNull(handlerFailure.get());
+
+        awaitCondition(() -> !Files.exists(temp), 5_000L);
+        assertFalse(channel.isOpen(), "deadline-cancelled download cleanup must close the temp channel");
+        assertFalse(Files.exists(tempDir.resolve("timed-out.bin")),
+                "a deadline-cancelled download must not publish a cache file after the finalizer resumes");
+        assertTrue(session.isOpen(), "deadline cancellation must not require a disconnect");
+        client.disconnectFromServer();
+    }
+
     private static void invokeHandleDownloadEnd(final AttachmentTransferClient client, final String requestId)
             throws Exception {
         final Method method = AttachmentTransferClient.class.getDeclaredMethod(
                 "handleDownloadEnd", String.class);
         method.setAccessible(true);
         method.invoke(client, requestId);
+    }
+
+    private static void invokeFailDownload(final AttachmentTransferClient client, final Object state,
+                                           final IOException error) throws Exception {
+        final Method method = AttachmentTransferClient.class.getDeclaredMethod(
+                "failDownload", state.getClass(), IOException.class);
+        method.setAccessible(true);
+        method.invoke(client, state, error);
+    }
+
+    private static ScheduledExecutorService scheduler(final AttachmentTransferClient client) throws Exception {
+        final Field field = AttachmentTransferClient.class.getDeclaredField("scheduler");
+        field.setAccessible(true);
+        return (ScheduledExecutorService) field.get(client);
     }
 
     private static final class StallingFileChannel extends FileChannel {

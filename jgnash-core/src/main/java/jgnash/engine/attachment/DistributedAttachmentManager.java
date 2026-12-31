@@ -17,8 +17,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jgnash.engine.remote.RemoteLimits;
@@ -171,8 +169,11 @@ public class DistributedAttachmentManager implements AttachmentManager {
                 return cached;
             }
             try {
-                final Path downloaded = fileClient.download(name)
-                        .get(limits.attachmentTransferTimeoutMillis() + 5000L, TimeUnit.MILLISECONDS);
+                // The client transfer deadline fails an OPEN download promptly and independently
+                // of the state monitor. Once the commit boundary has been won the future reports
+                // the atomic move outcome, so a committed download is never reported as failed by
+                // a shorter lookup timeout while its cache file later publishes.
+                final Path downloaded = fileClient.download(name).get();
                 if (downloaded != null && Files.isRegularFile(downloaded, LinkOption.NOFOLLOW_LINKS)
                         && !Files.isSymbolicLink(downloaded)) {
                     return downloaded;
@@ -181,7 +182,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return null;
-            } catch (final ExecutionException | TimeoutException e) {
+            } catch (final ExecutionException e) {
                 logger.log(Level.FINE, "Attachment download failed: " + e.getClass().getSimpleName());
                 return null;
             }

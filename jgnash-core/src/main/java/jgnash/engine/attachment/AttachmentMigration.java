@@ -7,27 +7,33 @@
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * This program is distributed in the hope that it will be useful,
+ *  This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 package jgnash.engine.attachment;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,11 +48,15 @@ import jgnash.engine.Transaction;
 /**
  * Migrates legacy attachment file names into the portable ASCII namespace enforced by the
  * secure remote attachment channel. Both on-disk files and stored transaction references are
- * remapped together, with collision detection and rollback on partial failure.
+ * remapped together using a durable journal in the private staging directory, so an interrupted
+ * or crashed migration is resumed safely on the next start. Preflight collisions and missing
+ * files fail closed without changing files or references.
  */
 public final class AttachmentMigration {
 
     private static final String MISSING_SOURCE = "Legacy attachment file is missing for stored reference ";
+    private static final String JOURNAL_HEADER = "JGNASH-ATTACHMENT-MIGRATION/1";
+    private static final String JOURNAL_FILE_NAME = ".jgnash-migration-journal";
     private static final Set<String> RESERVED = Set.of(
             "CON", "PRN", "AUX", "NUL",
             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -57,106 +67,98 @@ public final class AttachmentMigration {
 
     /**
      * Remaps legacy attachment names for an upgraded ledger. The caller must not serve remote
-     * clients until this completes. Any collision, missing file, or partial failure aborts the
-     * migration with an actionable error and leaves files and references unchanged.
+     * clients until this completes. A journal is persisted before any file is moved; collisions,
+     * missing files, or non-regular files are rejected during preflight before any change, while
+     * a failure after the journal is written leaves the journal in place so the next start can
+     * resume to a consistent state.
      *
      * @return mapping of legacy names to new portable names
      */
     public static Map<String, String> migrate(final AttachmentStore store, final Engine engine)
             throws IOException {
+        if (store == null || engine == null) {
+            throw new IOException("Attachment migration requires a store and engine");
+        }
         final Path root = store.ensureRoot();
         final int maxBytes = store.maxAttachmentPathBytes();
-        final List<Transaction> transactions = engine.getTransactionsWithAttachments();
+        final Path journal = journalPath(root);
+        final boolean journalExists = Files.exists(journal, LinkOption.NOFOLLOW_LINKS);
+        final Map<String, String> journalMapping = journalExists ? readJournal(journal, maxBytes) : Map.of();
+        checkInterrupted();
 
-        final Map<String, String> mapping = new LinkedHashMap<>();
-        final Map<String, Path> sources = new LinkedHashMap<>();
-        final Set<String> existingIdentities = new HashSet<>();
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
-            for (final Path path : stream) {
-                final String name = path.getFileName().toString();
-                if (AttachmentStore.STAGING_DIRECTORY_NAME.equals(name)) {
-                    continue;
-                }
-                existingIdentities.add(name.toLowerCase(Locale.ROOT));
-            }
-        }
-
+        final List<Transaction> transactions = engine.getTransactionsWithAttachmentsChecked();
+        final Map<String, List<String>> rootNamesByIdentity = rootNamesByIdentity(root);
+        final Map<String, String> mapping = new LinkedHashMap<>(journalMapping);
         for (final Transaction transaction : transactions) {
             final String legacy = transaction.getAttachment();
             if (legacy == null || legacy.isEmpty() || isValid(legacy, maxBytes)) {
                 continue;
             }
-            final String target = mapping.get(legacy);
-            if (target == null) {
-                final String candidate = migratedName(legacy, maxBytes);
-                final String identity = candidate.toLowerCase(Locale.ROOT);
-                if (existingIdentities.contains(identity) || mapping.containsValue(candidate)) {
-                    throw new IOException("Attachment migration name collision for '" + legacy
-                            + "' -> '" + candidate + "'; rename the colliding file or reference before "
-                            + "starting the secure server");
-                }
-                final Path source = resolve(root, legacy);
-                if (!Files.exists(source, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new IOException(MISSING_SOURCE + "'" + legacy + "'; restore or rename the "
-                            + "attachment file in " + root + " before starting the secure server");
-                }
-                final BasicFileAttributes attributes = Files.readAttributes(source,
-                        BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
-                    throw new IOException("Legacy attachment '" + legacy + "' is not a regular file; "
-                            + "replace it before starting the secure server");
-                }
-                mapping.put(legacy, candidate);
-                sources.put(legacy, source);
-                existingIdentities.add(identity);
+            final String candidate = migratedName(legacy, maxBytes);
+            final String existing = mapping.get(legacy);
+            if (existing != null && !existing.equals(candidate)) {
+                throw new IOException("Attachment migration journal target mismatch for '" + legacy
+                        + "' -> '" + existing + "' (expected '" + candidate + "'); remove the stale "
+                        + "migration journal only after verifying the attachment files");
             }
+            mapping.putIfAbsent(legacy, candidate);
         }
         if (mapping.isEmpty()) {
+            if (journalExists) {
+                Files.deleteIfExists(journal);
+            }
             return Map.of();
         }
 
-        final List<String> moved = new ArrayList<>();
-        final Map<UUID, String> updated = new LinkedHashMap<>();
+        final List<String> moves = preflight(root, maxBytes, mapping, journalMapping, journalExists,
+                rootNamesByIdentity);
+        if (!mapping.equals(journalMapping) || !journalExists) {
+            writeJournal(journal, mapping);
+        }
+
         try {
-            for (final Map.Entry<String, String> entry : mapping.entrySet()) {
-                final Path source = sources.get(entry.getKey());
-                final Path target = resolve(root, entry.getValue());
+            for (final String legacy : moves) {
+                checkInterrupted();
+                final Path source = resolve(root, legacy);
+                final Path target = resolve(root, mapping.get(legacy));
                 if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new IOException("Attachment migration name collision for '" + entry.getKey()
-                            + "' -> '" + entry.getValue() + "'; rename the colliding file or reference "
-                            + "before starting the secure server");
+                    throw new IOException("Attachment migration name collision for '" + legacy
+                            + "' -> '" + mapping.get(legacy) + "'");
                 }
-                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
-                moved.add(entry.getKey());
+                try {
+                    Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+                } catch (final AtomicMoveNotSupportedException e) {
+                    throw new IOException("Atomic attachment migration move is not supported for '"
+                            + legacy + "'", e);
+                }
             }
+            verifyTargets(root, mapping);
+            checkInterrupted();
+
+            final Map<UUID, String> updates = new LinkedHashMap<>();
             for (final Transaction transaction : transactions) {
                 final String legacy = transaction.getAttachment();
                 if (legacy == null) {
                     continue;
                 }
                 final String target = mapping.get(legacy);
-                if (target == null) {
-                    continue;
+                if (target != null && !target.equals(legacy)) {
+                    updates.put(transaction.getUuid(), target);
                 }
-                if (!engine.updateTransactionAttachment(transaction.getUuid(), target)) {
-                    throw new IOException("Unable to update stored attachment reference '" + legacy
-                            + "' for transaction " + transaction.getUuid());
-                }
-                updated.put(transaction.getUuid(), legacy);
             }
+            if (!updates.isEmpty()) {
+                engine.updateTransactionAttachments(updates);
+            }
+            checkInterrupted();
+            verifyReferences(engine, mapping);
+            Files.deleteIfExists(journal);
         } catch (final IOException | RuntimeException e) {
-            for (final Map.Entry<UUID, String> entry : updated.entrySet()) {
-                engine.updateTransactionAttachment(entry.getKey(), entry.getValue());
+            if (e instanceof IOException io) {
+                throw new IOException(io.getMessage() + " (migration journal retained for recovery at "
+                        + journal + ')', io);
             }
-            for (int i = moved.size() - 1; i >= 0; i--) {
-                final String legacy = moved.get(i);
-                try {
-                    Files.move(resolve(root, mapping.get(legacy)), sources.get(legacy));
-                } catch (final IOException ignored) {
-                    // best effort rollback
-                }
-            }
-            throw e instanceof IOException io ? io : new IOException("Attachment migration failed", e);
+            throw new IOException("Attachment migration failed; journal retained for recovery at "
+                    + journal, e);
         }
         return Map.copyOf(mapping);
     }
@@ -206,6 +208,234 @@ public final class AttachmentMigration {
         final String candidate = base + suffix;
         AttachmentStore.validateFileName(candidate, maxBytes);
         return candidate;
+    }
+
+    static Path journalPath(final Path root) {
+        return root.resolve(AttachmentStore.STAGING_DIRECTORY_NAME).resolve(JOURNAL_FILE_NAME);
+    }
+
+    static void writeJournal(final Path journal, final Map<String, String> mapping) throws IOException {
+        if (journal == null || mapping == null || mapping.isEmpty()) {
+            throw new IOException("Attachment migration journal requires mappings");
+        }
+        final Path parent = journal.getParent();
+        if (parent == null || Files.isSymbolicLink(parent)
+                || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Attachment migration journal directory is not a real directory");
+        }
+        if (Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) {
+            final BasicFileAttributes existing = Files.readAttributes(journal, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (existing.isSymbolicLink() || !existing.isRegularFile()) {
+                throw new IOException("Attachment migration journal is not a regular file");
+            }
+        }
+        final StringBuilder builder = new StringBuilder(JOURNAL_HEADER).append('\n');
+        final Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
+        for (final Map.Entry<String, String> entry : mapping.entrySet()) {
+            builder.append(encoder.encodeToString(entry.getKey().getBytes(StandardCharsets.UTF_8)))
+                    .append(' ')
+                    .append(encoder.encodeToString(entry.getValue().getBytes(StandardCharsets.UTF_8)))
+                    .append('\n');
+        }
+        final Path temp = parent.resolve(JOURNAL_FILE_NAME + ".tmp-" + UUID.randomUUID());
+        try {
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                final ByteBuffer buffer = ByteBuffer.wrap(builder.toString().getBytes(StandardCharsets.UTF_8));
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
+                channel.force(true);
+            }
+            try {
+                Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (final AtomicMoveNotSupportedException e) {
+                throw new IOException("Atomic attachment migration journal update is not supported", e);
+            }
+        } catch (final IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (final IOException ignored) {
+                // best effort cleanup of the uncommitted journal
+            }
+            throw e instanceof IOException io ? io : new IOException("Unable to write migration journal", e);
+        }
+    }
+
+    private static Map<String, String> readJournal(final Path journal, final int maxBytes) throws IOException {
+        final BasicFileAttributes attributes = Files.readAttributes(journal, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS);
+        if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
+            throw new IOException("Attachment migration journal is not a regular file");
+        }
+        final List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
+        if (lines.isEmpty() || !JOURNAL_HEADER.equals(lines.get(0))) {
+            throw new IOException("Invalid attachment migration journal header");
+        }
+        final Base64.Decoder decoder = Base64.getUrlDecoder();
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        for (int i = 1; i < lines.size(); i++) {
+            final String line = lines.get(i);
+            if (line.isEmpty()) {
+                continue;
+            }
+            final String[] fields = line.split(" ", -1);
+            if (fields.length != 2 || fields[0].isEmpty() || fields[1].isEmpty()) {
+                throw new IOException("Malformed attachment migration journal entry");
+            }
+            final String legacy;
+            final String target;
+            try {
+                legacy = new String(decoder.decode(fields[0]), StandardCharsets.UTF_8);
+                target = new String(decoder.decode(fields[1]), StandardCharsets.UTF_8);
+            } catch (final IllegalArgumentException e) {
+                throw new IOException("Malformed attachment migration journal encoding", e);
+            }
+            validateMappingEntry(legacy, target, maxBytes);
+            if (mapping.put(legacy, target) != null) {
+                throw new IOException("Duplicate attachment migration journal entry for '" + legacy + "'");
+            }
+        }
+        return mapping;
+    }
+
+    private static List<String> preflight(final Path root, final int maxBytes,
+                                          final Map<String, String> mapping,
+                                          final Map<String, String> journalMapping,
+                                          final boolean journalExists,
+                                          final Map<String, List<String>> rootNamesByIdentity)
+            throws IOException {
+        final Set<String> targetIdentities = new HashSet<>();
+        final Set<String> sourceIdentities = new HashSet<>();
+        final List<String> moves = new ArrayList<>();
+        for (final Map.Entry<String, String> entry : mapping.entrySet()) {
+            final String legacy = entry.getKey();
+            final String target = entry.getValue();
+            validateMappingEntry(legacy, target, maxBytes);
+            final String targetIdentity = target.toLowerCase(Locale.ROOT);
+            final String sourceIdentity = legacy.toLowerCase(Locale.ROOT);
+            if (!targetIdentities.add(targetIdentity)) {
+                throw new IOException("Attachment migration name collision for multiple legacy references "
+                        + "mapping to '" + target + "'");
+            }
+            if (!sourceIdentities.add(sourceIdentity)) {
+                throw new IOException("Attachment migration name collision for case-equivalent legacy "
+                        + "references including '" + legacy + "'");
+            }
+            final Path source = resolve(root, legacy);
+            final Path targetPath = resolve(root, target);
+            final boolean sourceExists = Files.exists(source, LinkOption.NOFOLLOW_LINKS);
+            final boolean targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS);
+            if (sourceExists) {
+                requireRegular(source, "Legacy attachment '" + legacy + "'");
+            }
+            if (targetExists) {
+                requireRegular(targetPath, "Attachment migration target '" + target + "'");
+            }
+            final boolean resumedTarget = journalExists && journalMapping.containsKey(legacy);
+            if (sourceExists && targetExists) {
+                throw new IOException("Attachment migration name collision for '" + legacy + "' -> '"
+                        + target + "'; both the legacy and target files exist");
+            }
+            if (targetExists && !resumedTarget) {
+                throw new IOException("Attachment migration name collision for '" + legacy + "' -> '"
+                        + target + "'; rename the colliding file or reference before starting the "
+                        + "secure server");
+            }
+            if (!sourceExists && !targetExists) {
+                throw new IOException(MISSING_SOURCE + "'" + legacy + "'; restore or rename the "
+                        + "attachment file in " + root + " before starting the secure server");
+            }
+            final List<String> sameIdentity = rootNamesByIdentity.get(targetIdentity);
+            if (sameIdentity != null) {
+                for (final String existingName : sameIdentity) {
+                    if (!existingName.equals(target)) {
+                        throw new IOException("Attachment migration name collision for '" + legacy
+                                + "' -> '" + target + "'; existing file '" + existingName
+                                + "' differs only by case or normalization");
+                    }
+                }
+            }
+            if (targetExists && sameIdentity == null) {
+                throw new IOException("Attachment migration name collision for '" + legacy + "' -> '"
+                        + target + "'; target is not a direct root entry");
+            }
+            if (sourceExists) {
+                moves.add(legacy);
+            }
+        }
+        return moves;
+    }
+
+    private static void verifyTargets(final Path root, final Map<String, String> mapping) throws IOException {
+        for (final Map.Entry<String, String> entry : mapping.entrySet()) {
+            final Path source = resolve(root, entry.getKey());
+            final Path target = resolve(root, entry.getValue());
+            if (Files.exists(source, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Legacy attachment file still exists after migration: '"
+                        + entry.getKey() + "'");
+            }
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Migrated attachment file is missing: '" + entry.getValue() + "'");
+            }
+            requireRegular(target, "Migrated attachment '" + entry.getValue() + "'");
+        }
+    }
+
+    private static void verifyReferences(final Engine engine, final Map<String, String> mapping)
+            throws IOException {
+        final List<Transaction> transactions = engine.getTransactionsWithAttachmentsChecked();
+        for (final Transaction transaction : transactions) {
+            final String attachment = transaction.getAttachment();
+            if (attachment != null && mapping.containsKey(attachment)) {
+                throw new IOException("Attachment reference migration did not commit for transaction "
+                        + transaction.getUuid() + " ('" + attachment + "')");
+            }
+        }
+    }
+
+    private static void requireRegular(final Path path, final String description) throws IOException {
+        final BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS);
+        if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
+            throw new IOException(description + " is not a regular file; replace it before starting the "
+                    + "secure server");
+        }
+    }
+
+    private static Map<String, List<String>> rootNamesByIdentity(final Path root) throws IOException {
+        final Map<String, List<String>> identities = new HashMap<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
+            for (final Path path : stream) {
+                final String name = path.getFileName().toString();
+                if (AttachmentStore.STAGING_DIRECTORY_NAME.equals(name)) {
+                    continue;
+                }
+                identities.computeIfAbsent(name.toLowerCase(Locale.ROOT), ignored -> new ArrayList<>())
+                        .add(name);
+            }
+        }
+        return identities;
+    }
+
+    private static void validateMappingEntry(final String legacy, final String target, final int maxBytes)
+            throws IOException {
+        if (legacy == null || legacy.isEmpty()) {
+            throw new IOException("Legacy attachment name is empty");
+        }
+        AttachmentStore.validateFileName(target, maxBytes);
+        if (legacy.equals(target)) {
+            throw new IOException("Attachment migration mapping does not change '" + legacy + "'");
+        }
+    }
+
+    private static void checkInterrupted() throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("Attachment migration was interrupted; the migration journal is retained "
+                    + "for recovery on the next start");
+        }
     }
 
     private static boolean isValid(final String name, final int maxBytes) {

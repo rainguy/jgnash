@@ -17,7 +17,11 @@
  */
 package jgnash.engine.xstream;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -60,15 +64,45 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
     }
 
     @Override
-    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
-        final Transaction transaction = getObjectByUuid(Transaction.class, uuid);
-        if (transaction == null) {
-            return false;
+    public void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException {
+        if (attachments == null || attachments.isEmpty()) {
+            return;
         }
-        transaction.setAttachment(attachment);
-        container.set(transaction);
-        commit();
-        return true;
+        final Map<Transaction, String> originals = new LinkedHashMap<>();
+        try {
+            for (final Map.Entry<UUID, String> entry : attachments.entrySet()) {
+                final Transaction transaction = getObjectByUuid(Transaction.class, entry.getKey());
+                if (transaction == null) {
+                    throw new IOException("Unable to update missing transaction attachment reference: "
+                            + entry.getKey());
+                }
+                originals.putIfAbsent(transaction, transaction.getAttachment());
+                transaction.setAttachment(entry.getValue());
+            }
+            commitAndReset();
+        } catch (final RuntimeException e) {
+            for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
+                original.getKey().setAttachment(original.getValue());
+            }
+            throw new IOException("Unable to commit attachment reference migration", e);
+        } catch (final IOException e) {
+            for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
+                original.getKey().setAttachment(original.getValue());
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException {
+        try {
+            return new ArrayList<>(container.query(Transaction.class).parallelStream()
+                    .filter(transaction -> !transaction.isMarkedForRemoval()
+                            && transaction.getAttachment() != null)
+                    .collect(Collectors.toList()));
+        } catch (final RuntimeException e) {
+            throw new IOException("Unable to read stored attachment references", e);
+        }
     }
 
     @Override

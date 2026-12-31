@@ -134,6 +134,19 @@ public final class RemoteClientConnection {
                     discardAttempt(attemptChannel, attemptGroup, attempt);
                     return false;
                 }
+                final boolean tracked;
+                synchronized (stateLock) {
+                    tracked = !closed && attemptCounter == attempt && group == attemptGroup;
+                    if (tracked) {
+                        // Expose the in-progress channel so close() during a stalled handshake
+                        // aborts it immediately instead of waiting for the handshake timeout.
+                        channel = attemptChannel;
+                    }
+                }
+                if (!tracked) {
+                    discardAttempt(attemptChannel, attemptGroup, attempt);
+                    return false;
+                }
                 final RemoteSession established =
                         handler.awaitSession(security.limits().handshakeTimeoutMillis() + 1000L);
                 if (established == null) {

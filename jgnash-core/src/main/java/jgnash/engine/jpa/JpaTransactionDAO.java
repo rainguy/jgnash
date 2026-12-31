@@ -17,9 +17,11 @@
  */
 package jgnash.engine.jpa;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -131,38 +133,54 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
     }
 
     @Override
-    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
+    public void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException {
+        if (attachments == null || attachments.isEmpty()) {
+            return;
+        }
+        emLock.lock();
         try {
-            final Future<Boolean> future = executorService.submit(() -> {
-                emLock.lock();
-
-                try {
-                    em.getTransaction().begin();
-                    final Transaction transaction = em.find(Transaction.class, uuid);
+            em.getTransaction().begin();
+            try {
+                for (final Map.Entry<UUID, String> entry : attachments.entrySet()) {
+                    final Transaction transaction = em.find(Transaction.class, entry.getKey());
                     if (transaction == null) {
-                        em.getTransaction().rollback();
-                        return false;
+                        throw new IOException("Unable to update missing transaction attachment reference: "
+                                + entry.getKey());
                     }
-                    transaction.setAttachment(attachment);
-                    em.getTransaction().commit();
-                    dirtyFlag.set(true);
-                    return true;
-                } catch (final RuntimeException e) {
-                    if (em.getTransaction().isActive()) {
-                        em.getTransaction().rollback();
-                    }
-                    throw e;
-                } finally {
-                    emLock.unlock();
+                    transaction.setAttachment(entry.getValue());
                 }
-            });
-            return future.get();
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (final ExecutionException e) {
-            logger.log(Level.SEVERE, e.getLocalizedMessage(), e);
-            return false;
+                em.getTransaction().commit();
+                dirtyFlag.set(true);
+            } catch (final IOException e) {
+                if (em.getTransaction().isActive()) {
+                    em.getTransaction().rollback();
+                }
+                throw e;
+            } catch (final RuntimeException e) {
+                if (em.getTransaction().isActive()) {
+                    em.getTransaction().rollback();
+                }
+                throw new IOException("Unable to commit attachment reference migration", e);
+            }
+        } catch (final RuntimeException e) {
+            throw new IOException("Unable to begin attachment reference migration", e);
+        } finally {
+            emLock.unlock();
+        }
+    }
+
+    @Override
+    public List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException {
+        emLock.lock();
+        try {
+            final TypedQuery<Transaction> q = em
+                    .createQuery("SELECT t FROM Transaction t WHERE t.markedForRemoval = false AND t.attachment is not null",
+                            Transaction.class);
+            return new ArrayList<>(q.getResultList());
+        } catch (final RuntimeException e) {
+            throw new IOException("Unable to read stored attachment references", e);
+        } finally {
+            emLock.unlock();
         }
     }
 

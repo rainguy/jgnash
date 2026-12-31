@@ -204,10 +204,12 @@ public class DistributedLockServer {
             serverChannel = null;
         }
         channelGroup.close().syncUninterruptibly();
-        for (final RemoteSession session : sessions.values()) {
-            registry.releaseSession(session.getSessionId());
+        // Route shutdown through the same idempotent close/fence path as channel teardown.
+        // A close future can complete before channelInactive starts the asynchronous identity
+        // fence; releasing directly here would expose locks while backend work is unconfirmed.
+        for (final RemoteSession session : new java.util.ArrayList<>(sessions.values())) {
+            beginSessionClose(session);
         }
-        sessions.clear();
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             bossGroup = null;
@@ -362,35 +364,41 @@ public class DistributedLockServer {
 
         @Override
         public void onClosed(final RemoteSession session) {
-            final String sessionId = session.getSessionId();
-            sessions.remove(sessionId);
-            final Set<AtomicBoolean> sessionPending = pendingBySession.remove(sessionId);
-            if (sessionPending != null) {
-                for (final AtomicBoolean cancelled : sessionPending) {
-                    cancelled.set(true);
-                }
+            beginSessionClose(session);
+        }
+    }
+
+    private void beginSessionClose(final RemoteSession session) {
+        final String sessionId = session.getSessionId();
+        if (!sessions.remove(sessionId, session)) {
+            return;
+        }
+        final Set<AtomicBoolean> sessionPending = pendingBySession.remove(sessionId);
+        if (sessionPending != null) {
+            for (final AtomicBoolean cancelled : sessionPending) {
+                cancelled.set(true);
             }
-            final Runnable release = () -> {
-                final int released = registry.releaseSession(sessionId);
-                if (released > 0) {
-                    logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
-                }
-            };
-            final IdentityFence fence = identityFence;
-            if (fence != null && session.getPeerCertificate() != null) {
-                try {
-                    fence.fence(RemoteAuthorizationPolicy.fingerprint(session.getPeerCertificate()), release,
-                            error -> logger.log(Level.SEVERE,
-                                    "Lock identity fence did not confirm; retaining locks for closed session",
-                                    error));
-                } catch (final Exception e) {
-                    // Fail closed: do not release the session's holds without a confirmed fence.
-                    logger.log(Level.SEVERE,
-                            "Unable to fence closed lock session identity; retaining locks", e);
-                }
-            } else {
-                release.run();
+        }
+        final Runnable release = () -> {
+            final int released = registry.releaseSession(sessionId);
+            if (released > 0) {
+                logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
             }
+        };
+        final IdentityFence fence = identityFence;
+        if (fence != null && session.getPeerCertificate() != null) {
+            try {
+                fence.fence(RemoteAuthorizationPolicy.fingerprint(session.getPeerCertificate()), release,
+                        error -> logger.log(Level.SEVERE,
+                                "Lock identity fence did not confirm; retaining locks for closed session",
+                                error));
+            } catch (final Exception e) {
+                // Fail closed: do not release the session's holds without a confirmed fence.
+                logger.log(Level.SEVERE,
+                        "Unable to fence closed lock session identity; retaining locks", e);
+            }
+        } else {
+            release.run();
         }
     }
 

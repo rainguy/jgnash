@@ -21,8 +21,11 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 
 import jgnash.engine.Account;
 import jgnash.engine.AccountType;
@@ -137,6 +140,103 @@ class AttachmentMigrationSecurityTest {
 
         // Re-running the migration on the upgraded ledger is a no-op.
         assertTrue(AttachmentMigration.migrate(store, ledger.engine).isEmpty());
+    }
+
+    @Test
+    void interruptedMigrationWithJournalResumesAfterPartialMove() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-resume"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "resume-data");
+        Files.writeString(root.resolve("caf\u00e9.txt"), "cafe-data");
+        Files.writeString(root.resolve("valid-attachment.txt"), "valid-data");
+
+        final LedgerContext ledger = createLedger("resume-ledger", "r\u00e9sum\u00e9.pdf", "caf\u00e9.txt");
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        final String resumeTarget = AttachmentMigration.migratedName("r\u00e9sum\u00e9.pdf", 128);
+        final String cafeTarget = AttachmentMigration.migratedName("caf\u00e9.txt", 128);
+        mapping.put("r\u00e9sum\u00e9.pdf", resumeTarget);
+        mapping.put("caf\u00e9.txt", cafeTarget);
+        final Path journal = AttachmentMigration.journalPath(root);
+        AttachmentMigration.writeJournal(journal, mapping);
+        Files.move(root.resolve("r\u00e9sum\u00e9.pdf"), root.resolve(resumeTarget),
+                StandardCopyOption.ATOMIC_MOVE);
+
+        Thread.currentThread().interrupt();
+        try {
+            final IOException interrupted = assertThrows(IOException.class,
+                    () -> AttachmentMigration.migrate(store, ledger.engine));
+            assertTrue(interrupted.getMessage().contains("interrupted"),
+                    "interruption error must identify the retained journal: " + interrupted.getMessage());
+            assertTrue(Files.exists(journal), "interrupted migration must retain its recovery journal");
+            assertTrue(Files.exists(root.resolve(resumeTarget)),
+                    "already moved attachment must stay at its portable name");
+            assertTrue(Files.exists(root.resolve("caf\u00e9.txt")),
+                    "not yet moved attachment must stay at its legacy name");
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals("r\u00e9sum\u00e9.pdf",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment(),
+                "references must remain unchanged while migration is incomplete");
+
+        final Map<String, String> recovered = AttachmentMigration.migrate(store, ledger.engine);
+        assertEquals(mapping, recovered);
+        assertFalse(Files.exists(journal), "successful recovery must remove the journal");
+        assertFalse(Files.exists(root.resolve("r\u00e9sum\u00e9.pdf")));
+        assertFalse(Files.exists(root.resolve("caf\u00e9.txt")));
+        assertEquals("resume-data", Files.readString(root.resolve(resumeTarget)));
+        assertEquals("cafe-data", Files.readString(root.resolve(cafeTarget)));
+        assertEquals(resumeTarget,
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+        assertEquals(cafeTarget,
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
+    void invalidMigrationJournalAndReferenceScanFailureFailClosed() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-invalid-journal"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "legacy-data");
+        final LedgerContext ledger = createLedger("invalid-journal-ledger", "r\u00e9sum\u00e9.pdf",
+                "valid-attachment.txt");
+        final Path journal = AttachmentMigration.journalPath(root);
+        Files.writeString(journal, "NOT-A-VALID-JOURNAL\n");
+        final IOException invalid = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(invalid.getMessage().contains("journal"),
+                "invalid journal failure must be actionable: " + invalid.getMessage());
+        assertTrue(Files.exists(journal), "an invalid journal must be retained for operator inspection");
+        assertTrue(Files.exists(root.resolve("r\u00e9sum\u00e9.pdf")));
+        assertEquals("r\u00e9sum\u00e9.pdf",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+
+        final AttachmentStore closedStore = new AttachmentStore(tempDir.resolve("migration-closed-engine"), limits());
+        final Path closedRoot = closedStore.ensureRoot();
+        Files.writeString(closedRoot.resolve("caf\u00e9.txt"), "closed-data");
+        final LedgerContext closedLedger = createLedger("closed-engine-ledger", "caf\u00e9.txt",
+                "valid-attachment.txt");
+        EngineFactory.closeEngine(EngineFactory.DEFAULT);
+        final IOException scanFailure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(closedStore, closedLedger.engine));
+        assertTrue(scanFailure.getMessage().contains("journal")
+                        || scanFailure.getMessage().contains("stored attachment references")
+                        || scanFailure.getMessage().contains("closed"),
+                "reference scan failure must fail closed: " + scanFailure.getMessage());
+        assertTrue(Files.exists(closedRoot.resolve("caf\u00e9.txt")),
+                "a failed reference scan must not move legacy files");
+    }
+
+    @Test
+    void batchReferenceUpdateFailureRollsBackAllReferences() throws Exception {
+        final LedgerContext ledger = createLedger("batch-rollback-ledger", "first.txt", "second.txt");
+        final Map<UUID, String> updates = new LinkedHashMap<>();
+        updates.put(ledger.first.getUuid(), "updated-first.txt");
+        updates.put(UUID.randomUUID(), "missing-transaction.txt");
+        assertThrows(IOException.class,
+                () -> ledger.engine.updateTransactionAttachments(updates));
+        assertEquals("first.txt",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment(),
+                "a failed batch reference update must roll back earlier updates");
     }
 
     @Test

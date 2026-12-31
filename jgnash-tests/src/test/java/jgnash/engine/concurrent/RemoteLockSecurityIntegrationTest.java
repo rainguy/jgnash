@@ -20,12 +20,16 @@ package jgnash.engine.concurrent;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -533,6 +537,112 @@ class RemoteLockSecurityIntegrationTest {
         } finally {
             holder.close();
             second.close();
+        }
+    }
+
+    @Test
+    void serverShutdownRoutesSessionReleaseThroughIdentityFence() throws Exception {
+        final AtomicInteger fences = new AtomicInteger();
+        final AtomicReference<Runnable> confirmed = new AtomicReference<>();
+        server.setIdentityFence((fingerprint, confirm, fail) -> {
+            fences.incrementAndGet();
+            confirmed.set(confirm);
+        });
+        final RawLockSession holder = new RawLockSession(support.lockOnlyClient);
+        try {
+            assertEquals("req-1 OK",
+                    holder.sendLock("req-1", "LOCK", "shutdown-fence-lock", "1", "WRITE"));
+            server.stopServer();
+            assertEquals(1, fences.get(),
+                    "server shutdown must route remaining sessions through the identity fence once");
+            final Runnable confirm = confirmed.get();
+            assertNotNull(confirm,
+                    "server shutdown must wait for the identity fence before releasing closed session locks");
+            final ReentrantReadWriteLock lock =
+                    server.getInProcessLockManager().getLock("shutdown-fence-lock");
+            final AtomicBoolean acquiredBeforeConfirm = new AtomicBoolean(false);
+            final AtomicReference<Throwable> beforeConfirmFailure = new AtomicReference<>();
+            final Thread waiter = new Thread(() -> {
+                try {
+                    lock.writeLock().lock();
+                    acquiredBeforeConfirm.set(true);
+                    lock.writeLock().unlock();
+                } catch (final Throwable t) {
+                    beforeConfirmFailure.set(t);
+                }
+            }, "shutdown-fence-waiter");
+            waiter.start();
+            waiter.join(4_000L);
+            assertFalse(waiter.isAlive(), "in-process waiter must time out while the fence is unconfirmed");
+            assertFalse(acquiredBeforeConfirm.get(),
+                    "shutdown must not expose closed session locks while the backend fence is unconfirmed");
+            assertTrue(beforeConfirmFailure.get() instanceof IllegalStateException
+                            && beforeConfirmFailure.get().getMessage().contains("TIMEOUT"),
+                    "in-process waiter must observe the retained lock: " + beforeConfirmFailure.get());
+            confirm.run();
+            lock.writeLock().lock();
+            try {
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                lock.writeLock().unlock();
+            }
+        } finally {
+            holder.close();
+        }
+    }
+
+    @Test
+    void disconnectDuringStalledHandshakePreventsGenerationInstallation() throws Exception {
+        final RemoteLimits stallLimits = RemoteLimits.builder()
+                .handshakeTimeoutMillis(5_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .maxLockWaitSeconds(1)
+                .build();
+        try (ServerSocket stalling = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+            final CountDownLatch accepted = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final Thread acceptor = new Thread(() -> {
+                try (Socket socket = stalling.accept()) {
+                    accepted.countDown();
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (final IOException | InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "stalled-lock-handshake");
+            acceptor.setDaemon(true);
+            acceptor.start();
+
+            final RemoteSecurityContext clientContext =
+                    RemoteSecurityContext.client(support.clientConfig(support.lockOnlyClient, stallLimits));
+            final DistributedLockManager manager = new DistributedLockManager(
+                    "127.0.0.1", stalling.getLocalPort(), clientContext);
+            final AtomicBoolean result = new AtomicBoolean(true);
+            final CountDownLatch done = new CountDownLatch(1);
+            final Thread connector = new Thread(() -> {
+                try {
+                    result.set(manager.connectToServer());
+                } finally {
+                    done.countDown();
+                }
+            }, "stalled-lock-connect");
+            connector.start();
+            assertTrue(accepted.await(5, TimeUnit.SECONDS), "TCP connection must reach the stalled peer");
+            final long start = System.nanoTime();
+            manager.disconnectFromServer();
+            assertTrue(done.await(3, TimeUnit.SECONDS),
+                    "disconnectFromServer must abort a handshake stalled before TLS/hello");
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3_000L,
+                    "disconnect must not wait for the full handshake timeout");
+            assertFalse(result.get(), "a disconnected manager must refuse the stalled connection");
+            assertNull(connectionField(manager));
+            Thread.sleep(200L);
+            assertNull(connectionField(manager),
+                    "a handshake that completes after disconnect must never be installed");
+            connector.join(1_000L);
+            release.countDown();
+            acceptor.join(3_000L);
         }
     }
 

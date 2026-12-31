@@ -29,6 +29,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ResourceBundle;
@@ -2655,16 +2656,30 @@ public class Engine {
     }
 
     /**
-     * Replaces the stored attachment file name of an existing transaction.
+     * Returns transactions with stored attachment references, propagating storage failures.
      *
-     * @param uuid transaction identifier
-     * @param attachment replacement attachment file name
-     * @return {@code true} if the transaction was updated
+     * @return transactions with attachments
+     * @throws IOException if stored references cannot be read
      */
-    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
+    public List<Transaction> getTransactionsWithAttachmentsChecked() throws IOException {
+        dataLock.readLock().lock();
+        try {
+            return getTransactionDAO().getTransactionsWithAttachmentsChecked();
+        } finally {
+            dataLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Commits attachment reference replacements as one batch with a known outcome.
+     *
+     * @param attachments transaction UUID to replacement attachment file name
+     * @throws IOException if the batch cannot be committed
+     */
+    public void updateTransactionAttachments(final Map<UUID, String> attachments) throws IOException {
         dataLock.writeLock().lock();
         try {
-            return getTransactionDAO().updateTransactionAttachment(uuid, attachment);
+            getTransactionDAO().updateTransactionAttachments(attachments);
         } finally {
             dataLock.writeLock().unlock();
         }

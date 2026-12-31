@@ -55,6 +55,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
     private final Map<String, Set<Path>> deliveredByName = new ConcurrentHashMap<>();
     private boolean disconnected;
     private boolean cacheCleanupPending;
+    private int pendingHandoffs;
 
     public DistributedAttachmentManager(final String host, final int port,
                                         final RemoteSecurityContext security) {
@@ -68,6 +69,9 @@ public class DistributedAttachmentManager implements AttachmentManager {
         try {
             cache = createSecureTempDirectory(null, TEMP_ATTACHMENT_PATH);
             delivered = createSecureTempDirectory(null, DELIVERED_ATTACHMENT_PATH);
+            // Register the handoff root before any child so JVM-exit deletion processes
+            // children first and can remove the root after them.
+            delivered.toFile().deleteOnExit();
             tempAttachmentPath = cache;
             deliveredAttachmentPath = delivered;
             fileClient = new AttachmentTransferClient(cache);
@@ -220,7 +224,8 @@ public class DistributedAttachmentManager implements AttachmentManager {
         final Path cleanupPath;
         synchronized (lookupLock) {
             activeLookups.remove(future);
-            if (!disconnected || !cacheCleanupPending || !activeLookups.isEmpty()) {
+            if (!disconnected || !cacheCleanupPending || !activeLookups.isEmpty()
+                    || pendingHandoffs > 0) {
                 return;
             }
             cacheCleanupPending = false;
@@ -295,8 +300,8 @@ public class DistributedAttachmentManager implements AttachmentManager {
         }
         // Bind completion to the transfer outcome instead of blocking a worker. Cancellation of
         // this lookup delegates to the download lifecycle; once the commit boundary has been
-        // won cancellation is rejected and the actual move outcome is delivered even if the
-        // manager disconnects while the move is still settling.
+        // won cancellation is rejected and the actual handoff outcome is delivered even if the
+        // manager disconnects while the handoff copy is still settling.
         download.whenComplete((downloaded, error) -> {
             if (error != null) {
                 if (!(error instanceof CancellationException)) {
@@ -315,58 +320,156 @@ public class DistributedAttachmentManager implements AttachmentManager {
     }
 
     private void completeLookup(final LookupFuture future, final Path result) {
+        final Path handoffSource;
+        final Path deliveredRoot;
         synchronized (future.lock) {
             if (future.cancelBeforeDownload || future.closedBeforeDownload
                     || future.isCancelled() || future.isDone()) {
                 return;
             }
-            // A result inside the shared cache directory is moved into a separately owned
-            // handoff location before the caller receives it, so later cache replacement at the
-            // same pathname or disconnect cache cleanup can never modify or remove the delivered
-            // file regardless of filesystem metadata support.
-            final Path deliveredResult = result == null ? null : publishDeliveredResult(result);
-            future.complete(deliveredResult);
+            final Path cacheRoot = tempAttachmentPath;
+            if (result == null || cacheRoot == null) {
+                future.complete(result);
+                return;
+            }
+            final Path normalized = result.toAbsolutePath().normalize();
+            final Path normalizedCache = cacheRoot.toAbsolutePath().normalize();
+            if (!normalized.startsWith(normalizedCache) || normalized.equals(normalizedCache)) {
+                // Results outside the cache directory are never touched by cache cleanup.
+                future.complete(result);
+                return;
+            }
+            handoffSource = normalized;
+            deliveredRoot = deliveredAttachmentPath;
+            if (deliveredRoot == null) {
+                logger.warning("Delivered attachment handoff directory is unavailable");
+                future.complete(null);
+                return;
+            }
+        }
+        // A result inside the shared cache directory is copied into a separately owned
+        // handoff location before the caller receives it, leaving the cache entry available to
+        // concurrent readers and protecting the delivered file from cache replacement or
+        // disconnect cleanup. Storage I/O runs outside the future monitor so cancellation and
+        // disconnect never block on the copy.
+        beginHandoff();
+        Path handoff = null;
+        try {
+            handoff = copyDeliveredResult(handoffSource, deliveredRoot);
+            if (handoff != null) {
+                trackDeliveredResult(handoff);
+            }
+        } finally {
+            endHandoff();
+        }
+        synchronized (future.lock) {
+            if (future.cancelBeforeDownload || future.closedBeforeDownload
+                    || future.isCancelled() || future.isDone()) {
+                discardDeliveredResult(handoff);
+                return;
+            }
+            future.complete(handoff);
         }
     }
 
-    private Path publishDeliveredResult(final Path result) {
-        final Path cacheRoot = tempAttachmentPath;
-        if (cacheRoot == null) {
-            return result;
-        }
-        final Path normalized = result.toAbsolutePath().normalize();
-        final Path normalizedCache = cacheRoot.toAbsolutePath().normalize();
-        if (!normalized.startsWith(normalizedCache) || normalized.equals(normalizedCache)) {
-            // Results outside the cache directory are never touched by cache cleanup.
-            return result;
-        }
-        final Path deliveredRoot = deliveredAttachmentPath;
-        if (deliveredRoot == null) {
-            logger.warning("Delivered attachment handoff directory is unavailable");
+    Path copyDeliveredResult(final Path source, final Path deliveredRoot) {
+        final Path generation;
+        try {
+            generation = createSecureTempDirectory(deliveredRoot, "handoff-");
+        } catch (final IOException | RuntimeException e) {
+            logger.log(Level.WARNING, "Unable to create delivered attachment handoff directory", e);
             return null;
         }
+        final String name = source.getFileName().toString();
+        final Path handoff = generation.resolve(name).normalize();
+        if (handoff.getParent() == null || !handoff.getParent().equals(generation)) {
+            deleteQuietly(generation);
+            logger.warning("Delivered attachment handoff escapes its owned directory");
+            return null;
+        }
+        Path temp = null;
         try {
-            final String name = normalized.getFileName().toString();
-            final Path generation = createSecureTempDirectory(deliveredRoot, "handoff-");
-            final Path handoff = generation.resolve(name).normalize();
-            if (handoff.getParent() == null || !handoff.getParent().equals(generation)) {
-                deleteQuietly(generation);
-                throw new IOException("Delivered attachment handoff escapes its owned directory");
+            final FileAttribute<?>[] attributes;
+            if (!OS.isSystemWindows()) {
+                attributes = new FileAttribute[]{PosixFilePermissions.asFileAttribute(
+                        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE))};
+            } else {
+                attributes = new FileAttribute[0];
+            }
+            temp = Files.createTempFile(generation, ".handoff-", ".tmp", attributes);
+            try (InputStream inputStream = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(inputStream, temp, StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (!OS.isSystemWindows()) {
+                Files.setPosixFilePermissions(temp, EnumSet.of(PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE));
             }
             try {
-                Files.move(normalized, handoff, StandardCopyOption.ATOMIC_MOVE);
+                Files.move(temp, handoff, StandardCopyOption.ATOMIC_MOVE);
             } catch (final AtomicMoveNotSupportedException e) {
-                Files.move(normalized, handoff);
+                Files.move(temp, handoff);
             }
+            temp = null;
             generation.toFile().deleteOnExit();
             handoff.toFile().deleteOnExit();
-            deliveredRoot.toFile().deleteOnExit();
-            deliveredByName.computeIfAbsent(name, ignored -> ConcurrentHashMap.newKeySet()).add(handoff);
             return handoff;
         } catch (final IOException | RuntimeException e) {
-            logger.log(Level.WARNING, "Unable to move delivered attachment into owned handoff storage", e);
+            if (temp != null) {
+                deleteQuietly(temp);
+            }
+            deleteQuietly(generation);
+            logger.log(Level.WARNING, "Unable to copy delivered attachment into owned handoff storage", e);
             return null;
         }
+    }
+
+    private void trackDeliveredResult(final Path handoff) {
+        final String name = handoff.getFileName().toString();
+        deliveredByName.computeIfAbsent(name, ignored -> ConcurrentHashMap.newKeySet()).add(handoff);
+    }
+
+    private void discardDeliveredResult(final Path handoff) {
+        if (handoff == null) {
+            return;
+        }
+        final String name = handoff.getFileName().toString();
+        final Set<Path> handoffs = deliveredByName.get(name);
+        if (handoffs != null) {
+            handoffs.remove(handoff);
+            if (handoffs.isEmpty()) {
+                deliveredByName.remove(name, handoffs);
+            }
+        }
+        try {
+            Files.deleteIfExists(handoff);
+            final Path generation = handoff.getParent();
+            if (generation != null) {
+                Files.deleteIfExists(generation);
+            }
+        } catch (final IOException | RuntimeException ignored) {
+            // best effort cleanup of a discarded handoff
+        }
+    }
+
+    private void beginHandoff() {
+        synchronized (lookupLock) {
+            pendingHandoffs++;
+        }
+    }
+
+    private void endHandoff() {
+        final Path cleanupPath;
+        synchronized (lookupLock) {
+            pendingHandoffs--;
+            if (!disconnected || !cacheCleanupPending || !activeLookups.isEmpty()
+                    || pendingHandoffs > 0) {
+                return;
+            }
+            cacheCleanupPending = false;
+            cleanupPath = tempAttachmentPath;
+            tempAttachmentPath = null;
+        }
+        cleanupCache(cleanupPath);
     }
 
     private void failLookup(final LookupFuture future, final Throwable error) {
@@ -443,13 +546,13 @@ public class DistributedAttachmentManager implements AttachmentManager {
         executorService.shutdownNow();
         final Path cleanupPath;
         synchronized (lookupLock) {
-            if (activeLookups.isEmpty()) {
+            if (activeLookups.isEmpty() && pendingHandoffs == 0) {
                 cacheCleanupPending = false;
                 cleanupPath = tempAttachmentPath;
                 tempAttachmentPath = null;
             } else {
-                // A committed download is still settling its cache move; cleanup runs only
-                // after every active lookup has received its transfer outcome.
+                // A committed download is still settling its cache handoff copy; cleanup runs
+                // only after every active lookup and pending handoff has settled.
                 cacheCleanupPending = true;
                 cleanupPath = null;
             }

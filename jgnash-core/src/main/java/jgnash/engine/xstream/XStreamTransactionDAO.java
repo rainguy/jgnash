@@ -68,44 +68,52 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
         if (attachments == null || attachments.isEmpty()) {
             return;
         }
-        final Map<Transaction, String> originals = new LinkedHashMap<>();
+        // Hold the shared commit lock across mutation, publication, and rollback so the ordinary
+        // periodic writer cannot observe and persist an interim reference batch.
+        commitLock.lock();
         try {
-            // Fail closed before mutating in-memory state when the store has already been closed.
-            container.ensureOpen();
-            for (final Map.Entry<UUID, String> entry : attachments.entrySet()) {
-                final Transaction transaction = getObjectByUuid(Transaction.class, entry.getKey());
-                if (transaction == null) {
-                    throw new IOException("Unable to update missing transaction attachment reference: "
-                            + entry.getKey());
+            final Map<Transaction, String> originals = new LinkedHashMap<>();
+            try {
+                // Fail closed before mutating in-memory state when the store has already been closed.
+                container.ensureOpen();
+                for (final Map.Entry<UUID, String> entry : attachments.entrySet()) {
+                    final Transaction transaction = getObjectByUuid(Transaction.class, entry.getKey());
+                    if (transaction == null) {
+                        throw new IOException("Unable to update missing transaction attachment reference: "
+                                + entry.getKey());
+                    }
+                    originals.putIfAbsent(transaction, transaction.getAttachment());
+                    transaction.setAttachment(entry.getValue());
                 }
-                originals.putIfAbsent(transaction, transaction.getAttachment());
-                transaction.setAttachment(entry.getValue());
-            }
-            // The migration batch must itself traverse the checked atomic write path so a crash
-            // or flush failure cannot damage the only ledger before the durability barrier runs.
-            commitAndResetDurably();
-        } catch (final RuntimeException e) {
-            for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
-                original.getKey().setAttachment(original.getValue());
-            }
-            throw new IOException("Unable to commit attachment reference migration", e);
-        } catch (final IOException e) {
-            // A failure after the atomic replacement published the batch has changed the ledger
-            // already; keep memory consistent with the published state instead of claiming the
-            // batch was rolled back, while still reporting that durability is unconfirmed.
-            if (!(e instanceof AbstractXStreamContainer.DurableCommitException durable
-                    && durable.isPublished())) {
+                // The migration batch must itself traverse the checked atomic write path so a crash
+                // or flush failure cannot damage the only ledger before the durability barrier runs.
+                commitCount.set(0);
+                container.commitDurably();
+            } catch (final RuntimeException e) {
                 for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
                     original.getKey().setAttachment(original.getValue());
                 }
+                throw new IOException("Unable to commit attachment reference migration", e);
+            } catch (final IOException e) {
+                // A failure after the atomic replacement published the batch has changed the ledger
+                // already; keep memory consistent with the published state instead of claiming the
+                // batch was rolled back, while still reporting that durability is unconfirmed.
+                if (!(e instanceof AbstractXStreamContainer.DurableCommitException durable
+                        && durable.isPublished())) {
+                    for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
+                        original.getKey().setAttachment(original.getValue());
+                    }
+                }
+                throw e;
             }
-            throw e;
+        } finally {
+            commitLock.unlock();
         }
     }
 
     @Override
     public void confirmAttachmentReferencesDurable() throws IOException {
-        container.commitDurably();
+        commitDurably();
     }
 
     @Override

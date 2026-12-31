@@ -44,7 +44,7 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
 
     final AbstractXStreamContainer container;
 
-    private static final ReentrantLock commitLock = new ReentrantLock();
+    static final ReentrantLock commitLock = new ReentrantLock();
 
     private static final int MAX_COMMIT_COUNT = 250;
 
@@ -94,6 +94,16 @@ abstract class AbstractXStreamDAO extends AbstractDAO implements DAO {
 
         try {
             commitCount.set(0);
+            container.commitDurably();
+        } finally {
+            commitLock.unlock();
+        }
+    }
+
+    final void commitDurably() throws IOException {
+        commitLock.lock();
+
+        try {
             container.commitDurably();
         } finally {
             commitLock.unlock();

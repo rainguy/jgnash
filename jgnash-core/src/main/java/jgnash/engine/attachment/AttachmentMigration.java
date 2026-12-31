@@ -344,6 +344,7 @@ public final class AttachmentMigration {
         boolean unmovedJournalEntrySeen = false;
         boolean unjournaledTargetEntrySeen = false;
         final List<String> missingTargetReferences = new ArrayList<>();
+        final List<String> missingLegacyReferences = new ArrayList<>();
         for (final Map.Entry<String, String> entry : mapping.entrySet()) {
             final String legacy = entry.getKey();
             final String target = entry.getValue();
@@ -373,6 +374,8 @@ public final class AttachmentMigration {
                     }
                     legacyReferenceSeen = true;
                 }
+            } else {
+                missingLegacyReferences.add("'" + legacy + "' -> '" + target + "'");
             }
             final List<String> targetReferences = referencesByIdentity.get(targetIdentity);
             boolean exactTargetReferenced = false;
@@ -437,6 +440,15 @@ public final class AttachmentMigration {
             if (sourceExists) {
                 moves.add(legacy);
             }
+        }
+        if (journalExists && !migratedTargetReferenceSeen && !missingLegacyReferences.isEmpty()) {
+            // A pre-commit recovery resumes from the journal while the ledger still references
+            // the legacy names. A journal row with neither a legacy nor a migrated stored
+            // reference is an unrecoverable state and must not be silently discarded.
+            throw new IOException("Attachment migration recovery is inconsistent; journaled mappings "
+                    + "have no stored legacy or migrated reference: "
+                    + String.join(", ", missingLegacyReferences)
+                    + "; restore the journal or references before starting the secure server");
         }
         if (migratedTargetReferenceSeen) {
             // The migration moves every journaled file before applying one atomic reference batch.

@@ -586,6 +586,33 @@ class AttachmentMigrationSecurityTest {
     }
 
     @Test
+    void recoveryRejectsJournalRowWithNoStoredLegacyOrMigratedReference() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-zombie-row"),
+                limits());
+        final Path root = store.ensureRoot();
+        final String legacy = "r\u00e9sum\u00e9.pdf";
+        final String target = AttachmentMigration.migratedName(legacy, 128);
+        Files.writeString(root.resolve(target), "zombie-data");
+        final LedgerContext ledger = createLedger("zombie-row-ledger", "valid-attachment.txt",
+                "valid-attachment-2.txt");
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put(legacy, target);
+        final Path journal = AttachmentMigration.journalPath(root);
+        AttachmentMigration.writeJournal(journal, mapping);
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("no stored legacy or migrated reference")
+                        || failure.getMessage().contains("inconsistent"),
+                "recovery must reject journal rows with no stored reference: "
+                        + failure.getMessage());
+        assertTrue(Files.exists(journal), "unrecoverable journal must be retained");
+        assertTrue(Files.exists(root.resolve(target)), "moved file must be left untouched");
+        assertEquals("valid-attachment.txt",
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+    }
+
+    @Test
     void xstreamPostPublicationSyncFailureKeepsPublishedReferencesInMemory() throws Exception {
         Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
         for (final DataStoreType type : new DataStoreType[]{DataStoreType.XML, DataStoreType.BINARY_XSTREAM}) {

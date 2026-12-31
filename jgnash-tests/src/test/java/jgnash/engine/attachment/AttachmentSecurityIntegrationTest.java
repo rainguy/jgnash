@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -75,6 +76,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AttachmentSecurityIntegrationTest {
@@ -2703,6 +2705,131 @@ class AttachmentSecurityIntegrationTest {
         }
     }
 
+    @Test
+    void concurrentCacheHitsShareSourceAndReceiveIndependentHandoffs() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final BarrierHandoffManager manager = new BarrierHandoffManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path deliveredRoot = (Path) getField(manager, "deliveredAttachmentPath");
+        final Path cachedPath = cacheDir.resolve("shared.bin");
+        Files.writeString(cachedPath, "shared-content");
+        try {
+            final Future<Path> first = manager.getAttachment("shared.bin");
+            final Future<Path> second = manager.getAttachment("shared.bin");
+            assertTrue(manager.copiesStarted.await(5, TimeUnit.SECONDS),
+                    "both concurrent lookups must reach handoff creation");
+            manager.allowCopy.countDown();
+            final Path firstDelivered = first.get(5, TimeUnit.SECONDS);
+            final Path secondDelivered = second.get(5, TimeUnit.SECONDS);
+            assertNotNull(firstDelivered, "first concurrent cache hit must succeed");
+            assertNotNull(secondDelivered, "second concurrent cache hit must succeed");
+            assertNotEquals(firstDelivered, secondDelivered,
+                    "concurrent cache hits must receive independently owned handoffs");
+            assertFalse(firstDelivered.startsWith(cacheDir));
+            assertFalse(secondDelivered.startsWith(cacheDir));
+            assertTrue(firstDelivered.startsWith(deliveredRoot));
+            assertTrue(secondDelivered.startsWith(deliveredRoot));
+            assertEquals("shared-content", Files.readString(firstDelivered));
+            assertEquals("shared-content", Files.readString(secondDelivered));
+            assertTrue(Files.exists(cachedPath),
+                    "handoff copies must leave the cache source available to concurrent readers");
+            assertEquals("shared-content", Files.readString(cachedPath));
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    @Test
+    void stalledHandoffCopyDoesNotBlockCancelOrDisconnectAndDiscardsCanceledHandoff()
+            throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+        final StalledHandoffManager manager = new StalledHandoffManager("localhost", 1,
+                clientSecurity(support.fullClient, limits));
+        final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
+        final Path deliveredRoot = (Path) getField(manager, "deliveredAttachmentPath");
+        final Path cachedPath = cacheDir.resolve("stalled.bin");
+        Files.writeString(cachedPath, "stalled-content");
+        try {
+            final Future<Path> lookup = manager.getAttachment("stalled.bin");
+            assertTrue(manager.copyStarted.await(5, TimeUnit.SECONDS));
+            assertTimeout(Duration.ofSeconds(2),
+                    () -> assertTrue(lookup.cancel(true),
+                            "caller cancellation must win before cached handoff publication"));
+            assertTimeout(Duration.ofSeconds(2), manager::disconnectFromServer,
+                    "disconnect must not wait for a stalled handoff copy");
+            manager.allowCopy.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> directoryEmpty(deliveredRoot));
+            assertTrue(lookup.isCancelled());
+        } finally {
+            manager.allowCopy.countDown();
+            manager.disconnectFromServer();
+        }
+    }
+
+    private static boolean directoryEmpty(final Path directory) {
+        try (Stream<Path> entries = Files.list(directory)) {
+            return entries.findAny().isEmpty();
+        } catch (final IOException e) {
+            return false;
+        }
+    }
+
+    private static class BarrierHandoffManager extends DistributedAttachmentManager {
+        private final CountDownLatch copiesStarted = new CountDownLatch(2);
+        private final CountDownLatch allowCopy = new CountDownLatch(1);
+
+        private BarrierHandoffManager(final String host, final int port,
+                                      final RemoteSecurityContext security) {
+            super(host, port, security);
+        }
+
+        @Override
+        Path copyDeliveredResult(final Path source, final Path deliveredRoot) {
+            copiesStarted.countDown();
+            try {
+                if (!allowCopy.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting to release handoff copies");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting to release handoff copies", e);
+            }
+            return super.copyDeliveredResult(source, deliveredRoot);
+        }
+    }
+
+    private static final class StalledHandoffManager extends DistributedAttachmentManager {
+        private final CountDownLatch copyStarted = new CountDownLatch(1);
+        private final CountDownLatch allowCopy = new CountDownLatch(1);
+
+        private StalledHandoffManager(final String host, final int port,
+                                      final RemoteSecurityContext security) {
+            super(host, port, security);
+        }
+
+        @Override
+        Path copyDeliveredResult(final Path source, final Path deliveredRoot) {
+            copyStarted.countDown();
+            try {
+                if (!allowCopy.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting to release handoff copy");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting to release handoff copy", e);
+            }
+            return super.copyDeliveredResult(source, deliveredRoot);
+        }
+    }
+
     private static final class ControlledAttachmentClient extends AttachmentTransferClient {
         private final AtomicReference<CompletableFuture<Path>> nextDownload = new AtomicReference<>();
         private final CountDownLatch downloadCalled = new CountDownLatch(1);
@@ -2761,8 +2888,16 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private static Object getField(final Object target, final String name) throws Exception {
-        final Field field = target.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                final Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (final NoSuchFieldException e) {
+                type = type.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
     }
 }

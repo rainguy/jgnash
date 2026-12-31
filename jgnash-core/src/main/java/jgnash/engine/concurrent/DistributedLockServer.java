@@ -85,7 +85,7 @@ public class DistributedLockServer {
     private final RemoteSecurityContext security;
     private final RemoteConnectionLimiter limiter;
     private final RemoteLimits limits;
-    private final LockRegistry registry = new LockRegistry();
+    private final LockRegistry registry;
     private final LockManager inProcessLockManager;
     private final Map<String, RemoteSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, Set<AtomicBoolean>> pendingBySession = new ConcurrentHashMap<>();
@@ -109,6 +109,7 @@ public class DistributedLockServer {
         this.security = Objects.requireNonNull(security, "security");
         this.limiter = Objects.requireNonNull(limiter, "limiter");
         this.limits = security.limits();
+        this.registry = new LockRegistry(limits.maxLockEntriesPerSession(), limits.maxLockEntriesTotal());
         this.inProcessLockManager = new RegistryLockManager(registry, "local",
                 limits.maxLockWaitSeconds() * 1000L);
     }
@@ -293,6 +294,7 @@ public class DistributedLockServer {
                         final String reply = cancelled.get() ? "ERROR" : switch (result) {
                             case OK -> "OK";
                             case TIMEOUT -> "TIMEOUT";
+                            case BUSY -> "BUSY";
                             case ERROR -> "ERROR";
                         };
                         if (!sendResult(session, requestId, reply)) {

@@ -101,6 +101,7 @@ public final class AttachmentTransferServer {
     private ExecutorService cleanupExecutor;
     private Semaphore transferPermits;
     private Semaphore cleanupSlots;
+    private Semaphore workerPermits;
 
     public AttachmentTransferServer(final int port, final Path attachmentPath,
                                     final RemoteSecurityContext security) {
@@ -176,6 +177,9 @@ public final class AttachmentTransferServer {
                 new ThreadPoolExecutor.AbortPolicy());
         transferPermits = new Semaphore(limits.maxConcurrentAttachmentTransfers());
         cleanupSlots = new Semaphore(cleanupThreads + maxCleanupQueue);
+        // Live session worker threads (which may still be blocked in filesystem work after a
+        // disconnect releases its socket admission permit) are bounded independently of sockets.
+        workerPermits = new Semaphore(Math.max(1, limits.maxConnectionsTotal()));
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
 
@@ -252,21 +256,23 @@ public final class AttachmentTransferServer {
 
     private boolean drainSessionExecutors() {
         final List<ThreadPoolExecutor> executors = new ArrayList<>(sessionExecutors);
-        boolean allDrained = true;
-        boolean interrupted = false;
-        final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(sessionDrainTimeoutMillis);
         for (final ThreadPoolExecutor executor : executors) {
             executor.shutdown();
+        }
+        boolean allDrained = true;
+        boolean interrupted = false;
+        boolean timedOut = false;
+        final long deadlineNanos = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(sessionDrainTimeoutMillis);
+        for (final ThreadPoolExecutor executor : executors) {
             if (executor.isTerminated()) {
                 continue;
             }
-            final long deadlineNanos = System.nanoTime() + timeoutNanos;
             try {
                 while (!executor.isTerminated()) {
                     final long remaining = deadlineNanos - System.nanoTime();
                     if (remaining <= 0L) {
-                        logger.warning("Attachment session executor did not finish before shutdown deadline");
-                        executor.shutdownNow();
+                        timedOut = true;
                         allDrained = false;
                         break;
                     }
@@ -277,13 +283,23 @@ public final class AttachmentTransferServer {
             } catch (final InterruptedException e) {
                 interrupted = true;
                 allDrained = false;
-                executor.shutdownNow();
-                logger.warning("Attachment session executor drain interrupted");
+                break;
+            }
+            if (timedOut) {
                 break;
             }
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+        if (timedOut || interrupted) {
+            if (timedOut) {
+                logger.warning("Attachment session executors did not finish before shutdown deadline");
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+                logger.warning("Attachment session executor drain interrupted");
+            }
+            for (final ThreadPoolExecutor executor : executors) {
+                executor.shutdownNow();
+            }
         }
         return allDrained;
     }
@@ -333,15 +349,19 @@ public final class AttachmentTransferServer {
     }
 
     private final class TrackedSessionExecutor extends ThreadPoolExecutor {
-        private TrackedSessionExecutor() {
+        private final Semaphore permits;
+
+        private TrackedSessionExecutor(final Semaphore permits) {
             super(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(MAX_QUEUED_FRAMES),
                     new DefaultDaemonThreadFactory("jGnash Attachment Session"));
+            this.permits = permits;
         }
 
         @Override
         protected void terminated() {
             sessionExecutors.remove(this);
+            permits.release();
         }
     }
 
@@ -424,7 +444,13 @@ public final class AttachmentTransferServer {
 
         @Override
         public void onSessionEstablished(final RemoteSession session) {
-            final ThreadPoolExecutor newExecutor = new TrackedSessionExecutor();
+            final Semaphore permits = workerPermits;
+            if (permits == null || !permits.tryAcquire()) {
+                logger.warning("Attachment session worker capacity is exhausted");
+                session.failProtocol("Attachment session worker capacity is exhausted");
+                return;
+            }
+            final ThreadPoolExecutor newExecutor = new TrackedSessionExecutor(permits);
             synchronized (transferLock) {
                 if (closed.get()) {
                     newExecutor.shutdownNow();

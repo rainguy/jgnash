@@ -147,6 +147,12 @@ class AttachmentSecurityIntegrationTest {
         return ((Set<?>) field.get(target)).size();
     }
 
+    private int availableWorkerPermits() throws Exception {
+        final Field field = AttachmentTransferServer.class.getDeclaredField("workerPermits");
+        field.setAccessible(true);
+        return ((Semaphore) field.get(server)).availablePermits();
+    }
+
     private RemoteSecurityContext clientSecurity(final RemoteSecurityTestSupport.Identity identity,
                                                  final RemoteLimits limits) throws Exception {
         return RemoteSecurityContext.client(support.clientConfig(identity, limits));
@@ -624,12 +630,19 @@ class AttachmentSecurityIntegrationTest {
             new AttachmentStore(attachmentRoot, storeLimits()).cleanupTemporaryFiles();
             assertTrue(Files.exists(staged),
                     "a stale/startup sweep must protect staging files of unresolved finalizers");
+            final AttachmentStore reopened = new AttachmentStore(attachmentRoot, storeLimits());
+            assertThrows(IOException.class, () -> reopened.openUpload("deadline-move.bin", 4),
+                    "a new store must not admit the reserved target before the old finalizer settles");
 
             store.releaseMove.countDown();
             await().atMost(5, TimeUnit.SECONDS).until(
                     () -> Files.exists(attachmentRoot.resolve("deadline-move.bin")));
             assertEquals("data", Files.readString(attachmentRoot.resolve("deadline-move.bin")));
             await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors(stopping) == 0);
+            assertNoTempFiles(attachmentRoot);
+            final AttachmentStore.UploadHandle later =
+                    new AttachmentStore(attachmentRoot, storeLimits()).openUpload("deadline-move.bin", 4);
+            later.abort();
             assertNoTempFiles(attachmentRoot);
         } finally {
             store.releaseMove.countDown();
@@ -759,6 +772,150 @@ class AttachmentSecurityIntegrationTest {
         } finally {
             store.releaseMove.countDown();
             session.close();
+        }
+    }
+
+    @Test
+    void newStoreCannotAdmitReservedTargetUntilOldHandleSettles() throws Exception {
+        final Path root = tempDir.resolve("store-cross-target");
+        final AttachmentStore firstStore = new AttachmentStore(root, storeLimits());
+        final AttachmentStore secondStore = new AttachmentStore(root, storeLimits());
+        final AttachmentStore.UploadHandle first = firstStore.openUpload("shared-target.bin", 4);
+        assertThrows(IOException.class, () -> secondStore.openUpload("shared-target.bin", 4),
+                "cross-store uploads must not share a reserved target name");
+        first.abort();
+        final AttachmentStore.UploadHandle second = secondStore.openUpload("shared-target.bin", 4);
+        second.abort();
+    }
+
+    @Test
+    void stagingPathIsProtectedBeforeUploadHandleConstruction() throws Exception {
+        final Path root = tempDir.resolve("store-temp-prereserve");
+        final AttachmentStore store = new AttachmentStore(root, storeLimits()) {
+            @Override
+            protected UploadHandle createUploadHandle(final String name, final Path tempPath,
+                                                      final FileChannel channel, final long declaredSize) {
+                cleanupTemporaryFiles();
+                assertTrue(Files.exists(tempPath),
+                        "cleanup must not remove a staging path before the handle is constructed");
+                return super.createUploadHandle(name, tempPath, channel, declaredSize);
+            }
+        };
+        final AttachmentStore.UploadHandle handle = store.openUpload("prereserved.bin", 4);
+        handle.abort();
+        assertNoTempFiles(root);
+    }
+
+    @Test
+    void workerPermitsBoundLiveFilesystemWorkAfterSocketDisconnect() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-worker-bound"), limits);
+        store.stallDeleteOnce.set(true);
+        startAttachmentServer(limits, "wire-worker-bound", store);
+        Files.writeString(attachmentRoot.resolve("stalled-delete.txt"), "content");
+
+        final RawAttachmentSession first = new RawAttachmentSession(support.fullClient);
+        try {
+            first.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("stalled-delete.txt"));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.deleteEntered.getCount() == 0);
+            first.close();
+            Thread.sleep(200L);
+            assertEquals(1, trackedSessionExecutors(),
+                    "the disconnected session's worker stays tracked while filesystem work is blocked");
+            assertEquals(0, availableWorkerPermits(),
+                    "live worker permits must remain held until the blocked operation terminates");
+            try (RawAttachmentSession second = new RawAttachmentSession(support.fullClient)) {
+                await().atMost(5, TimeUnit.SECONDS).until(() -> second.raw.isClosedByPeer());
+            }
+        } finally {
+            store.releaseDelete.countDown();
+            first.close();
+        }
+        await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors() == 0);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> availableWorkerPermits() == 1);
+        assertFalse(Files.exists(attachmentRoot.resolve("stalled-delete.txt")));
+    }
+
+    @Test
+    void shutdownUsesOneAbsoluteSessionDrainDeadline() throws Exception {
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(8)
+                .maxConnectionsPerChannel(8)
+                .maxConnectionsPerIp(8)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(3)
+                .attachmentTransferTimeoutMillis(60000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store =
+                new StallingAttachmentStore(tempDir.resolve("wire-absolute-drain"), limits);
+        store.stallAllMoves.set(true);
+        store.ignoreMoveInterrupts.set(true);
+        startAttachmentServer(limits, "wire-absolute-drain", store, 2, 64, 1200L);
+
+        final RawAttachmentSession[] sessions = new RawAttachmentSession[3];
+        try {
+            for (int i = 0; i < sessions.length; i++) {
+                sessions[i] = new RawAttachmentSession(support.fullClient);
+                final String name = "drain-" + i + ".bin";
+                sessions[i].send(RemoteOpcodes.ATTACH_UPLOAD_BEGIN,
+                        "req-1 " + RemoteProtocol.encodeBase64Url(name) + " 4");
+                final String ready = sessions[i].readPayload(RemoteOpcodes.ATTACH_UPLOAD_READY);
+                final String transferId = ready.split(" ")[1];
+                sessions[i].send(RemoteOpcodes.ATTACH_UPLOAD_CHUNK, transferId + " "
+                        + Base64.getEncoder().encodeToString("data".getBytes(StandardCharsets.UTF_8)));
+                sessions[i].send(RemoteOpcodes.ATTACH_UPLOAD_END, transferId);
+            }
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.multiMoveEntered.getCount() == 0);
+            final AttachmentTransferServer stopping = server;
+            server = null;
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final long start = System.nanoTime();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-absolute-drain-test");
+            stopper.start();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS),
+                    "shutdown must not wait a fresh deadline per unresolved worker");
+            final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertNull(stopFailure.get());
+            assertTrue(elapsedMillis < 2500L,
+                    "shutdown must enforce one absolute drain deadline across executors, took " + elapsedMillis);
+            assertEquals(3, trackedSessionExecutors(stopping));
+            store.releaseMove.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> trackedSessionExecutors(stopping) == 0);
+            for (int i = 0; i < sessions.length; i++) {
+                assertTrue(Files.exists(attachmentRoot.resolve("drain-" + i + ".bin")));
+            }
+            assertNoTempFiles(attachmentRoot);
+        } finally {
+            store.releaseMove.countDown();
+            for (final RawAttachmentSession session : sessions) {
+                if (session != null) {
+                    session.close();
+                }
+            }
         }
     }
 
@@ -1544,6 +1701,8 @@ class AttachmentSecurityIntegrationTest {
         private final AtomicBoolean stallMoveOnce = new AtomicBoolean(false);
         private final AtomicBoolean stallEveryClose = new AtomicBoolean(false);
         private final AtomicBoolean ignoreMoveInterrupts = new AtomicBoolean(false);
+        private final AtomicBoolean stallAllMoves = new AtomicBoolean(false);
+        private final AtomicBoolean stallDeleteOnce = new AtomicBoolean(false);
         private final AtomicInteger createdUploads = new AtomicInteger();
         private final List<StallingUploadHandle> uploads = new CopyOnWriteArrayList<>();
         private final CountDownLatch forceEntered = new CountDownLatch(1);
@@ -1554,6 +1713,9 @@ class AttachmentSecurityIntegrationTest {
         private final CountDownLatch releaseMove = new CountDownLatch(1);
         private final CountDownLatch cleanupCloseEntered = new CountDownLatch(1);
         private final CountDownLatch releaseCleanupClose = new CountDownLatch(1);
+        private final CountDownLatch multiMoveEntered = new CountDownLatch(3);
+        private final CountDownLatch deleteEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseDelete = new CountDownLatch(1);
 
         private StallingAttachmentStore(final Path root, final RemoteLimits limits) {
             this(root, limits, false);
@@ -1562,6 +1724,22 @@ class AttachmentSecurityIntegrationTest {
         private StallingAttachmentStore(final Path root, final RemoteLimits limits, final boolean stallAllCloses) {
             super(root, limits);
             stallEveryClose.set(stallAllCloses);
+        }
+
+        @Override
+        public boolean delete(final String name) throws IOException {
+            if (stallDeleteOnce.compareAndSet(true, false)) {
+                deleteEntered.countDown();
+                try {
+                    if (!releaseDelete.await(15, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting to release stalled delete");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while stalled in delete", e);
+                }
+            }
+            return super.delete(name);
         }
 
         @Override
@@ -1618,7 +1796,10 @@ class AttachmentSecurityIntegrationTest {
 
         @Override
         protected void moveTempToTarget(final Path target) throws IOException {
-            if (stallingStore.stallMoveOnce.compareAndSet(true, false)) {
+            if (stallingStore.stallAllMoves.get()) {
+                stallingStore.multiMoveEntered.countDown();
+                awaitLatch(stallingStore.releaseMove, true);
+            } else if (stallingStore.stallMoveOnce.compareAndSet(true, false)) {
                 stallingStore.moveEntered.countDown();
                 awaitLatch(stallingStore.releaseMove, stallingStore.ignoreMoveInterrupts.get());
             }

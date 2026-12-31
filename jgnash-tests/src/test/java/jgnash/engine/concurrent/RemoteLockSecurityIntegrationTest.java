@@ -365,6 +365,82 @@ class RemoteLockSecurityIntegrationTest {
         }
     }
 
+    @Test
+    void productionLockManagerInvalidatesSessionOnInterruptedAcquisition() throws Exception {
+        try (RawLockSession holder = new RawLockSession(support.lockOnlyClient)) {
+            assertEquals("req-1 OK",
+                    holder.sendLock("req-1", "LOCK", "interrupted-lock", "1", "READ"));
+            final DistributedLockManager manager =
+                    new DistributedLockManager("localhost", port, clientSecurity(support.lockOnlyClient));
+            assertTrue(manager.connectToServer());
+            try {
+                final ReentrantReadWriteLock lock = manager.getLock("interrupted-lock");
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final Thread waiter = new Thread(() -> {
+                    try {
+                        lock.writeLock().lock();
+                    } catch (final Throwable t) {
+                        failure.set(t);
+                    }
+                }, "lock-interrupted-acquire");
+                waiter.start();
+                Thread.sleep(150L);
+                waiter.interrupt();
+                waiter.join(3000L);
+                assertFalse(waiter.isAlive());
+                assertTrue(failure.get() instanceof IllegalStateException,
+                        "interrupted acquisition must fail explicitly: " + failure.get());
+                assertFalse(lock.isWriteLocked());
+                assertNull(connectionField(manager),
+                        "an indeterminate acquisition must invalidate the lock session");
+                assertEquals("req-2 OK",
+                        holder.sendLock("req-2", "UNLOCK", "interrupted-lock", "1", "READ"));
+                final LockRegistry registry = registryField();
+                await().atMost(5, TimeUnit.SECONDS).until(
+                        () -> registry.acquire("interrupted-lock", "probe", true, 0L)
+                                == LockRegistry.Result.OK);
+                assertTrue(registry.release("interrupted-lock", "probe", true));
+            } finally {
+                manager.disconnectFromServer();
+            }
+        }
+    }
+
+    @Test
+    void serverBoundsRemoteLockNamesAndReclaimsIdleEntries() throws Exception {
+        server.stopServer();
+        final RemoteLimits bounded = RemoteLimits.builder()
+                .maxLockWaitSeconds(1)
+                .maxLockPendingRequests(8)
+                .maxLockEntriesPerSession(1)
+                .maxLockEntriesTotal(2)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final RemoteSecurityContext serverSecurity =
+                RemoteSecurityContext.server(support.serverConfig(bounded, support.lockPolicy()));
+        server = new DistributedLockServer(port, serverSecurity);
+        assertTrue(server.startServer());
+        try (RawLockSession first = new RawLockSession(support.lockOnlyClient);
+             RawLockSession second = new RawLockSession(support.lockOnlyClient);
+             RawLockSession third = new RawLockSession(support.lockOnlyClient)) {
+            assertEquals("req-1 OK", first.sendLock("req-1", "LOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-2 BUSY", first.sendLock("req-2", "LOCK", "lock-b", "1", "WRITE"),
+                    "per-session active lock names must be bounded");
+            assertEquals("req-1 OK", second.sendLock("req-1", "LOCK", "lock-b", "1", "WRITE"));
+            assertEquals("req-1 BUSY", third.sendLock("req-1", "LOCK", "lock-c", "1", "WRITE"),
+                    "total active lock entries must be bounded");
+            assertEquals(2, registryField().trackedLocks());
+            assertEquals("req-3 OK", first.sendLock("req-3", "UNLOCK", "lock-a", "1", "WRITE"));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedLocks() == 1);
+            assertEquals("req-4 OK", first.sendLock("req-4", "LOCK", "lock-a", "1", "WRITE"));
+            first.close();
+            second.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedLocks() == 0);
+        }
+    }
+
     private static Object connectionField(final DistributedLockManager manager) throws Exception {
         final Field field = DistributedLockManager.class.getDeclaredField("connection");
         field.setAccessible(true);

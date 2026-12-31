@@ -114,9 +114,18 @@ public class DistributedLockManager implements LockManager {
     }
 
     private void lock(final String lockId, final boolean write) {
-        final String status = changeLockState(lockId, write, DistributedLockServer.LOCK);
-        if (!"OK".equals(status)) {
-            throw new IllegalStateException("Unable to acquire remote lock for: " + lockId + " (" + status + ')');
+        final LockReply reply = changeLockState(lockId, write, DistributedLockServer.LOCK);
+        if (!"OK".equals(reply.status())) {
+            if (!reply.serverReply()) {
+                // An interrupted, timed-out, or broken client-side wait leaves the server
+                // acquisition indeterminate: it may still grant and hold the lock. Invalidate the
+                // session so the server cancels the pending acquisition and releases any grant.
+                invalidateLockSession();
+                logger.log(Level.WARNING, "Remote lock acquisition outcome unknown for lock: {0} ({1}); "
+                        + "session invalidated", new Object[]{lockId, reply.status()});
+            }
+            throw new IllegalStateException("Unable to acquire remote lock for: " + lockId
+                    + " (" + reply.status() + ')');
         }
     }
 
@@ -134,8 +143,9 @@ public class DistributedLockManager implements LockManager {
         long delayMillis = INITIAL_UNLOCK_RETRY_DELAY_MILLIS;
         String status = "ERROR";
         for (int attempt = 1; attempt <= MAX_UNLOCK_BUSY_ATTEMPTS; attempt++) {
-            status = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
-            if (!"BUSY".equals(status) || attempt == MAX_UNLOCK_BUSY_ATTEMPTS) {
+            final LockReply reply = changeLockState(lockId, write, DistributedLockServer.UNLOCK);
+            status = reply.status();
+            if (!reply.serverReply() || !"BUSY".equals(status) || attempt == MAX_UNLOCK_BUSY_ATTEMPTS) {
                 return status;
             }
             try {
@@ -158,10 +168,13 @@ public class DistributedLockManager implements LockManager {
         }
     }
 
-    private String changeLockState(final String lockId, final boolean write, final String action) {
+    private record LockReply(String status, boolean serverReply) {
+    }
+
+    private LockReply changeLockState(final String lockId, final boolean write, final String action) {
         final RemoteClientConnection current = connection;
         if (current == null || !current.isConnected()) {
-            return "ERROR";
+            return new LockReply("ERROR", false);
         }
         final String requestId = "req-" + requestCounter.incrementAndGet();
         final CompletableFuture<String> response = new CompletableFuture<>();
@@ -172,18 +185,18 @@ public class DistributedLockManager implements LockManager {
                     + (write ? DistributedLockServer.LOCK_TYPE_WRITE : DistributedLockServer.LOCK_TYPE_READ);
             current.send(RemoteOpcodes.LOCK, RemoteProtocol.payloadUtf8(payload));
             final long waitMillis = limits.maxLockWaitSeconds() * 1000L + 5000L;
-            return response.get(waitMillis, TimeUnit.MILLISECONDS);
+            return new LockReply(response.get(waitMillis, TimeUnit.MILLISECONDS), true);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            return "ERROR";
+            return new LockReply("INTERRUPTED", false);
         } catch (final TimeoutException e) {
             logger.log(Level.SEVERE, "Timed out waiting for remote lock response: {0}", lockId);
-            return "TIMEOUT";
+            return new LockReply("TIMEOUT", false);
         } catch (final ExecutionException e) {
-            return "ERROR";
+            return new LockReply("ERROR", false);
         } catch (final RemoteSecurityException e) {
             logger.log(Level.WARNING, "Remote lock request failed: " + e.getMessage());
-            return "ERROR";
+            return new LockReply("ERROR", false);
         } finally {
             pending.remove(requestId);
         }

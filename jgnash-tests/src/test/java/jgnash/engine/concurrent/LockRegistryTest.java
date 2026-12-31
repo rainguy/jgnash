@@ -123,4 +123,47 @@ class LockRegistryTest {
         assertFalse(registry.release("lock", null, true));
         assertFalse(registry.release("missing", "a:1", true));
     }
+
+    @Test
+    void activeLockNamesAreBoundedAndIdleEntriesAreReclaimed() {
+        final LockRegistry registry = new LockRegistry(1, 2);
+
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessA:1", true, 1000L));
+        assertEquals(LockRegistry.Result.BUSY, registry.acquire("l2", "sessA:2", false, 100L),
+                "a session must not hold an unbounded number of active lock names");
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l2", "sessB:1", true, 1000L));
+        assertEquals(LockRegistry.Result.BUSY, registry.acquire("l3", "sessC:1", true, 100L),
+                "total active lock entries must be bounded");
+        assertEquals(2, registry.trackedLocks());
+
+        assertTrue(registry.release("l1", "sessA:1", true));
+        assertEquals(1, registry.trackedLocks(), "released idle lock entries must be reclaimed");
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l3", "sessC:1", true, 1000L));
+        assertEquals(2, registry.trackedLocks());
+
+        assertEquals(1, registry.releaseSession("sessB"));
+        assertEquals(1, registry.trackedLocks());
+        assertEquals(1, registry.releaseSession("sessC"));
+        assertEquals(0, registry.trackedLocks());
+    }
+
+    @Test
+    void pendingAcquisitionNamesCountUntilTheRequestSettles() throws Exception {
+        final LockRegistry registry = new LockRegistry(1, 1);
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            assertEquals(LockRegistry.Result.OK, registry.acquire("held", "holder:1", true, 1000L));
+            final Future<LockRegistry.Result> waiter =
+                    executor.submit(() -> registry.acquire("held", "sessA:1", true, 5000L));
+            Thread.sleep(150L);
+            assertEquals(LockRegistry.Result.BUSY, registry.acquire("third", "sessB:1", true, 100L),
+                    "a pending acquisition's lock entry still counts against the total bound");
+            assertTrue(registry.release("held", "holder:1", true));
+            assertEquals(LockRegistry.Result.OK, waiter.get(3, TimeUnit.SECONDS));
+            assertTrue(registry.release("held", "sessA:1", true));
+            assertEquals(0, registry.trackedLocks());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
 }

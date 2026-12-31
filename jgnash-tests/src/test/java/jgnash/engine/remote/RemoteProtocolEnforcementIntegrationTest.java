@@ -140,12 +140,14 @@ class RemoteProtocolEnforcementIntegrationTest {
 
     @Test
     void replayWrongDirectionWrongSessionWrongChannelAndServerOnlyOpcodesAreRejected() throws Exception {
+        final String validMessage = "<Message><channel>TRANSACTION</channel>"
+                + "<event>TRANSACTION_ADD</event><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
         try (RawSession session = new RawSession()) {
-            final String valid = session.encode(RemoteOpcodes.BUS_MESSAGE, "<Message/>");
+            final String valid = session.encode(RemoteOpcodes.BUS_MESSAGE, validMessage);
             session.sendFrame(valid);
             final RemoteFrame broadcast = session.readFrame();
             assertEquals(RemoteOpcodes.BUS_MESSAGE, broadcast.opcode());
-            assertEquals(session.sessionId + " <Message/>",
+            assertEquals(session.sessionId + " " + validMessage,
                     RemoteProtocol.decodeUtf8(broadcast.payload(), LIMITS.maxMessageBytes()));
             // Replaying the exact frame/sequence must terminate the session
             session.sendFrame(valid);
@@ -154,19 +156,19 @@ class RemoteProtocolEnforcementIntegrationTest {
 
         try (RawSession session = new RawSession()) {
             session.sendFrame(session.encode('S', session.sessionId, 1, RemoteOpcodes.BUS_MESSAGE,
-                    RemoteProtocol.payloadUtf8("<Message/>")));
+                    RemoteProtocol.payloadUtf8(validMessage)));
             session.assertClosed();
         }
 
         try (RawSession session = new RawSession()) {
             session.sendFrame(session.encode('C', RemoteProtocol.newToken(), 1, RemoteOpcodes.BUS_MESSAGE,
-                    RemoteProtocol.payloadUtf8("<Message/>")));
+                    RemoteProtocol.payloadUtf8(validMessage)));
             session.assertClosed();
         }
 
         try (RawSession session = new RawSession()) {
             session.sendFrame(RemoteProtocol.encodeFrame(new RemoteFrame('C', RemoteChannel.LOCK,
-                    session.sessionId, 1, RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8("<Message/>")),
+                    session.sessionId, 1, RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8(validMessage)),
                     LIMITS.maxMessageBytes()));
             session.assertClosed();
         }

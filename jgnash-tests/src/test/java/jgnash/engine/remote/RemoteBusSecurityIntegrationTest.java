@@ -42,6 +42,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RemoteBusSecurityIntegrationTest {
 
+    private static final String VALID_MESSAGE_XML = "<Message><channel>TRANSACTION</channel>"
+            + "<event>TRANSACTION_ADD</event><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
+
     private static RemoteSecurityTestSupport support;
     private static final RemoteLimits LIMITS = RemoteLimits.defaults();
 
@@ -136,7 +139,8 @@ class RemoteBusSecurityIntegrationTest {
             assertNotNull(first.sessionId.get());
             assertNotNull(second.sessionId.get());
 
-            final String spoofedXml = "<Message><source>spoofed-source</source></Message>";
+            final String spoofedXml = "<Message><channel>TRANSACTION</channel><event>TRANSACTION_ADD</event>"
+                    + "<source>spoofed-source</source><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
             first.send(RemoteOpcodes.BUS_MESSAGE, spoofedXml);
 
             final RemoteFrame firstFrame = first.await(RemoteOpcodes.BUS_MESSAGE);
@@ -149,7 +153,8 @@ class RemoteBusSecurityIntegrationTest {
 
             assertEquals(spoofedXml, localEvents.poll(3, TimeUnit.SECONDS));
 
-            final String secondXml = "<Message><source>other</source></Message>";
+            final String secondXml = "<Message><channel>ACCOUNT</channel><event>ACCOUNT_MODIFY</event>"
+                    + "<source>other</source><MessageProperty>ACCOUNT</MessageProperty></Message>";
             second.send(RemoteOpcodes.BUS_MESSAGE, secondXml);
             final RemoteFrame fromSecond = first.await(RemoteOpcodes.BUS_MESSAGE);
             assertEquals(second.sessionId.get() + " " + secondXml,
@@ -177,8 +182,8 @@ class RemoteBusSecurityIntegrationTest {
             assertTrue(denied.connection.isConnected());
 
             // A bus-only client is still usable after a denied shutdown attempt
-            bystander.send(RemoteOpcodes.BUS_MESSAGE, "<Message/>");
-            assertEquals("<Message/>", localEvents.poll(3, TimeUnit.SECONDS));
+            bystander.send(RemoteOpcodes.BUS_MESSAGE, VALID_MESSAGE_XML);
+            assertEquals(VALID_MESSAGE_XML, localEvents.poll(3, TimeUnit.SECONDS));
 
             authorized.send(RemoteOpcodes.BUS_SHUTDOWN, "");
             final RemoteFrame okAck = authorized.await(RemoteOpcodes.BUS_SHUTDOWN_ACK);
@@ -209,6 +214,30 @@ class RemoteBusSecurityIntegrationTest {
         } finally {
             bus.setLocal();
         }
+    }
+
+    @Test
+    void localOnlySystemEventsAndDisallowedPropertiesAreRejected() throws Exception {
+        try (Client system = new Client(support.busOnlyClient)) {
+            assertTrue(system.connect());
+            system.send(RemoteOpcodes.BUS_MESSAGE,
+                    "<Message><channel>SYSTEM</channel><event>FILE_CLOSING</event></Message>");
+            assertTrue(system.closed.await(3, TimeUnit.SECONDS),
+                    "a SYSTEM lifecycle event must not be accepted over the message bus");
+        }
+        assertTrue(localEvents.isEmpty(), "rejected lifecycle events must not reach local listeners");
+        // Let the per-IP failed-authentication backoff after the protocol rejection elapse.
+        Thread.sleep(500L);
+
+        try (Client badProperty = new Client(support.busOnlyClient)) {
+            assertTrue(badProperty.connect());
+            badProperty.send(RemoteOpcodes.BUS_MESSAGE,
+                    "<Message><channel>ACCOUNT</channel><event>ACCOUNT_ADD</event>"
+                            + "<MessageProperty>CONFIG</MessageProperty></Message>");
+            assertTrue(badProperty.closed.await(3, TimeUnit.SECONDS),
+                    "a disallowed channel/event/property combination must be rejected");
+        }
+        assertTrue(localEvents.isEmpty());
     }
 
     @Test

@@ -192,7 +192,8 @@ public final class RemoteSecurityConfigLoader {
                     "failedAuthBackoffMaxMillis", "failedAuthBlockDurationMillis",
                     "maxDatabaseAttemptBurst", "databaseAttemptRefillMillis",
                     "maxDatabaseAttemptsInProgress", "databaseAttemptBackoffBaseMillis",
-                    "databaseAttemptBackoffMaxMillis", "maxLockPendingRequests", "maxLockWaitSeconds" -> true;
+                    "databaseAttemptBackoffMaxMillis", "maxLockPendingRequests", "maxLockWaitSeconds",
+                    "maxLockEntriesPerSession", "maxLockEntriesTotal" -> true;
             default -> false;
         };
     }
@@ -224,6 +225,8 @@ public final class RemoteSecurityConfigLoader {
                 case "databaseAttemptBackoffMaxMillis" -> builder.databaseAttemptBackoffMaxMillis(parseInt(value));
                 case "maxLockPendingRequests" -> builder.maxLockPendingRequests(parseInt(value));
                 case "maxLockWaitSeconds" -> builder.maxLockWaitSeconds(parseInt(value));
+                case "maxLockEntriesPerSession" -> builder.maxLockEntriesPerSession(parseInt(value));
+                case "maxLockEntriesTotal" -> builder.maxLockEntriesTotal(parseInt(value));
                 default -> throw new RemoteSecurityException("Unknown limit property: limits." + field);
             }
         } catch (final NumberFormatException e) {

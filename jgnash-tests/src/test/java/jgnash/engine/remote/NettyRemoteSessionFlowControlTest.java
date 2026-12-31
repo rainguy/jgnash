@@ -118,6 +118,51 @@ class NettyRemoteSessionFlowControlTest {
         }
     }
 
+
+    @Test
+    void lateSuccessfulWriteDuringGracefulCloseIsReportedAsCommitted() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(true, false, 700L)) {
+            final NettyRemoteSession session = fixture.session();
+            final boolean result = session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                    RemoteProtocol.payloadUtf8("OK"), 150L, () -> false);
+
+            assertTrue(result, "a submitted write that succeeds during close must be reported as committed");
+            assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
+            assertTrue(fixture.blocker().heldPromise.get().isSuccess());
+            awaitCondition(() -> session.pendingOutboundBytes() == 0L, 5_000L);
+            assertEquals(0L, session.pendingOutboundBytes());
+        }
+    }
+
+    @Test
+    void interruptionSettlesSubmittedWriteAndPreservesInterrupt() throws Exception {
+        try (ChannelFixture fixture = new ChannelFixture(true, false, 700L)) {
+            final NettyRemoteSession session = fixture.session();
+            final AtomicReference<Boolean> result = new AtomicReference<>();
+            final AtomicReference<Boolean> interruptPreserved = new AtomicReference<>();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Thread caller = new Thread(() -> {
+                try {
+                    result.set(session.sendFlowControlled("BUS_SHUTDOWN_ACK",
+                            RemoteProtocol.payloadUtf8("OK"), 150L, () -> false));
+                    interruptPreserved.set(Thread.currentThread().isInterrupted());
+                } catch (final Throwable t) {
+                    failure.set(t);
+                }
+            }, "netty-flow-control-interrupt-test");
+            caller.start();
+            assertTrue(fixture.blocker().writeSeen.await(5, TimeUnit.SECONDS));
+            Thread.sleep(250L);
+            caller.interrupt();
+            caller.join(5_000L);
+            assertTrue(!caller.isAlive(), "interrupted flow-controlled send must settle");
+            assertTrue(failure.get() == null, "interrupted send must not escape with an exception");
+            assertTrue(Boolean.TRUE.equals(result.get()),
+                    "an in-flight write that succeeds must still report its terminal outcome");
+            assertTrue(Boolean.TRUE.equals(interruptPreserved.get()), "interrupt status must be preserved");
+        }
+    }
+
     private static void awaitCondition(final BooleanSupplier condition, final long timeoutMillis)
             throws InterruptedException {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
@@ -137,7 +182,12 @@ class NettyRemoteSessionFlowControlTest {
         private final NettyRemoteSession session;
 
         private ChannelFixture(final boolean holdWrites, final boolean ignoreHeldOnClose) throws Exception {
-            blocker = new HoldingOutboundHandler(holdWrites, ignoreHeldOnClose);
+            this(holdWrites, ignoreHeldOnClose, 0L);
+        }
+
+        private ChannelFixture(final boolean holdWrites, final boolean ignoreHeldOnClose,
+                               final long gracefulCloseDelayMillis) throws Exception {
+            blocker = new HoldingOutboundHandler(holdWrites, ignoreHeldOnClose, gracefulCloseDelayMillis);
 
             final ServerBootstrap serverBootstrap = new ServerBootstrap();
             serverBootstrap.group(serverGroup)
@@ -194,13 +244,16 @@ class NettyRemoteSessionFlowControlTest {
     private static final class HoldingOutboundHandler extends ChannelOutboundHandlerAdapter {
         private final boolean holdWrites;
         private final boolean ignoreHeldOnClose;
+        private final long gracefulCloseDelayMillis;
         private final AtomicInteger writes = new AtomicInteger();
         private final CountDownLatch writeSeen = new CountDownLatch(1);
         private final AtomicReference<ChannelPromise> heldPromise = new AtomicReference<>();
 
-        private HoldingOutboundHandler(final boolean holdWrites, final boolean ignoreHeldOnClose) {
+        private HoldingOutboundHandler(final boolean holdWrites, final boolean ignoreHeldOnClose,
+                                       final long gracefulCloseDelayMillis) {
             this.holdWrites = holdWrites;
             this.ignoreHeldOnClose = ignoreHeldOnClose;
+            this.gracefulCloseDelayMillis = gracefulCloseDelayMillis;
         }
 
         @Override
@@ -217,6 +270,13 @@ class NettyRemoteSessionFlowControlTest {
         @Override
         public void close(final ChannelHandlerContext ctx, final ChannelPromise promise) {
             final ChannelPromise held = heldPromise.get();
+            if (held != null && gracefulCloseDelayMillis > 0L) {
+                ctx.executor().schedule(() -> {
+                    held.trySuccess();
+                    ctx.close(promise);
+                }, gracefulCloseDelayMillis, TimeUnit.MILLISECONDS);
+                return;
+            }
             if (held != null && !ignoreHeldOnClose) {
                 held.tryFailure(new ClosedChannelException());
             }

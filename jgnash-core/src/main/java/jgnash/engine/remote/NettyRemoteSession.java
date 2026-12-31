@@ -41,7 +41,6 @@ final class NettyRemoteSession implements RemoteSession {
     private static final int WRITE_QUEUED = 0;
     private static final int WRITE_SUBMITTED = 1;
     private static final int WRITE_CANCELLED = 2;
-    private static final long WRITE_CLOSE_SETTLE_MILLIS = 500L;
 
     private final ChannelHandlerContext context;
     private final RemoteChannel channel;
@@ -195,7 +194,16 @@ final class NettyRemoteSession implements RemoteSession {
                 written.get(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100L)), TimeUnit.NANOSECONDS);
             } catch (final TimeoutException ignored) {
                 // poll cancellation and deadline
+            } catch (final InterruptedException e) {
+                // Interruption must not abandon an in-flight frame: settle it through the same
+                // terminal transport decision, then preserve the interrupt for the caller.
+                final boolean result = cancelOrAwaitSubmitted(writeState, written, releaseOnce);
+                Thread.currentThread().interrupt();
+                return result;
             } catch (final ExecutionException e) {
+                if (e.getCause() instanceof WriteCancelledException) {
+                    return false;
+                }
                 throw new RemoteSecurityException("Remote write failed", e.getCause());
             }
         }
@@ -207,6 +215,9 @@ final class NettyRemoteSession implements RemoteSession {
                 return false;
             }
             throw new RemoteSecurityException("Remote write failed", e.getCause());
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return written.isDone() && !written.isCompletedExceptionally();
         }
     }
 
@@ -217,24 +228,41 @@ final class NettyRemoteSession implements RemoteSession {
             written.completeExceptionally(new WriteCancelledException());
             return false;
         }
-        // The frame has already been handed to the event loop and may have reached the transport.
-        // Close the connection so no queued or unflushed write can run later, then make a single
-        // terminal decision from the actual write outcome. A concurrent successful write is
-        // reported as committed; a failed or still-unsettled write is reported as aborted only
-        // after the transport is closed, so a late frame cannot arrive as OK after an abort.
-        context.close();
+        // The frame has already been handed to the event loop and may reach the transport even
+        // after close is requested (for example a graceful TLS close flushing buffered bytes).
+        // Request close and then wait for one terminal transport decision: either the actual write
+        // future settles (success -> committed, failure -> aborted), or the transport is fully
+        // closed while the write promise is still unresolved (it can no longer be delivered).
+        // Never report an abort while a successful delivery is still possible, and never let an
+        // interrupt escape without settling the outcome.
+        final ChannelFuture closeFuture = context.close();
         boolean interrupted = false;
         try {
             while (true) {
+                if (written.isDone()) {
+                    try {
+                        written.get();
+                        return true;
+                    } catch (final ExecutionException e) {
+                        return false;
+                    } catch (final InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                if (closeFuture.isDone() && !context.channel().isActive()) {
+                    if (written.isDone()) {
+                        continue;
+                    }
+                    return false;
+                }
                 try {
-                    written.get(WRITE_CLOSE_SETTLE_MILLIS, TimeUnit.MILLISECONDS);
-                    return true;
-                } catch (final TimeoutException e) {
+                    written.get(100L, TimeUnit.MILLISECONDS);
+                } catch (final TimeoutException ignored) {
+                    // poll the close state as well
+                } catch (final ExecutionException e) {
                     return false;
                 } catch (final InterruptedException e) {
                     interrupted = true;
-                } catch (final ExecutionException e) {
-                    return false;
                 }
             }
         } finally {

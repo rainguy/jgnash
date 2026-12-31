@@ -60,6 +60,7 @@ public class AttachmentStore {
     private static final String TEMP_SUFFIX = ".tmp";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Set<Path> ACTIVE_TEMP_PATHS = ConcurrentHashMap.newKeySet();
+    private static final Set<Path> ACTIVE_TARGET_PATHS = ConcurrentHashMap.newKeySet();
 
     private final Path configuredRoot;
     private final RemoteLimits limits;
@@ -197,15 +198,48 @@ public class AttachmentStore {
             throw new IOException("Attachment size exceeds the configured maximum");
         }
         final Path target = resolveTarget(root, name);
-        rejectUnsafeExistingTarget(target);
-
-        final Path tempPath = createTempFile(root);
-        final UploadHandle handle = createUploadHandle(name, tempPath, openTempChannel(tempPath), declaredSize);
-        if (activeUploads.putIfAbsent(name, handle) != null) {
-            handle.abort();
+        final Path normalizedTarget = target.toAbsolutePath().normalize();
+        if (!ACTIVE_TARGET_PATHS.add(normalizedTarget)) {
             throw new IOException("Attachment upload is already in progress");
         }
-        return handle;
+        Path tempPath = null;
+        FileChannel channel = null;
+        UploadHandle handle = null;
+        try {
+            rejectUnsafeExistingTarget(target);
+            tempPath = createTempFile(root);
+            channel = openTempChannel(tempPath);
+            handle = createUploadHandle(name, tempPath, channel, declaredSize);
+            if (activeUploads.putIfAbsent(name, handle) != null) {
+                handle.abort();
+                handle = null;
+                throw new IOException("Attachment upload is already in progress");
+            }
+            return handle;
+        } catch (final IOException | RuntimeException e) {
+            if (handle != null) {
+                handle.abort();
+            } else {
+                if (channel != null) {
+                    try {
+                        channel.close();
+                    } catch (final IOException ignored) {
+                        // best effort cleanup
+                    }
+                }
+                if (tempPath != null) {
+                    final Path normalizedTemp = tempPath.toAbsolutePath().normalize();
+                    try {
+                        Files.deleteIfExists(tempPath);
+                    } catch (final IOException ignored) {
+                        // best effort cleanup
+                    }
+                    ACTIVE_TEMP_PATHS.remove(normalizedTemp);
+                }
+                ACTIVE_TARGET_PATHS.remove(normalizedTarget);
+            }
+            throw e instanceof IOException io ? io : new IOException("Unable to open attachment upload", e);
+        }
     }
 
     protected UploadHandle createUploadHandle(final String name, final Path tempPath, final FileChannel channel,
@@ -223,9 +257,14 @@ public class AttachmentStore {
                 token.append(Character.forDigit(value & 0xf, 16));
             }
             final Path candidate = root.resolve(TEMP_PREFIX + token + TEMP_SUFFIX);
+            final Path normalized = candidate.toAbsolutePath().normalize();
+            if (!ACTIVE_TEMP_PATHS.add(normalized)) {
+                continue;
+            }
             if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
                 return candidate;
             }
+            ACTIVE_TEMP_PATHS.remove(normalized);
         }
         throw new IOException("Unable to allocate a temporary attachment file");
     }
@@ -238,10 +277,17 @@ public class AttachmentStore {
         }
         final Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
                 LinkOption.NOFOLLOW_LINKS);
+        final Path normalized = tempPath.toAbsolutePath().normalize();
+        ACTIVE_TEMP_PATHS.add(normalized);
         try {
             return FileChannel.open(tempPath, options, attributes.toArray(new FileAttribute<?>[0]));
         } catch (final IOException | RuntimeException e) {
-            Files.deleteIfExists(tempPath);
+            try {
+                Files.deleteIfExists(tempPath);
+            } catch (final IOException ignored) {
+                // best effort cleanup
+            }
+            ACTIVE_TEMP_PATHS.remove(normalized);
             throw e instanceof IOException io ? io : new IOException("Unable to create temporary attachment", e);
         }
     }
@@ -270,6 +316,9 @@ public class AttachmentStore {
         final Path root = ensureRoot();
         validateFileName(name, limits.maxAttachmentPathBytes());
         final Path target = resolveTarget(root, name);
+        if (ACTIVE_TARGET_PATHS.contains(target.toAbsolutePath().normalize())) {
+            throw new IOException("Attachment is being finalized");
+        }
         if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
@@ -355,6 +404,7 @@ public class AttachmentStore {
         private final AttachmentStore store;
         private final String name;
         private final Path tempPath;
+        private final Path targetPath;
         private final FileChannel channel;
         private final long declaredSize;
         private final java.util.concurrent.atomic.AtomicInteger state =
@@ -370,9 +420,11 @@ public class AttachmentStore {
             this.store = store;
             this.name = name;
             this.tempPath = tempPath;
+            this.targetPath = store.realRoot.resolve(name).toAbsolutePath().normalize();
             this.channel = channel;
             this.declaredSize = declaredSize;
             ACTIVE_TEMP_PATHS.add(tempPath.toAbsolutePath().normalize());
+            ACTIVE_TARGET_PATHS.add(targetPath);
         }
 
         public String name() {
@@ -447,6 +499,7 @@ public class AttachmentStore {
                 if (finished) {
                     store.removeActiveUpload(name, this);
                     ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
+                    ACTIVE_TARGET_PATHS.remove(targetPath);
                     physicalCleanupStarted.set(true);
                     physicalCleanupDone.countDown();
                 }
@@ -500,6 +553,7 @@ public class AttachmentStore {
             } finally {
                 store.removeActiveUpload(name, this);
                 ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
+                ACTIVE_TARGET_PATHS.remove(targetPath);
                 physicalCleanupDone.countDown();
             }
         }

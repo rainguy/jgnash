@@ -43,7 +43,9 @@ public record RemoteLimits(
         int databaseAttemptBackoffBaseMillis,
         int databaseAttemptBackoffMaxMillis,
         int maxLockPendingRequests,
-        int maxLockWaitSeconds) {
+        int maxLockWaitSeconds,
+        int maxLockEntriesPerSession,
+        int maxLockEntriesTotal) {
 
     public RemoteLimits {
         positive(maxConnectionsTotal, "maxConnectionsTotal");
@@ -69,6 +71,8 @@ public record RemoteLimits(
         positive(databaseAttemptBackoffMaxMillis, "databaseAttemptBackoffMaxMillis");
         positive(maxLockPendingRequests, "maxLockPendingRequests");
         positive(maxLockWaitSeconds, "maxLockWaitSeconds");
+        positive(maxLockEntriesPerSession, "maxLockEntriesPerSession");
+        positive(maxLockEntriesTotal, "maxLockEntriesTotal");
         if (failedAuthBackoffMaxMillis < failedAuthBackoffBaseMillis) {
             throw new IllegalArgumentException("failedAuthBackoffMaxMillis must be >= base");
         }
@@ -121,6 +125,8 @@ public record RemoteLimits(
         private int databaseAttemptBackoffMaxMillis = 30_000;
         private int maxLockPendingRequests = 64;
         private int maxLockWaitSeconds = 90;
+        private int maxLockEntriesPerSession = 256;
+        private int maxLockEntriesTotal = 4096;
 
         private Builder() {
         }
@@ -240,6 +246,16 @@ public record RemoteLimits(
             return this;
         }
 
+        public Builder maxLockEntriesPerSession(final int value) {
+            this.maxLockEntriesPerSession = value;
+            return this;
+        }
+
+        public Builder maxLockEntriesTotal(final int value) {
+            this.maxLockEntriesTotal = value;
+            return this;
+        }
+
         public RemoteLimits build() {
             return new RemoteLimits(maxConnectionsTotal, maxConnectionsPerChannel, maxConnectionsPerIp,
                     maxUnauthenticatedHandshakes, handshakeTimeoutMillis, heartbeatIntervalMillis,
@@ -248,7 +264,8 @@ public record RemoteLimits(
                     failedAuthBackoffBaseMillis, failedAuthBackoffMaxMillis, failedAuthBlockDurationMillis,
                     maxDatabaseAttemptBurst, databaseAttemptRefillMillis, maxDatabaseAttemptsInProgress,
                     databaseAttemptBackoffBaseMillis, databaseAttemptBackoffMaxMillis,
-                    maxLockPendingRequests, maxLockWaitSeconds);
+                    maxLockPendingRequests, maxLockWaitSeconds, maxLockEntriesPerSession,
+                    maxLockEntriesTotal);
         }
     }
 }

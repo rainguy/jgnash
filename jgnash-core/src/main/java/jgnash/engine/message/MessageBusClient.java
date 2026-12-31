@@ -172,6 +172,13 @@ class MessageBusClient {
     }
 
     void sendRemoteMessage(final Message message) {
+        try {
+            RemoteMessageXmlValidator.validateRemoteMessage(message.getChannel(), message.getEvent(),
+                    message.propertyKeys());
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.FINE, "Local-only or non-remote message was not sent: {0}", message.getEvent());
+            return;
+        }
         final CharArrayWriter writer = new CharArrayWriter();
         xstream.marshal(message, new CompactWriter(writer));
         final String xml = writer.toString();
@@ -205,6 +212,8 @@ class MessageBusClient {
                 logger.warning("Remote message XML did not contain a message");
                 return;
             }
+            RemoteMessageXmlValidator.validateRemoteMessage(message.getChannel(), message.getEvent(),
+                    message.propertyKeys());
             final Engine engine = EngineFactory.getEngine(name);
             if (engine == null) {
                 logger.fine("No engine is open for remote message refresh");
@@ -307,6 +316,13 @@ class MessageBusClient {
      * @param message Message to process and send
      */
     private void processRemoteMessage(final Message message, final Engine engine) {
+        try {
+            RemoteMessageXmlValidator.validateRemoteMessage(message.getChannel(), message.getEvent(),
+                    message.propertyKeys());
+        } catch (final RemoteSecurityException e) {
+            logger.warning("Rejected remote message that is not allowed for remote delivery");
+            return;
+        }
         logger.fine("processing a remote message");
 
         if (message.getChannel() == MessageChannel.ACCOUNT) {

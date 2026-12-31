@@ -104,6 +104,13 @@ public class Message implements Serializable, Cloneable {
         return source;
     }
 
+    java.util.Set<MessageProperty> propertyKeys() {
+        if (properties == null || properties.isEmpty()) {
+            return java.util.Set.of();
+        }
+        return java.util.Set.copyOf(properties.keySet());
+    }
+
     void setRemote() {
         remote = true;
     }

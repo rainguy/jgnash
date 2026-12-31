@@ -2654,6 +2654,22 @@ public class Engine {
         return getTransactionDAO().getTransactionByUuid(uuid);
     }
 
+    /**
+     * Replaces the stored attachment file name of an existing transaction.
+     *
+     * @param uuid transaction identifier
+     * @param attachment replacement attachment file name
+     * @return {@code true} if the transaction was updated
+     */
+    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
+        dataLock.writeLock().lock();
+        try {
+            return getTransactionDAO().updateTransactionAttachment(uuid, attachment);
+        } finally {
+            dataLock.writeLock().unlock();
+        }
+    }
+
     private void postTransactionAdd(final Transaction transaction, final boolean result) {
 
         for (Account a : transaction.getAccounts()) {

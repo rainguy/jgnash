@@ -180,6 +180,24 @@ final class NettyRemoteSession implements RemoteSession {
                 releaseOutbound(reservedBytes);
             }
         };
+        // Tie the reservation to confirmed terminal channel teardown. A write promise that is
+        // never completed (for example a stalled event loop or a dropped outbound promise)
+        // must not retain its reservation after the transport has actually closed. The
+        // listener is removed as soon as the write settles so long-lived connections do not
+        // accumulate one close listener per frame.
+        final ChannelFuture closeFuture = context.channel().closeFuture();
+        final io.netty.channel.ChannelFutureListener closeListener = ignored -> {
+            releaseOnce.run();
+            if (!written.isDone()) {
+                written.completeExceptionally(new WriteCancelledException());
+            }
+        };
+        closeFuture.addListener(closeListener);
+        written.whenComplete((ignored, error) -> {
+            if (!closeFuture.isDone()) {
+                closeFuture.removeListener(closeListener);
+            }
+        });
         final AtomicInteger writeState = new AtomicInteger(WRITE_QUEUED);
         try {
             context.executor().execute(() -> {

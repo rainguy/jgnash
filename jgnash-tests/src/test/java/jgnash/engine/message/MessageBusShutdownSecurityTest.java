@@ -203,6 +203,116 @@ class MessageBusShutdownSecurityTest {
         }
     }
 
+    @Test
+    void localEventsStayFifoAndOffProducerThreadWhileRemoteHandoffIsSaturated() throws Exception {
+        final MessageBus bus = MessageBus.getInstance("fifo-saturation-test");
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger processed = new AtomicInteger();
+        final List<String> tracked = new CopyOnWriteArrayList<>();
+        final java.util.concurrent.atomic.AtomicReference<Thread> localRunner =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final Thread producer = Thread.currentThread();
+        final MessageListener listener = message -> {
+            final String source = message.getSource();
+            if (source.endsWith("-block")) {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else if (source.contains("-local")) {
+                localRunner.set(Thread.currentThread());
+            }
+            if (source.endsWith("-tracked")) {
+                tracked.add(source);
+            }
+            processed.incrementAndGet();
+        };
+        bus.registerListener(listener, MessageChannel.TAG);
+        try {
+            final Message blocking = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-0000000000b1-block");
+            final Message first = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-000000000001-tracked");
+            final Message second = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-000000000002-tracked");
+            final Message filler = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-0000000000f0");
+            final Message local = new Message(MessageChannel.TAG, ChannelEvent.TAG_ADD,
+                    "00000000-0000-0000-0000-000000000003-local-tracked");
+
+            assertTrue(bus.fireRemoteEvent(blocking));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(bus.fireRemoteEvent(first));
+            assertTrue(bus.fireRemoteEvent(second));
+            int acceptedFillers = 0;
+            while (acceptedFillers < 254 && bus.fireRemoteEvent(filler)) {
+                acceptedFillers++;
+            }
+            assertEquals(254, acceptedFillers,
+                    "remote handoff must admit the remaining bounded slots");
+            assertFalse(bus.fireRemoteEvent(filler),
+                    "further remote events must be rejected once the remote handoff is saturated");
+
+            final java.util.concurrent.Future<Void> localFuture = bus.fireEvent(local);
+            assertFalse(localFuture.isDone(),
+                    "a local event must not execute inline on the producer thread while the dispatcher is busy");
+            assertTrue(localRunner.get() == null,
+                    "the local listener must not run before previously queued events");
+            assertTrue(tracked.isEmpty(),
+                    "no queued event may overtake the blocked head event");
+
+            release.countDown();
+            localFuture.get(10, TimeUnit.SECONDS);
+            awaitCondition(() -> processed.get() == 258, 10_000L);
+            assertEquals(List.of(
+                            "00000000-0000-0000-0000-000000000001-tracked",
+                            "00000000-0000-0000-0000-000000000002-tracked",
+                            "00000000-0000-0000-0000-000000000003-local-tracked"),
+                    tracked,
+                    "single FIFO dispatcher must preserve remote-before-local ordering");
+            assertTrue(localRunner.get() != null && localRunner.get() != producer,
+                    "local event listeners must never run on the producer thread");
+        } finally {
+            release.countDown();
+            bus.unregisterListener(listener, MessageChannel.TAG);
+        }
+    }
+
+    @Test
+    void lateBusFailureAfterSessionCloseDoesNotReinsertTerminatedState() throws Exception {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        server.addLocalListener(message -> {
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("late listener failure");
+        });
+        final FakeShutdownSession session = new FakeShutdownSession(
+                RemoteSession.FlowWriteResult.COMMITTED, false);
+        final RemoteFrame valid = new RemoteFrame('C', RemoteChannel.BUS, "late-failure-session", 1L,
+                RemoteOpcodes.BUS_MESSAGE, RemoteProtocol.payloadUtf8(VALID_MESSAGE_XML));
+        try {
+            server.processFrame(session, valid);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            server.sessionClosed(session);
+            assertEquals(0, server.trackedSessionStates(),
+                    "closing a session must remove its tracked state immediately");
+            release.countDown();
+            awaitCondition(() -> session.protocolFailures.get() == 1, 5_000L);
+            assertEquals(0, server.trackedSessionStates(),
+                    "a late failure must not leave a permanent marker for a disconnected session");
+        } finally {
+            release.countDown();
+        }
+    }
+
     private static void awaitCondition(final BooleanSupplier condition, final long timeoutMillis)
             throws InterruptedException {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);

@@ -40,6 +40,7 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.util.concurrent.GlobalEventExecutor;
+import jgnash.engine.Engine;
 import jgnash.engine.remote.RemoteChannel;
 import jgnash.engine.remote.RemoteConnectionLimiter;
 import jgnash.engine.remote.RemoteFrame;
@@ -248,8 +249,29 @@ public final class AttachmentTransferServer {
         return attachmentManager;
     }
 
+    /**
+     * Migrates legacy attachment names in the store and ledger into the portable ASCII
+     * namespace before the secure attachment server starts accepting clients.
+     */
+    public void migrateLegacyAttachmentNames(final Engine engine) throws IOException {
+        if (engine == null) {
+            throw new IOException("Engine is required for attachment name migration");
+        }
+        AttachmentMigration.migrate(store, engine);
+    }
+
     int pendingCleanups() {
         return pendingCleanups.get();
+    }
+
+    static boolean hasRootRuntime(final AttachmentStore store) {
+        final String key = store == null ? null : store.rootIdentity();
+        if (key == null) {
+            return false;
+        }
+        synchronized (ROOT_RUNTIME_LOCK) {
+            return ROOT_RUNTIMES.containsKey(key);
+        }
     }
 
     public boolean startServer() {
@@ -358,17 +380,39 @@ public final class AttachmentTransferServer {
         }
         final boolean drained = drainSessionExecutors();
         shutdownCleanupExecutor();
-        store.cleanupTemporaryFiles();
         final RootRuntime releasedRuntime = runtime;
         runtime = null;
-        if (releasedRuntime != null) {
-            releaseRootRuntime(releasedRuntime);
-        }
-        if (drained) {
-            logger.info("Secure attachment server stopped");
-        } else {
-            logger.warning("Secure attachment server stopped with unresolved session finalizers; "
-                    + "their staging files remain protected");
+        // The staging sweep can block on slow or hostile filesystems; run it asynchronously
+        // while retaining the root runtime accounting until it completes so a restart cannot
+        // observe a half-swept root or evict the runtime prematurely.
+        scheduleStagingSweep(releasedRuntime, drained);
+    }
+
+    private void scheduleStagingSweep(final RootRuntime retainedRuntime, final boolean drained) {
+        final Runnable sweep = () -> {
+            try {
+                store.cleanupTemporaryFiles();
+            } catch (final RuntimeException e) {
+                logger.log(Level.WARNING, "Attachment staging sweep failed during shutdown", e);
+            } finally {
+                releaseRootRuntime(retainedRuntime);
+                if (drained) {
+                    logger.info("Secure attachment server stopped");
+                } else {
+                    logger.warning("Secure attachment server stopped with unresolved session finalizers; "
+                            + "their staging files remain protected");
+                }
+            }
+        };
+        try {
+            OVERFLOW_CLEANUP.execute(sweep);
+        } catch (final RuntimeException e) {
+            try {
+                Thread.ofVirtual().name("jGnash Attachment Staging Sweep").start(sweep);
+            } catch (final RuntimeException fallback) {
+                logger.log(Level.WARNING, "Unable to schedule attachment staging sweep", fallback);
+                sweep.run();
+            }
         }
     }
 
@@ -424,14 +468,21 @@ public final class AttachmentTransferServer {
 
     private void shutdownCleanupExecutor() {
         final ExecutorService current;
+        final List<Runnable> deferred = new ArrayList<>();
         synchronized (cleanupShutdownLock) {
             current = cleanupExecutor;
             cleanupExecutor = null;
+            if (current != null) {
+                current.shutdown();
+            }
+            Runnable task;
+            while ((task = deferredCleanups.poll()) != null) {
+                deferred.add(task);
+            }
         }
-        if (current != null) {
-            current.shutdown();
+        for (final Runnable task : deferred) {
+            submitOverflowCleanup(task);
         }
-        drainDeferredCleanups();
         if (current != null) {
             try {
                 if (!current.awaitTermination(sessionDrainTimeoutMillis, TimeUnit.MILLISECONDS)) {
@@ -471,13 +522,6 @@ public final class AttachmentTransferServer {
         }
     }
 
-    private void drainDeferredCleanups() {
-        Runnable task;
-        while ((task = deferredCleanups.poll()) != null) {
-            submitOverflowCleanup(task);
-        }
-    }
-
     private void submitOverflowCleanup(final Runnable task) {
         try {
             OVERFLOW_CLEANUP.execute(task);
@@ -505,26 +549,30 @@ public final class AttachmentTransferServer {
                 pendingCleanups.decrementAndGet();
             }
         };
-        final ExecutorService executor;
+        boolean defer;
         synchronized (cleanupShutdownLock) {
-            executor = cleanupExecutor;
-        }
-        if (executor == null || executor.isShutdown()) {
-            submitOverflowCleanup(wrapped);
-            return true;
-        }
-        try {
-            executor.execute(wrapped);
-            return true;
-        } catch (final RejectedExecutionException e) {
-            if (executor.isShutdown()) {
-                submitOverflowCleanup(wrapped);
-                return true;
+            final ExecutorService executor = cleanupExecutor;
+            if (executor != null) {
+                try {
+                    executor.execute(wrapped);
+                    return true;
+                } catch (final RejectedExecutionException e) {
+                    if (!executor.isShutdown()) {
+                        deferredCleanups.add(wrapped);
+                        logger.warning("Attachment cleanup queue is full; deferred cleanup retained for shutdown drain");
+                        return false;
+                    }
+                }
             }
-            deferredCleanups.add(wrapped);
-            logger.warning("Attachment cleanup queue is full; deferred cleanup retained for shutdown drain");
-            return false;
+            // The executor is absent or already closed for submission; hand the task to the
+            // overflow pool while still holding the shutdown lock so a concurrent shutdown
+            // drain cannot miss a task that was deferred just as shutdown began.
+            defer = true;
         }
+        if (defer) {
+            submitOverflowCleanup(wrapped);
+        }
+        return true;
     }
 
     private final class AttachmentServerDelegate implements RemoteServerDelegate {

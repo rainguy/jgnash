@@ -22,7 +22,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -31,7 +30,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -61,10 +62,12 @@ public class MessageBus {
     private final ConcurrentMap<MessageChannel, Set<WeakReference<MessageListener>>> map = new ConcurrentHashMap<>();
 
     private static final int MAX_PENDING_EVENTS = 256;
+    // A single FIFO dispatcher preserves listener order across local and network events. Local
+    // events are always admitted asynchronously; network-origin admission is explicitly bounded.
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(MAX_PENDING_EVENTS),
-            new DefaultDaemonThreadFactory("Message Bus Executor"),
-            new ThreadPoolExecutor.AbortPolicy());
+            new LinkedBlockingQueue<>(),
+            new DefaultDaemonThreadFactory("Message Bus Executor"));
+    private final AtomicInteger pendingRemoteEvents = new AtomicInteger();
 
     private volatile MessageBusClient messageBusClient = null;
 
@@ -271,27 +274,30 @@ public class MessageBus {
      */
     public Future<Void> fireEvent(final Message message) {
         final Runnable dispatch = createDispatchTask(message);
-        try {
-            return pool.submit(Executors.callable(dispatch, null));
-        } catch (final RejectedExecutionException e) {
-            // Bounded listener handoff: apply backpressure by running the event on the caller
-            // when the bounded queue is saturated instead of accumulating unbounded work.
-            dispatch.run();
-            return CompletableFuture.completedFuture(null);
-        }
+        return pool.submit(Executors.callable(dispatch, null));
     }
 
     /**
      * Submits a network-origin event to the bounded listener handoff queue without blocking.
+     * The event is dispatched asynchronously on the same single FIFO dispatcher as local events.
      *
      * @param message remote message to dispatch
      * @return {@code true} when queued; {@code false} when the bounded handoff queue is saturated
      */
     boolean fireRemoteEvent(final Message message) {
+        if (pendingRemoteEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
+            pendingRemoteEvents.decrementAndGet();
+            return false;
+        }
+        final Runnable dispatch = createDispatchTask(message);
         try {
-            pool.submit(createDispatchTask(message));
+            pool.execute(() -> {
+                pendingRemoteEvents.decrementAndGet();
+                dispatch.run();
+            });
             return true;
         } catch (final RejectedExecutionException e) {
+            pendingRemoteEvents.decrementAndGet();
             return false;
         }
     }

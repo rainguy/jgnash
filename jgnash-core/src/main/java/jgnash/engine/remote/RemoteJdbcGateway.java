@@ -18,18 +18,29 @@
 package jgnash.engine.remote;
 
 import java.security.cert.X509Certificate;
+import java.net.InetSocketAddress;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import jgnash.util.DefaultDaemonThreadFactory;
 import javax.net.ssl.SSLSession;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
@@ -69,7 +80,33 @@ public final class RemoteJdbcGateway {
     private final ChannelGroup channels = new DefaultChannelGroup("jdbc-gateway", GlobalEventExecutor.INSTANCE);
     private final Object identityFenceLock = new Object();
     private final Map<String, Set<GatewayRelayHandler>> activeRelays = new HashMap<>();
-    private final Set<String> fencingIdentities = new HashSet<>();
+    private final Map<String, FenceState> identityFences = new HashMap<>();
+    private final BackendSessionBarrier backendSessionBarrier;
+    private final ExecutorService fenceExecutor = Executors.newCachedThreadPool(
+            new DefaultDaemonThreadFactory("jGnash JDBC Gateway Fence"));
+
+    /**
+     * Confirms that a database backend session for the gateway's local backend socket port has
+     * finished closing or rolling back on the database server.
+     */
+    @FunctionalInterface
+    public interface BackendSessionBarrier {
+        boolean isTerminated(int localPort) throws Exception;
+    }
+
+    private static final class FenceState {
+        private final String fingerprint;
+        private final List<GatewayRelayHandler> relays = new ArrayList<>();
+        private final List<Runnable> confirmed = new ArrayList<>();
+        private final List<Consumer<Throwable>> failed = new ArrayList<>();
+        private boolean failureNotified;
+        private boolean failedPermanently;
+        private Throwable permanentFailure;
+
+        private FenceState(final String fingerprint) {
+            this.fingerprint = fingerprint;
+        }
+    }
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -78,12 +115,20 @@ public final class RemoteJdbcGateway {
     public RemoteJdbcGateway(final int listenPort, final String backendHost, final int backendPort,
                              final RemoteSecurityContext security, final RemoteConnectionLimiter limiter,
                              final RemoteDatabaseAttemptThrottle throttle) {
+        this(listenPort, backendHost, backendPort, security, limiter, throttle, null);
+    }
+
+    public RemoteJdbcGateway(final int listenPort, final String backendHost, final int backendPort,
+                             final RemoteSecurityContext security, final RemoteConnectionLimiter limiter,
+                             final RemoteDatabaseAttemptThrottle throttle,
+                             final BackendSessionBarrier backendSessionBarrier) {
         this.listenPort = listenPort;
         this.backendHost = backendHost;
         this.backendPort = backendPort;
         this.security = security;
         this.limiter = limiter;
         this.throttle = throttle;
+        this.backendSessionBarrier = backendSessionBarrier;
     }
 
     public synchronized void start() throws RemoteSecurityException {
@@ -140,46 +185,169 @@ public final class RemoteJdbcGateway {
 
     /**
      * Terminates all active JDBC relay connections authenticated as the given certificate
-     * identity and waits up to the timeout for their teardown. Relay registration is rejected
-     * while the identity is fenced.
+     * identity and waits up to the timeout for their backend database work to terminate.
+     * Relay registration is rejected while the identity is fenced. A timeout returns
+     * {@code false} and keeps the identity fenced until the background confirmation completes.
      *
-     * @return {@code true} if all affected relays terminated within the timeout
+     * @return {@code true} if all affected database work terminated within the timeout
      */
     public boolean fenceIdentity(final String fingerprint, final long timeoutMillis) {
         if (fingerprint == null) {
             return true;
         }
-        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
-        final Set<GatewayRelayHandler> relays = new HashSet<>();
-        synchronized (identityFenceLock) {
-            fencingIdentities.add(fingerprint);
-            final Set<GatewayRelayHandler> active = activeRelays.get(fingerprint);
-            if (active != null) {
-                relays.addAll(active);
-            }
-        }
-        boolean terminatedAll = true;
+        final CompletableFuture<Boolean> result = new CompletableFuture<>();
+        fenceIdentity(fingerprint, timeoutMillis, () -> result.complete(true),
+                error -> result.completeExceptionally(error));
         try {
-            for (final GatewayRelayHandler relay : relays) {
-                relay.terminateForFence();
+            return result.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
+        } catch (final TimeoutException e) {
+            return false;
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (final ExecutionException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Asynchronously fences an identity. Callbacks are invoked off the caller's thread.
+     * {@code confirmed} runs only after all affected database backend sessions have terminated;
+     * {@code failed} reports timeout or a fencing error while the fence and closed-session locks
+     * remain retained (fail closed).
+     */
+    public void fenceIdentity(final String fingerprint, final long timeoutMillis,
+                              final Runnable confirmed, final Consumer<Throwable> failed) {
+        if (fingerprint == null) {
+            if (confirmed != null) {
+                confirmed.run();
             }
-            for (final GatewayRelayHandler relay : relays) {
-                final long remaining = deadline - System.nanoTime();
-                if (!relay.awaitTerminated(remaining)) {
-                    terminatedAll = false;
+            return;
+        }
+        FenceState newState = null;
+        Throwable permanentFailure = null;
+        synchronized (identityFenceLock) {
+            FenceState existing = identityFences.get(fingerprint);
+            if (existing == null) {
+                existing = new FenceState(fingerprint);
+                final Set<GatewayRelayHandler> active = activeRelays.get(fingerprint);
+                if (active != null) {
+                    existing.relays.addAll(active);
+                }
+                identityFences.put(fingerprint, existing);
+                newState = existing;
+            } else if (existing.failedPermanently) {
+                permanentFailure = existing.permanentFailure;
+            }
+            if (permanentFailure == null) {
+                if (confirmed != null) {
+                    existing.confirmed.add(confirmed);
+                }
+                if (failed != null) {
+                    existing.failed.add(failed);
                 }
             }
-        } finally {
-            synchronized (identityFenceLock) {
-                fencingIdentities.remove(fingerprint);
+        }
+        if (permanentFailure != null) {
+            if (failed != null) {
+                failed.accept(permanentFailure);
+            }
+            return;
+        }
+        if (newState != null) {
+            scheduleFence(newState, timeoutMillis);
+        }
+    }
+
+    private void scheduleFence(final FenceState state, final long timeoutMillis) {
+        try {
+            fenceExecutor.execute(() -> runFence(state, timeoutMillis));
+        } catch (final RejectedExecutionException e) {
+            failFencePermanently(state, e);
+        }
+    }
+
+    private void runFence(final FenceState state, final long timeoutMillis) {
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+        boolean timeoutReported = false;
+        try {
+            for (final GatewayRelayHandler relay : state.relays) {
+                relay.terminateForFence();
+            }
+            for (final GatewayRelayHandler relay : state.relays) {
+                while (!relay.awaitTerminated(TimeUnit.MILLISECONDS.toNanos(50L))) {
+                    if (!timeoutReported && System.nanoTime() - deadlineNanos >= 0L) {
+                        timeoutReported = true;
+                        notifyFenceFailure(state,
+                                new TimeoutException("JDBC identity fence timed out; retaining fence and locks "
+                                        + "until database termination is confirmed"));
+                    }
+                }
+            }
+            while (true) {
+                final List<Runnable> callbacks;
+                synchronized (identityFenceLock) {
+                    callbacks = new ArrayList<>(state.confirmed);
+                    state.confirmed.clear();
+                    if (callbacks.isEmpty()) {
+                        identityFences.remove(state.fingerprint, state);
+                        return;
+                    }
+                }
+                for (final Runnable callback : callbacks) {
+                    try {
+                        callback.run();
+                    } catch (final RuntimeException e) {
+                        logger.log(Level.WARNING, "JDBC identity fence confirmation callback failed", e);
+                    }
+                }
+            }
+        } catch (final Throwable t) {
+            // Fail closed: retain the fence marker and leave callbacks unconfirmed so locks are
+            // never released while backend work may remain active.
+            failFencePermanently(state, t);
+        }
+    }
+
+    private void failFencePermanently(final FenceState state, final Throwable error) {
+        final List<Consumer<Throwable>> callbacks;
+        synchronized (identityFenceLock) {
+            state.failedPermanently = true;
+            state.permanentFailure = error;
+            callbacks = new ArrayList<>(state.failed);
+            state.failed.clear();
+            state.failureNotified = true;
+        }
+        logger.log(Level.SEVERE, "JDBC identity fence failed; retaining fence and locks", error);
+        notifyCallbacks(callbacks, error);
+    }
+
+    private void notifyFenceFailure(final FenceState state, final Throwable error) {
+        final List<Consumer<Throwable>> callbacks;
+        synchronized (identityFenceLock) {
+            if (state.failureNotified) {
+                return;
+            }
+            state.failureNotified = true;
+            callbacks = new ArrayList<>(state.failed);
+            state.failed.clear();
+        }
+        notifyCallbacks(callbacks, error);
+    }
+
+    private static void notifyCallbacks(final List<Consumer<Throwable>> callbacks, final Throwable error) {
+        for (final Consumer<Throwable> callback : callbacks) {
+            try {
+                callback.accept(error);
+            } catch (final RuntimeException e) {
+                logger.log(Level.WARNING, "JDBC identity fence failure callback failed", e);
             }
         }
-        return terminatedAll;
     }
 
     private boolean registerRelay(final String fingerprint, final GatewayRelayHandler relay) {
         synchronized (identityFenceLock) {
-            if (fencingIdentities.contains(fingerprint)) {
+            if (identityFences.containsKey(fingerprint)) {
                 return false;
             }
             activeRelays.computeIfAbsent(fingerprint, ignored -> new HashSet<>()).add(relay);
@@ -218,6 +386,7 @@ public final class RemoteJdbcGateway {
             workerGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             workerGroup = null;
         }
+        fenceExecutor.shutdownNow();
     }
 
     private final class GatewayRelayHandler extends ChannelInboundHandlerAdapter {
@@ -235,6 +404,8 @@ public final class RemoteJdbcGateway {
         private Channel backendChannel;
         private RemoteDatabaseAttemptThrottle.Permit permit;
         private volatile String identityFingerprint;
+        private volatile int backendLocalPort = -1;
+        private final AtomicBoolean terminationScheduled = new AtomicBoolean();
         private final CompletableFuture<Void> terminated = new CompletableFuture<>();
 
         private GatewayRelayHandler(final RemotePreTlsGuard guard) {
@@ -348,6 +519,10 @@ public final class RemoteJdbcGateway {
                             backend.close();
                         } else {
                             backendChannel = backend;
+                            final InetSocketAddress localAddress = (InetSocketAddress) backend.localAddress();
+                            if (localAddress != null) {
+                                backendLocalPort = localAddress.getPort();
+                            }
                             final long queued = pendingBytes;
                             pendingBytes = 0;
                             frontendToBackendBytes.addAndGet(queued);
@@ -503,7 +678,50 @@ public final class RemoteJdbcGateway {
         }
 
         void terminateForFence() {
+            final Channel backend;
+            final int port;
+            final String fingerprint = identityFingerprint;
+            synchronized (lock) {
+                failed = true;
+                backend = backendChannel;
+                port = backendLocalPort;
+            }
             closeBoth();
+            completeTermination(backend, port, fingerprint, terminated);
+        }
+
+        private void completeTermination(final Channel backend, final int localPort,
+                                         final String fingerprint, final CompletableFuture<Void> termination) {
+            if (!terminationScheduled.compareAndSet(false, true)) {
+                return;
+            }
+            final Runnable waitTask = () -> {
+                try {
+                    if (backend != null) {
+                        backend.closeFuture().syncUninterruptibly();
+                    }
+                    if (backendSessionBarrier != null && localPort > 0) {
+                        while (!backendSessionBarrier.isTerminated(localPort)) {
+                            Thread.sleep(10L);
+                        }
+                    }
+                    unregisterRelay(fingerprint, GatewayRelayHandler.this);
+                    termination.complete(null);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    // Fail closed: leave termination unconfirmed.
+                } catch (final Exception e) {
+                    logger.log(Level.SEVERE,
+                            "Unable to confirm JDBC backend session termination; retaining fence", e);
+                    // Fail closed: leave termination unconfirmed.
+                }
+            };
+            try {
+                fenceExecutor.execute(waitTask);
+            } catch (final RejectedExecutionException e) {
+                logger.log(Level.WARNING, "Unable to schedule JDBC relay termination confirmation", e);
+                // Fail closed: leave termination unconfirmed.
+            }
         }
 
         boolean awaitTerminated(final long timeoutNanos) {
@@ -516,13 +734,13 @@ public final class RemoteJdbcGateway {
             try {
                 terminated.get(timeoutNanos, TimeUnit.NANOSECONDS);
                 return true;
-            } catch (final java.util.concurrent.TimeoutException e) {
+            } catch (final TimeoutException e) {
                 return false;
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
-            } catch (final java.util.concurrent.ExecutionException e) {
-                return true;
+            } catch (final ExecutionException e) {
+                return false;
             }
         }
 
@@ -567,13 +785,7 @@ public final class RemoteJdbcGateway {
             if (backend != null) {
                 backend.close();
             }
-            unregisterRelay(identityFingerprint, this);
-            final CompletableFuture<Void> termination = terminated;
-            if (backend != null) {
-                backend.closeFuture().addListener(future -> termination.complete(null));
-            } else {
-                termination.complete(null);
-            }
+            completeTermination(backend, backendLocalPort, identityFingerprint, terminated);
             ctx.fireChannelInactive();
         }
 

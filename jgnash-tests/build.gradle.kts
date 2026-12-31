@@ -40,6 +40,7 @@ jgnashTestLanes {
         "jgnash.engine.BinaryXStreamEngineTest",
         "jgnash.engine.DistributedLockTest",
         "jgnash.engine.FileTransferTest",
+        "jgnash.engine.attachment.AttachmentMigrationSecurityTest",
         "jgnash.engine.attachment.AttachmentSecurityIntegrationTest",
         "jgnash.engine.concurrent.RemoteLockSecurityIntegrationTest",
         "jgnash.engine.InvestmentHistoryExchangeTest",

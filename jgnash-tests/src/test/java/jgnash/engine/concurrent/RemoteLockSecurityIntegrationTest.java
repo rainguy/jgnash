@@ -17,6 +17,7 @@
  */
 package jgnash.engine.concurrent;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
@@ -27,6 +28,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import jgnash.engine.remote.RemoteCapability;
@@ -486,6 +488,51 @@ class RemoteLockSecurityIntegrationTest {
             second.close();
             await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedOwners() == 0);
             await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedLocks() == 0);
+        }
+    }
+
+    @Test
+    void unconfirmedOrFailedIdentityFenceRetainsClosedSessionLocks() throws Exception {
+        final AtomicInteger fences = new AtomicInteger();
+        final AtomicReference<Runnable> confirmed = new AtomicReference<>();
+        final AtomicReference<Consumer<Throwable>> failed = new AtomicReference<>();
+        server.setIdentityFence((fingerprint, confirm, fail) -> {
+            fences.incrementAndGet();
+            confirmed.set(confirm);
+            failed.set(fail);
+        });
+        final RawLockSession holder = new RawLockSession(support.lockOnlyClient);
+        final RawLockSession second = new RawLockSession(support.lockOnlyClient);
+        try {
+            assertEquals("req-1 OK", holder.sendLock("req-1", "LOCK", "fence-lock", "1", "WRITE"));
+            holder.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> fences.get() == 1);
+            assertNotNull(confirmed.get(), "closing the session must invoke the identity fence");
+            assertNotNull(failed.get());
+            assertEquals("req-2 TIMEOUT",
+                    second.sendLock("req-2", "LOCK", "fence-lock", "1", "WRITE"),
+                    "closed session locks must remain held until the identity fence confirms");
+
+            failed.get().accept(new IOException("simulated fence timeout"));
+            assertEquals("req-3 TIMEOUT",
+                    second.sendLock("req-3", "LOCK", "fence-lock", "1", "WRITE"),
+                    "a failed or timed-out fence must retain closed session locks (fail closed)");
+
+            confirmed.get().run();
+            String acquired = null;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                acquired = second.sendLock("req-" + (4 + attempt), "LOCK", "fence-lock", "1", "WRITE");
+                if (acquired.endsWith(" OK")) {
+                    break;
+                }
+                Thread.sleep(100L);
+            }
+            assertTrue(acquired != null && acquired.endsWith(" OK"),
+                    "confirmed fence must release the closed session locks: " + acquired);
+            assertTrue(second.sendLock("req-9", "UNLOCK", "fence-lock", "1", "WRITE").endsWith(" OK"));
+        } finally {
+            holder.close();
+            second.close();
         }
     }
 

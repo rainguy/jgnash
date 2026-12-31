@@ -19,7 +19,6 @@ package jgnash.engine.remote;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import io.netty.bootstrap.Bootstrap;
@@ -48,39 +47,59 @@ public final class RemoteClientConnection {
     private final RemoteSecurityContext security;
     private final String host;
     private final int port;
-    private final RemoteChannel channel;
+    private final RemoteChannel remoteChannel;
     private final RemoteClientDelegate delegate;
     private final Object connectLock = new Object();
-    private final AtomicReference<EventLoopGroup> groupRef = new AtomicReference<>();
-    private final AtomicReference<Channel> channelRef = new AtomicReference<>();
+    private final Object stateLock = new Object();
 
-    private volatile RemoteSession session;
-    private volatile boolean closed;
+    private Channel channel;
+    private EventLoopGroup group;
+    private RemoteSession session;
+    private boolean closed;
+    private long attemptCounter;
 
     public RemoteClientConnection(final RemoteSecurityContext security, final String host, final int port,
                                   final RemoteChannel channel, final RemoteClientDelegate delegate) {
         this.security = security;
         this.host = host;
         this.port = port;
-        this.channel = channel;
+        this.remoteChannel = channel;
         this.delegate = delegate;
     }
 
     public boolean connect() {
         synchronized (connectLock) {
-            final RemoteSession current = session;
+            final RemoteSession current = snapshotSession();
             if (current != null && current.isOpen()) {
                 return true;
             }
-            closeResourcesSync(takeResources());
-            closed = false;
-            final EventLoopGroup group = new NioEventLoopGroup(1);
-            final RemoteClientSessionHandler handler =
-                    new RemoteClientSessionHandler(security, channel, delegate);
-            groupRef.set(group);
+            final CloseResources stale;
+            final long attempt;
+            synchronized (stateLock) {
+                session = null;
+                stale = takeResourcesLocked();
+                closed = false;
+                attempt = ++attemptCounter;
+            }
+            closeResourcesSync(stale);
 
+            final EventLoopGroup attemptGroup = new NioEventLoopGroup(1);
+            final boolean registered;
+            synchronized (stateLock) {
+                registered = !closed && attemptCounter == attempt;
+                if (registered) {
+                    group = attemptGroup;
+                }
+            }
+            if (!registered) {
+                shutdownGroup(attemptGroup);
+                return false;
+            }
+
+            final RemoteClientSessionHandler handler =
+                    new RemoteClientSessionHandler(security, remoteChannel, delegate);
             final Bootstrap bootstrap = new Bootstrap();
-            bootstrap.group(group)
+            bootstrap.group(attemptGroup)
                     .channel(NioSocketChannel.class)
                     .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, ConnectionFactory.getConnectionTimeout() * 1000)
                     .option(ChannelOption.SO_KEEPALIVE, true)
@@ -105,46 +124,77 @@ public final class RemoteClientConnection {
                         }
                     });
 
+            Channel attemptChannel = null;
             try {
                 final ChannelFuture connectFuture = bootstrap.connect(host, port);
                 connectFuture.await();
+                attemptChannel = connectFuture.channel();
                 if (!connectFuture.isSuccess()) {
-                    logger.warning("Failed to connect to remote " + channel + " server");
-                    closeResourcesSync(takeResources());
+                    logger.warning("Failed to connect to remote " + remoteChannel + " server");
+                    discardAttempt(attemptChannel, attemptGroup, attempt);
                     return false;
                 }
-                channelRef.set(connectFuture.channel());
                 final RemoteSession established =
                         handler.awaitSession(security.limits().handshakeTimeoutMillis() + 1000L);
                 if (established == null) {
-                    logger.warning("Remote " + channel + " client handshake failed");
-                    closeResourcesSync(takeResources());
+                    logger.warning("Remote " + remoteChannel + " client handshake failed");
+                    discardAttempt(attemptChannel, attemptGroup, attempt);
                     return false;
                 }
-                if (closed) {
-                    closeResourcesSync(takeResources());
+                final boolean published;
+                synchronized (stateLock) {
+                    published = !closed && attemptCounter == attempt && group == attemptGroup
+                            && established.isOpen();
+                    if (published) {
+                        channel = attemptChannel;
+                        session = established;
+                    }
+                }
+                if (!published) {
+                    discardAttempt(attemptChannel, attemptGroup, attempt);
                     return false;
                 }
-                session = established;
-                logger.info("Connected securely to remote " + channel + " server");
+                logger.info("Connected securely to remote " + remoteChannel + " server");
                 return true;
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
-                closeResourcesSync(takeResources());
+                discardAttempt(attemptChannel, attemptGroup, attempt);
                 return false;
             } catch (final RuntimeException e) {
-                logger.log(Level.WARNING, "Failed to connect to remote " + channel + " server: "
+                logger.log(Level.WARNING, "Failed to connect to remote " + remoteChannel + " server: "
                         + e.getClass().getSimpleName());
-                closeResourcesSync(takeResources());
+                discardAttempt(attemptChannel, attemptGroup, attempt);
                 return false;
             }
         }
     }
 
+    private void discardAttempt(final Channel attemptChannel, final EventLoopGroup attemptGroup,
+                                final long attempt) {
+        synchronized (stateLock) {
+            if (attemptCounter == attempt) {
+                if (channel == attemptChannel) {
+                    channel = null;
+                }
+                if (group == attemptGroup) {
+                    group = null;
+                }
+            }
+        }
+        if (attemptChannel != null) {
+            try {
+                attemptChannel.close().syncUninterruptibly();
+            } catch (final RuntimeException e) {
+                logger.log(Level.FINE, "Ignoring remote channel close failure", e);
+            }
+        }
+        shutdownGroup(attemptGroup);
+    }
+
     public void send(final String opcode, final byte[] payload) throws RemoteSecurityException {
-        final RemoteSession current = session;
+        final RemoteSession current = snapshotSession();
         if (current == null || !current.isOpen()) {
-            throw new RemoteSecurityException("Remote " + channel + " connection is not open");
+            throw new RemoteSecurityException("Remote " + remoteChannel + " connection is not open");
         }
         current.send(opcode, payload);
     }
@@ -153,25 +203,30 @@ public final class RemoteClientConnection {
                                                            final long timeoutMillis,
                                                            final java.util.function.BooleanSupplier cancelled)
             throws RemoteSecurityException, InterruptedException {
-        final RemoteSession current = session;
+        final RemoteSession current = snapshotSession();
         if (current == null || !current.isOpen()) {
-            throw new RemoteSecurityException("Remote " + channel + " connection is not open");
+            throw new RemoteSecurityException("Remote " + remoteChannel + " connection is not open");
         }
         return current.sendFlowControlled(opcode, payload, timeoutMillis, cancelled);
     }
 
     public RemoteSession getSession() {
-        return session;
+        return snapshotSession();
     }
 
     public boolean isConnected() {
-        return session != null && session.isOpen();
+        final RemoteSession current = snapshotSession();
+        return current != null && current.isOpen();
     }
 
     public void close() {
-        closed = true;
-        session = null;
-        final CloseResources resources = takeResources();
+        final CloseResources resources;
+        synchronized (stateLock) {
+            closed = true;
+            attemptCounter++;
+            session = null;
+            resources = takeResourcesLocked();
+        }
         final Channel currentChannel = resources.channel();
         if (currentChannel != null && inGroupEventLoop(resources.group())) {
             // Never block the connection's own event loop with a synchronous close or group
@@ -186,17 +241,33 @@ public final class RemoteClientConnection {
      * Starts connection teardown without blocking the caller, including event-loop threads.
      */
     public void closeAsync() {
-        closed = true;
-        session = null;
-        closeAsync(takeResources());
+        final CloseResources resources;
+        synchronized (stateLock) {
+            closed = true;
+            attemptCounter++;
+            session = null;
+            resources = takeResourcesLocked();
+        }
+        closeAsync(resources);
     }
 
     public boolean wasClosed() {
-        return closed;
+        synchronized (stateLock) {
+            return closed;
+        }
     }
 
-    private CloseResources takeResources() {
-        return new CloseResources(channelRef.getAndSet(null), groupRef.getAndSet(null));
+    private RemoteSession snapshotSession() {
+        synchronized (stateLock) {
+            return session;
+        }
+    }
+
+    private CloseResources takeResourcesLocked() {
+        final CloseResources resources = new CloseResources(channel, group);
+        channel = null;
+        group = null;
+        return resources;
     }
 
     private void closeAsync(final CloseResources resources) {

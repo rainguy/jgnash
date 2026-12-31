@@ -86,7 +86,7 @@ public class MessageBusServer {
 
     private final Set<LocalServerListener> listeners = ConcurrentHashMap.newKeySet();
     private final Map<String, RemoteSession> sessions = new ConcurrentHashMap<>();
-    private final Set<String> terminatedSessions = ConcurrentHashMap.newKeySet();
+    private final Map<RemoteSession, SessionState> sessionStates = new ConcurrentHashMap<>();
     private final ChannelGroup channelGroup = new DefaultChannelGroup("message-bus-server",
             GlobalEventExecutor.INSTANCE);
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
@@ -201,7 +201,9 @@ public class MessageBusServer {
             session.close();
         }
         sessions.clear();
-        terminatedSessions.clear();
+        synchronized (sessionStates) {
+            sessionStates.clear();
+        }
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
             bossGroup = null;
@@ -243,11 +245,23 @@ public class MessageBusServer {
         }
     }
 
+    private static final class SessionState {
+        private final RemoteSession session;
+        private final AtomicBoolean terminated = new AtomicBoolean();
+
+        private SessionState(final RemoteSession session) {
+            this.session = session;
+        }
+    }
+
     private final class MessageBusServerDelegate implements RemoteServerDelegate {
 
         @Override
         public void onSessionEstablished(final RemoteSession session) {
-            terminatedSessions.remove(session.getSessionId());
+            final SessionState state = new SessionState(session);
+            synchronized (sessionStates) {
+                sessionStates.put(session, state);
+            }
             sessions.put(session.getSessionId(), session);
             logger.log(Level.INFO, "Remote message bus connection from: {0} principal: {1}",
                     new Object[]{session.getRemoteAddress(), session.getPrincipal()});
@@ -255,7 +269,7 @@ public class MessageBusServer {
                 session.send(RemoteOpcodes.BUS_DATABASE, RemoteProtocol.payloadUtf8(dataBasePath));
                 session.send(RemoteOpcodes.BUS_TYPE, RemoteProtocol.payloadUtf8(dataStoreType));
             } catch (final RemoteSecurityException e) {
-                failSession(session, e.getMessage());
+                failSession(state, e.getMessage());
             }
         }
 
@@ -266,73 +280,98 @@ public class MessageBusServer {
 
         @Override
         public void onClosed(final RemoteSession session) {
-            markTerminated(session);
-            sessions.remove(session.getSessionId());
-            terminatedSessions.remove(session.getSessionId());
+            sessionClosed(session);
         }
     }
 
-    private void markTerminated(final RemoteSession session) {
-        terminatedSessions.add(session.getSessionId());
+    void sessionClosed(final RemoteSession session) {
+        synchronized (sessionStates) {
+            final SessionState state = sessionStates.remove(session);
+            if (state != null) {
+                state.terminated.set(true);
+            }
+        }
+        sessions.remove(session.getSessionId(), session);
     }
 
-    private boolean isTerminated(final RemoteSession session) {
-        return terminatedSessions.contains(session.getSessionId()) || !session.isOpen();
+    int trackedSessionStates() {
+        return sessionStates.size();
     }
 
-    private void failSession(final RemoteSession session, final String reason) {
-        markTerminated(session);
-        session.failProtocol(reason);
+    private void markTerminated(final SessionState state) {
+        state.terminated.set(true);
     }
 
-    private void enqueue(final RemoteSession session, final Runnable task) {
+    private boolean isTerminated(final SessionState state) {
+        return state.terminated.get() || !state.session.isOpen();
+    }
+
+    private void failSession(final SessionState state, final String reason) {
+        markTerminated(state);
+        state.session.failProtocol(reason);
+    }
+
+    private void enqueue(final SessionState state, final Runnable task) {
         final ExecutorService executor = executorService;
-        if (executor == null || isTerminated(session)) {
+        if (executor == null || isTerminated(state)) {
             return;
         }
         try {
             executor.execute(() -> {
-                if (isTerminated(session)) {
+                if (isTerminated(state)) {
                     return;
                 }
                 task.run();
             });
         } catch (final RejectedExecutionException e) {
-            markTerminated(session);
-            session.failOverload("Message bus server is overloaded");
+            markTerminated(state);
+            state.session.failOverload("Message bus server is overloaded");
         }
     }
 
     void processFrame(final RemoteSession session, final RemoteFrame frame) {
+        final SessionState state;
+        synchronized (sessionStates) {
+            SessionState current = sessionStates.get(session);
+            if (current == null) {
+                if (!session.isOpen()) {
+                    return;
+                }
+                current = new SessionState(session);
+                sessionStates.put(session, current);
+            }
+            state = current;
+        }
         try {
             session.requireCapability(RemoteCapability.BUS);
             if (RemoteOpcodes.isHeartbeat(frame.opcode())) {
                 return;
             }
             switch (frame.opcode()) {
-                case RemoteOpcodes.BUS_MESSAGE -> handleMessage(session, frame);
-                case RemoteOpcodes.BUS_SHUTDOWN -> handleShutdown(session);
+                case RemoteOpcodes.BUS_MESSAGE -> handleMessage(state, frame);
+                case RemoteOpcodes.BUS_SHUTDOWN -> handleShutdown(state);
                 default -> throw new RemoteSecurityException("Unsupported message bus opcode");
             }
         } catch (final RemoteSecurityException e) {
-            failSession(session, e.getMessage());
+            failSession(state, e.getMessage());
         } catch (final RuntimeException e) {
-            failSession(session, "Malformed message bus request");
+            failSession(state, "Malformed message bus request");
         }
     }
 
-    private void handleMessage(final RemoteSession session, final RemoteFrame frame) {
-        if (isTerminated(session)) {
+    private void handleMessage(final SessionState state, final RemoteFrame frame) {
+        if (isTerminated(state)) {
             return;
         }
         final byte[] payload = frame.payload().clone();
-        enqueue(session, () -> processBroadcast(session, payload));
+        enqueue(state, () -> processBroadcast(state, payload));
     }
 
-    private void processBroadcast(final RemoteSession session, final byte[] payload) {
-        if (isTerminated(session)) {
+    private void processBroadcast(final SessionState state, final byte[] payload) {
+        if (isTerminated(state)) {
             return;
         }
+        final RemoteSession session = state.session;
         try {
             final String xml = RemoteProtocol.decodeUtf8(payload, limits.maxMessageBytes());
             RemoteMessageXmlValidator.parseMessageXml(xml, limits.maxMessageBytes());
@@ -347,26 +386,27 @@ public class MessageBusServer {
             }
             logger.log(Level.FINE, "Broadcast secure message from session {0}", session.getSessionId());
         } catch (final RemoteSecurityException e) {
-            failSession(session, e.getMessage());
+            failSession(state, e.getMessage());
         } catch (final RuntimeException e) {
-            failSession(session, "Malformed message bus request");
+            failSession(state, "Malformed message bus request");
         }
     }
 
-    private void handleShutdown(final RemoteSession session) {
-        if (isTerminated(session)) {
+    private void handleShutdown(final SessionState state) {
+        if (isTerminated(state)) {
             return;
         }
         // Preserve per-session ordering: shutdown acknowledgement and shutdown side effects
         // must be processed after all previously queued messages from this session, and must
         // be discarded if any earlier queued work terminated the session.
-        enqueue(session, () -> processShutdown(session));
+        enqueue(state, () -> processShutdown(state));
     }
 
-    private void processShutdown(final RemoteSession session) {
-        if (isTerminated(session)) {
+    private void processShutdown(final SessionState state) {
+        if (isTerminated(state)) {
             return;
         }
+        final RemoteSession session = state.session;
         boolean permitted = false;
         try {
             session.requireCapability(RemoteCapability.SHUTDOWN);
@@ -381,20 +421,21 @@ public class MessageBusServer {
         }
         try {
             Thread.ofVirtual().name("jGnash MessageBus Shutdown").start(
-                    () -> confirmShutdownAcknowledgement(session, allowed));
+                    () -> confirmShutdownAcknowledgement(state, allowed));
         } catch (final RuntimeException e) {
             shutdownAcknowledgements.release();
             logger.log(Level.WARNING, "Unable to schedule remote shutdown acknowledgement", e);
         }
     }
 
-    private void confirmShutdownAcknowledgement(final RemoteSession session, final boolean permitted) {
+    private void confirmShutdownAcknowledgement(final SessionState state, final boolean permitted) {
+        final RemoteSession session = state.session;
         final RemoteSession.FlowWriteResult result;
         try {
             result = session.sendFlowControlled(RemoteOpcodes.BUS_SHUTDOWN_ACK,
                     RemoteProtocol.payloadUtf8(permitted ? "OK" : "DENIED"),
                     limits.handshakeTimeoutMillis(),
-                    () -> !session.isOpen() || isTerminated(session));
+                    () -> !session.isOpen() || isTerminated(state));
         } catch (final RemoteSecurityException e) {
             logger.log(Level.FINE, "Unable to send shutdown response", e);
             return;
@@ -411,7 +452,7 @@ public class MessageBusServer {
                 // the session without broadcasting shutdown side effects or shutting down.
                 logger.warning("Remote shutdown acknowledgement outcome is indeterminate; "
                         + "fencing session without triggering shutdown");
-                markTerminated(session);
+                markTerminated(state);
                 if (session.isOpen()) {
                     session.close();
                 }

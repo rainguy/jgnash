@@ -131,6 +131,42 @@ class JpaTransactionDAO extends AbstractJpaDAO implements TransactionDAO {
     }
 
     @Override
+    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
+        try {
+            final Future<Boolean> future = executorService.submit(() -> {
+                emLock.lock();
+
+                try {
+                    em.getTransaction().begin();
+                    final Transaction transaction = em.find(Transaction.class, uuid);
+                    if (transaction == null) {
+                        em.getTransaction().rollback();
+                        return false;
+                    }
+                    transaction.setAttachment(attachment);
+                    em.getTransaction().commit();
+                    dirtyFlag.set(true);
+                    return true;
+                } catch (final RuntimeException e) {
+                    if (em.getTransaction().isActive()) {
+                        em.getTransaction().rollback();
+                    }
+                    throw e;
+                } finally {
+                    emLock.unlock();
+                }
+            });
+            return future.get();
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (final ExecutionException e) {
+            logger.log(Level.SEVERE, e.getLocalizedMessage(), e);
+            return false;
+        }
+    }
+
+    @Override
     public List<Transaction> getTransactionsWithAttachments() {
         List<Transaction> transactionList = Collections.emptyList();
 

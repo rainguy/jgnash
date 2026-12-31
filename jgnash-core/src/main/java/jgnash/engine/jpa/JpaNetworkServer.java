@@ -206,31 +206,24 @@ public class JpaNetworkServer {
             final RemoteConnectionLimiter limiter = new RemoteConnectionLimiter(limits);
             final RemoteDatabaseAttemptThrottle throttle = new RemoteDatabaseAttemptThrottle(limits);
 
-            jdbcGateway = new RemoteJdbcGateway(port, LOOPBACK, databaseBackend.port(), security, limiter, throttle);
-            jdbcGateway.start();
+            jdbcGateway = new RemoteJdbcGateway(port, LOOPBACK, databaseBackend.port(), security, limiter, throttle,
+                    localPort -> !databaseBackend.hasActiveClientConnection(localPort));
 
             distributedLockServer = new DistributedLockServer(port + LOCK_SERVER_INCREMENT, security, limiter);
-            distributedLockServer.setIdentityFence(fingerprint -> {
+            distributedLockServer.setIdentityFence((fingerprint, confirmed, failed) -> {
                 final RemoteJdbcGateway gateway = jdbcGateway;
-                if (gateway != null && !gateway.fenceIdentity(fingerprint, 5_000L)) {
-                    logger.warning("Timed out fencing JDBC relay connections for a closed lock session identity");
+                if (gateway == null) {
+                    confirmed.run();
+                    return;
                 }
+                gateway.fenceIdentity(fingerprint, 5_000L, confirmed, failed);
             });
-            if (!distributedLockServer.startServer()) {
-                throw new EngineException("Failed to start the secure lock server");
-            }
 
             attachmentTransferServer = new AttachmentTransferServer(port + TRANSFER_SERVER_INCREMENT,
                     AttachmentUtils.getAttachmentDirectory(Paths.get(fileName)), security, limiter);
-            if (!attachmentTransferServer.startServer()) {
-                throw new EngineException("Failed to start the secure attachment server");
-            }
 
             messageBusServer = new MessageBusServer(port + MESSAGE_SERVER_INCREMENT, security, limiter);
             messageBusServer.setShutdownHandler(this::stopServer);
-            if (!messageBusServer.startServer(dataStoreType, fileName)) {
-                throw new EngineException("Failed to start the secure Message Bus");
-            }
 
             final LockManager inProcessLockManager = distributedLockServer.getInProcessLockManager();
             final AttachmentManager attachmentManager = attachmentTransferServer.getAttachmentManager();
@@ -239,6 +232,25 @@ public class JpaNetworkServer {
                     inProcessLockManager, attachmentManager);
             if (serverEngine == null) {
                 throw new EngineException("Failed to create the engine");
+            }
+
+            // Migrate legacy attachment file names and ledger references before accepting clients
+            // into the portable ASCII namespace enforced by the secure attachment channel.
+            try {
+                attachmentTransferServer.migrateLegacyAttachmentNames(serverEngine);
+            } catch (final IOException e) {
+                throw new EngineException("Unable to migrate legacy attachment names: " + e.getMessage());
+            }
+
+            jdbcGateway.start();
+            if (!distributedLockServer.startServer()) {
+                throw new EngineException("Failed to start the secure lock server");
+            }
+            if (!attachmentTransferServer.startServer()) {
+                throw new EngineException("Failed to start the secure attachment server");
+            }
+            if (!messageBusServer.startServer(dataStoreType, fileName)) {
+                throw new EngineException("Failed to start the secure Message Bus");
             }
 
             localListener = event -> dirty = true;
@@ -589,6 +601,58 @@ public class JpaNetworkServer {
 
         private int port() {
             return port;
+        }
+
+        /**
+         * Returns whether the embedded database server still has an accepted client session
+         * for the gateway backend socket whose local port is {@code localPort}. Used to confirm
+         * that a fenced relay's accepted database work has finished closing and rolling back.
+         */
+        private boolean hasActiveClientConnection(final int localPort) throws Exception {
+            if (h2Server != null) {
+                final Object service = h2Server.getService();
+                if (!(service instanceof org.h2.server.TcpServer tcpServer)) {
+                    return true;
+                }
+                final Field runningField = org.h2.server.TcpServer.class.getDeclaredField("running");
+                runningField.setAccessible(true);
+                final Object running = runningField.get(tcpServer);
+                synchronized (running) {
+                    for (final Object thread : (java.util.Set<?>) running) {
+                        final Field transferField = thread.getClass().getDeclaredField("transfer");
+                        transferField.setAccessible(true);
+                        final Object transfer = transferField.get(thread);
+                        final Method getSocket = transfer.getClass().getMethod("getSocket");
+                        final Socket socket = (Socket) getSocket.invoke(transfer);
+                        if (socket != null && socket.getPort() == localPort) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (hsqlServer != null) {
+                final Field syncField = org.hsqldb.server.Server.class.getDeclaredField("serverConnSetSync");
+                syncField.setAccessible(true);
+                final Field setField = org.hsqldb.server.Server.class.getDeclaredField("serverConnSet");
+                setField.setAccessible(true);
+                final Object sync = syncField.get(hsqlServer);
+                final Object connections = setField.get(hsqlServer);
+                synchronized (sync) {
+                    final Object[] snapshot =
+                            (Object[]) connections.getClass().getMethod("toArray").invoke(connections);
+                    for (final Object connection : snapshot) {
+                        final Field socketField = connection.getClass().getDeclaredField("socket");
+                        socketField.setAccessible(true);
+                        final Socket socket = (Socket) socketField.get(connection);
+                        if (socket != null && socket.getPort() == localPort) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            return true;
         }
 
         private void stop() {

@@ -17,9 +17,15 @@
  */
 package jgnash.engine.attachment;
 
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -48,6 +54,7 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AttachmentTransferClientSecurityTest {
@@ -141,6 +148,172 @@ class AttachmentTransferClientSecurityTest {
         awaitCondition(() -> !Files.exists(temp), 5_000L);
         assertFalse(channel.isOpen(), "download cleanup must close the channel");
         client.disconnectFromServer();
+    }
+
+    @Test
+    void disconnectDuringStalledDownloadFinalizerCancelsWithoutPublishingCacheFile() throws Exception {
+        final AttachmentTransferClient client = new AttachmentTransferClient(tempDir);
+        final RemoteClientDelegate delegate = delegate(client);
+        final FakeSession session = new FakeSession();
+        delegate.onConnected(session);
+
+        final Path temp = tempDir.resolve(".download-stalled.tmp");
+        Files.writeString(temp, "content");
+        final StallingFileChannel channel = new StallingFileChannel(
+                FileChannel.open(temp, StandardOpenOption.WRITE));
+        final CompletableFuture<Path> future = new CompletableFuture<>();
+        final Object state = downloadState("req-stalled", "published.bin", future, temp, channel);
+        downloads(client).put("req-stalled", state);
+
+        final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
+        final Thread handler = new Thread(() -> {
+            try {
+                invokeHandleDownloadEnd(client, "req-stalled");
+            } catch (final Throwable t) {
+                handlerFailure.set(t);
+            }
+        }, "attachment-client-stalled-finalizer");
+        handler.start();
+        assertTrue(channel.forceEntered.await(5, TimeUnit.SECONDS),
+                "download finalizer must reach the forced flush while holding the state monitor");
+
+        final long start = System.nanoTime();
+        delegate.onClosed(session);
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsedMillis < 1_000L,
+                "disconnect must fail the download without waiting for the stalled finalizer");
+        assertTrue(future.isDone() && future.isCompletedExceptionally(),
+                "download future must fail immediately on disconnect");
+        assertTrue(downloads(client).isEmpty(),
+                "a cancelled download must leave the active download map");
+
+        channel.releaseForce.countDown();
+        handler.join(5_000L);
+        assertFalse(handler.isAlive(), "stalled finalizer must finish once the flush is released");
+        assertNull(handlerFailure.get());
+
+        awaitCondition(() -> !Files.exists(temp), 5_000L);
+        assertFalse(channel.isOpen(), "cancelled download cleanup must close the temp channel");
+        assertFalse(Files.exists(tempDir.resolve("published.bin")),
+                "a download reported as failed must never publish a cache file");
+        client.disconnectFromServer();
+    }
+
+    private static void invokeHandleDownloadEnd(final AttachmentTransferClient client, final String requestId)
+            throws Exception {
+        final Method method = AttachmentTransferClient.class.getDeclaredMethod(
+                "handleDownloadEnd", String.class);
+        method.setAccessible(true);
+        method.invoke(client, requestId);
+    }
+
+    private static final class StallingFileChannel extends FileChannel {
+        private final FileChannel delegate;
+        private final CountDownLatch forceEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseForce = new CountDownLatch(1);
+
+        private StallingFileChannel(final FileChannel delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public int read(final ByteBuffer dst) throws IOException {
+            return delegate.read(dst);
+        }
+
+        @Override
+        public long read(final ByteBuffer[] dsts, final int offset, final int length) throws IOException {
+            return delegate.read(dsts, offset, length);
+        }
+
+        @Override
+        public int write(final ByteBuffer src) throws IOException {
+            return delegate.write(src);
+        }
+
+        @Override
+        public long write(final ByteBuffer[] srcs, final int offset, final int length) throws IOException {
+            return delegate.write(srcs, offset, length);
+        }
+
+        @Override
+        public long position() throws IOException {
+            return delegate.position();
+        }
+
+        @Override
+        public FileChannel position(final long newPosition) throws IOException {
+            delegate.position(newPosition);
+            return this;
+        }
+
+        @Override
+        public long size() throws IOException {
+            return delegate.size();
+        }
+
+        @Override
+        public FileChannel truncate(final long size) throws IOException {
+            delegate.truncate(size);
+            return this;
+        }
+
+        @Override
+        public void force(final boolean metaData) throws IOException {
+            forceEntered.countDown();
+            try {
+                if (!releaseForce.await(10, TimeUnit.SECONDS)) {
+                    throw new IOException("Timed out waiting to release stalled forced flush");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while stalled in forced flush", e);
+            }
+            delegate.force(metaData);
+        }
+
+        @Override
+        public long transferTo(final long position, final long count, final WritableByteChannel target)
+                throws IOException {
+            return delegate.transferTo(position, count, target);
+        }
+
+        @Override
+        public long transferFrom(final ReadableByteChannel src, final long position, final long count)
+                throws IOException {
+            return delegate.transferFrom(src, position, count);
+        }
+
+        @Override
+        public int read(final ByteBuffer dst, final long position) throws IOException {
+            return delegate.read(dst, position);
+        }
+
+        @Override
+        public int write(final ByteBuffer src, final long position) throws IOException {
+            return delegate.write(src, position);
+        }
+
+        @Override
+        public FileLock lock(final long position, final long size, final boolean shared) throws IOException {
+            return delegate.lock(position, size, shared);
+        }
+
+        @Override
+        public FileLock tryLock(final long position, final long size, final boolean shared) throws IOException {
+            return delegate.tryLock(position, size, shared);
+        }
+
+        @Override
+        public java.nio.MappedByteBuffer map(final MapMode mode, final long position, final long size)
+                throws IOException {
+            return delegate.map(mode, position, size);
+        }
+
+        @Override
+        protected void implCloseChannel() throws IOException {
+            delegate.close();
+        }
     }
 
     private static RemoteClientDelegate delegate(final AttachmentTransferClient client) throws Exception {

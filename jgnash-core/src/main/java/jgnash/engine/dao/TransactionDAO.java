@@ -49,4 +49,13 @@ public interface TransactionDAO extends DAO {
      */
     List<Transaction> getTransactionsWithAttachments();
 
+    /**
+     * Updates the stored attachment file name for a transaction.
+     *
+     * @param uuid Transaction identifier
+     * @param attachment New attachment file name, or {@code null}
+     * @return {@code true} if the transaction was updated
+     */
+    boolean updateTransactionAttachment(final UUID uuid, final String attachment);
+
 }

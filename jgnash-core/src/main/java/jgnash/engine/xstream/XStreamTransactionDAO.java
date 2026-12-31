@@ -60,6 +60,18 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
     }
 
     @Override
+    public boolean updateTransactionAttachment(final UUID uuid, final String attachment) {
+        final Transaction transaction = getObjectByUuid(Transaction.class, uuid);
+        if (transaction == null) {
+            return false;
+        }
+        transaction.setAttachment(attachment);
+        container.set(transaction);
+        commit();
+        return true;
+    }
+
+    @Override
     public List<Transaction> getTransactionsWithAttachments() {
         return container.query(Transaction.class).parallelStream()
                 .filter(transaction -> !transaction.isMarkedForRemoval() && transaction.getAttachment() != null)

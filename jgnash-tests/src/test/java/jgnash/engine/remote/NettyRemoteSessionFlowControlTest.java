@@ -254,6 +254,11 @@ class NettyRemoteSessionFlowControlTest {
             assertTrue(session.pendingOutboundBytes() > 0L,
                     "indeterminate write must retain its outbound reservation until transport teardown");
             release.countDown();
+            awaitCondition(() -> session.pendingOutboundBytes() == 0L, 5_000L);
+            assertEquals(0L, session.pendingOutboundBytes(),
+                    "terminal channel teardown must release an unresolved indeterminate reservation");
+            assertTrue(fixture.awaitChannelInactive(5_000L),
+                    "resuming the stalled loop must complete normal channel teardown");
         }
     }
 

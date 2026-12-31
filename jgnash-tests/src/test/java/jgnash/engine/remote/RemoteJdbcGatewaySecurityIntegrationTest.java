@@ -35,6 +35,10 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -584,6 +588,151 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
     private RemoteSecurityTestSupport.RawTlsClient connectRawGatewayClient(final int gatewayPort) throws Exception {
         return new RemoteSecurityTestSupport.RawTlsClient("localhost", gatewayPort,
                 support.sslContext(support.fullClient, support.clientTrustStore, "TLSv1.3"));
+    }
+
+    @Test
+    void identityFenceTerminatesLiveJdbcTransactionBeforeConfirmation() throws Exception {
+        final char[] password = "Fence-Live-DB-Password-123".toCharArray();
+        final String databaseFile = createH2Database("gateway-fence-live-tx", password);
+        final RemoteLimits limits = bootLimits();
+        final ServerHandle handle = startServer(databaseFile, password, limits);
+        final RemoteSecurityContext clientContext =
+                RemoteSecurityContext.client(support.clientConfig(support.fullClient, limits));
+        final Field gatewayField = JpaNetworkServer.class.getDeclaredField("jdbcGateway");
+        gatewayField.setAccessible(true);
+        final RemoteJdbcGateway gateway = (RemoteJdbcGateway) gatewayField.get(handle.networkServer);
+
+        final RemoteJdbcClientTunnel tunnel =
+                new RemoteJdbcClientTunnel("localhost", handle.port, clientContext);
+        tunnel.start();
+        Connection connection = null;
+        try {
+            connection = connectThroughTunnel(tunnel.getLocalPort(), password);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE FENCE_PROBE(ID INT)");
+            }
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO FENCE_PROBE VALUES (1)");
+            }
+            final Connection live = connection;
+            assertTrue(gateway.fenceIdentity(support.fullClient.fingerprint(), 5000L),
+                    "identity fence must confirm termination of the active database session");
+            assertThrows(SQLException.class, () -> {
+                try (Statement statement = live.createStatement()) {
+                    statement.execute("SELECT 1");
+                }
+            }, "fence must terminate the relayed JDBC connection");
+        } finally {
+            if (connection != null) {
+                try {
+                    connection.close();
+                } catch (final SQLException ignored) {
+                    // relay already closed by fence
+                }
+            }
+            tunnel.close();
+        }
+
+        final RemoteJdbcClientTunnel secondTunnel =
+                new RemoteJdbcClientTunnel("localhost", handle.port, clientContext);
+        secondTunnel.start();
+        try (Connection verify = connectThroughTunnel(secondTunnel.getLocalPort(), password);
+             Statement statement = verify.createStatement()) {
+            try (var resultSet = statement.executeQuery("SELECT COUNT(*) FROM FENCE_PROBE")) {
+                assertTrue(resultSet.next());
+                assertEquals(0, resultSet.getInt(1),
+                        "fenced backend session must roll back its uncommitted transaction");
+            }
+        } finally {
+            secondTunnel.close();
+        }
+    }
+
+    @Test
+    void identityFenceRetainsMarkerUntilBackendSessionBarrierConfirmsAndCoalescesCallbacks() throws Exception {
+        final RemoteLimits limits = bootLimits();
+        final RemoteSecurityContext serverContext =
+                RemoteSecurityContext.server(support.serverConfig(limits, support.defaultPolicy()));
+        final int gatewayPort = RemoteSecurityTestSupport.freePort();
+        try (ServerSocket backend = new ServerSocket()) {
+            backend.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            backend.setSoTimeout(5000);
+            final AtomicBoolean backendTerminated = new AtomicBoolean(false);
+            final AtomicInteger barrierCalls = new AtomicInteger();
+            final RemoteJdbcGateway gateway = new RemoteJdbcGateway(gatewayPort, "127.0.0.1",
+                    backend.getLocalPort(), serverContext, new RemoteConnectionLimiter(limits),
+                    new RemoteDatabaseAttemptThrottle(limits), localPort -> {
+                        if (localPort > 0) {
+                            barrierCalls.incrementAndGet();
+                        }
+                        return backendTerminated.get();
+                    });
+            gateway.start();
+            try {
+                final CountDownLatch confirmedFirst = new CountDownLatch(1);
+                final CountDownLatch confirmedSecond = new CountDownLatch(1);
+                final CountDownLatch failedFirst = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                try (RemoteSecurityTestSupport.RawTlsClient client = connectRawGatewayClient(gatewayPort);
+                     Socket peer = backend.accept()) {
+                    assertFalse(client.isClosedByPeer());
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 150L,
+                            confirmedFirst::countDown, error -> {
+                                failure.set(error);
+                                failedFirst.countDown();
+                            });
+                    gateway.fenceIdentity(support.fullClient.fingerprint(), 150L,
+                            confirmedSecond::countDown, error -> {
+                                // coalesced failure callback
+                            });
+                    assertTrue(failedFirst.await(5, TimeUnit.SECONDS),
+                            "fence timeout must report failure while backend work remains");
+                    assertTrue(failure.get() instanceof TimeoutException);
+                    assertTrue(confirmedFirst.await(100, TimeUnit.MILLISECONDS) == false,
+                            "unconfirmed backend work must not release the fence");
+                    assertTrue(confirmedSecond.await(100, TimeUnit.MILLISECONDS) == false);
+                    await().atMost(5, TimeUnit.SECONDS).until(client::isClosedByPeer);
+                    assertEquals(-1, peer.getInputStream().read(),
+                            "fence must close the backend socket even before confirmation");
+                    try (RemoteSecurityTestSupport.RawTlsClient fenced = connectRawGatewayClient(gatewayPort)) {
+                        await().atMost(5, TimeUnit.SECONDS).until(fenced::isClosedByPeer);
+                    }
+                    assertTrue(barrierCalls.get() > 0,
+                            "fence confirmation must consult the backend session barrier");
+                    backendTerminated.set(true);
+                    assertTrue(confirmedFirst.await(5, TimeUnit.SECONDS),
+                            "confirmed backend termination must release coalesced fence callbacks");
+                    assertTrue(confirmedSecond.await(5, TimeUnit.SECONDS));
+                }
+
+                // After confirmation the fence marker must be removed so a fresh relay is admitted.
+                RemoteSecurityTestSupport.RawTlsClient accepted = null;
+                Socket acceptedPeer = null;
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline && accepted == null) {
+                    backend.setSoTimeout(250);
+                    RemoteSecurityTestSupport.RawTlsClient candidate = connectRawGatewayClient(gatewayPort);
+                    try {
+                        acceptedPeer = backend.accept();
+                        accepted = candidate;
+                    } catch (final SocketTimeoutException e) {
+                        candidate.close();
+                        Thread.sleep(50L);
+                    }
+                }
+                assertNotNull(accepted, "confirmed fence must be removed before admitting new relays");
+                try {
+                    assertFalse(accepted.isClosedByPeer());
+                    assertNotNull(acceptedPeer);
+                } finally {
+                    accepted.close();
+                    acceptedPeer.close();
+                }
+            } finally {
+                gateway.stop();
+            }
+        }
     }
 
     @Test

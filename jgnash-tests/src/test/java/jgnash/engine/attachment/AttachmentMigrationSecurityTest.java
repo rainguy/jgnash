@@ -1,0 +1,170 @@
+/*
+ * jGnash, a personal finance application
+ * Copyright (C) 2001-2020 Craig Cavanaugh
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package jgnash.engine.attachment;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.Map;
+
+import jgnash.engine.Account;
+import jgnash.engine.AccountType;
+import jgnash.engine.DataStoreType;
+import jgnash.engine.Engine;
+import jgnash.engine.EngineFactory;
+import jgnash.engine.Transaction;
+import jgnash.engine.TransactionFactory;
+import jgnash.engine.jpa.JpaH2DataStore;
+import jgnash.engine.remote.RemoteLimits;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class AttachmentMigrationSecurityTest {
+
+    @TempDir
+    Path tempDir;
+
+    @AfterEach
+    void tearDown() {
+        EngineFactory.closeEngine(EngineFactory.DEFAULT);
+    }
+
+    private static RemoteLimits limits() {
+        return RemoteLimits.builder()
+                .maxAttachmentBytes(1024)
+                .maxAttachmentPathBytes(128)
+                .build();
+    }
+
+    private static final class LedgerContext {
+        private final Engine engine;
+        private final Transaction first;
+        private final Transaction second;
+        private final Transaction valid;
+
+        private LedgerContext(final Engine engine, final Transaction first,
+                              final Transaction second, final Transaction valid) {
+            this.engine = engine;
+            this.first = first;
+            this.second = second;
+            this.valid = valid;
+        }
+    }
+
+    private LedgerContext createLedger(final String name, final String firstAttachment,
+                                       final String secondAttachment) throws Exception {
+        final Path database = tempDir.resolve(name + JpaH2DataStore.H2_FILE_EXT);
+        final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                EngineFactory.EMPTY_PASSWORD, DataStoreType.H2_DATABASE);
+        assertNotNull(engine);
+        engine.setCreateBackups(false);
+
+        final Account account = new Account(AccountType.BANK, engine.getDefaultCurrency());
+        account.setName("migration-account");
+        engine.addAccount(engine.getRootAccount(), account);
+
+        final Transaction first = TransactionFactory.generateSingleEntryTransaction(account, BigDecimal.TEN,
+                LocalDate.now(), "memo", "payee", "1");
+        first.setAttachment(firstAttachment);
+        assertTrue(engine.addTransaction(first));
+
+        final Transaction second = TransactionFactory.generateSingleEntryTransaction(account, BigDecimal.ONE,
+                LocalDate.now(), "memo", "payee", "2");
+        second.setAttachment(secondAttachment);
+        assertTrue(engine.addTransaction(second));
+
+        final Transaction valid = TransactionFactory.generateSingleEntryTransaction(account, BigDecimal.ZERO,
+                LocalDate.now(), "memo", "payee", "3");
+        valid.setAttachment("valid-attachment.txt");
+        assertTrue(engine.addTransaction(valid));
+        return new LedgerContext(engine, first, second, valid);
+    }
+
+    @Test
+    void upgradedLedgerLegacyAttachmentNamesMigrateFilesAndStoredReferences() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-root"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "resume-data");
+        Files.writeString(root.resolve("caf\u00e9.txt"), "cafe-data");
+        Files.writeString(root.resolve("valid-attachment.txt"), "valid-data");
+
+        final LedgerContext ledger = createLedger("migration-ledger", "r\u00e9sum\u00e9.pdf", "caf\u00e9.txt");
+        final Map<String, String> mapping = AttachmentMigration.migrate(store, ledger.engine);
+
+        assertEquals(2, mapping.size());
+        for (final Map.Entry<String, String> entry : mapping.entrySet()) {
+            AttachmentStore.validateFileName(entry.getValue(), 128);
+            assertFalse(Files.exists(root.resolve(entry.getKey())),
+                    "legacy filename must be moved away: " + entry.getKey());
+            assertTrue(Files.isRegularFile(root.resolve(entry.getValue())),
+                    "migrated attachment must exist: " + entry.getValue());
+        }
+        assertEquals("resume-data", Files.readString(root.resolve(mapping.get("r\u00e9sum\u00e9.pdf"))));
+        assertEquals("cafe-data", Files.readString(root.resolve(mapping.get("caf\u00e9.txt"))));
+        assertEquals("valid-data", Files.readString(root.resolve("valid-attachment.txt")));
+
+        assertEquals(mapping.get("r\u00e9sum\u00e9.pdf"),
+                ledger.engine.getTransactionByUuid(ledger.first.getUuid()).getAttachment());
+        assertEquals(mapping.get("caf\u00e9.txt"),
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+        assertEquals("valid-attachment.txt",
+                ledger.engine.getTransactionByUuid(ledger.valid.getUuid()).getAttachment());
+
+        // Re-running the migration on the upgraded ledger is a no-op.
+        assertTrue(AttachmentMigration.migrate(store, ledger.engine).isEmpty());
+    }
+
+    @Test
+    void migrationCollisionAndMissingLegacyFileFailClosedWithoutChanges() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-collision"), limits());
+        final Path root = store.ensureRoot();
+        Files.writeString(root.resolve("r\u00e9sum\u00e9.pdf"), "legacy-data");
+        final String candidate = AttachmentMigration.migratedName("r\u00e9sum\u00e9.pdf", 128);
+        Files.writeString(root.resolve(candidate), "colliding-data");
+
+        final LedgerContext collisionLedger = createLedger("collision-ledger", "r\u00e9sum\u00e9.pdf",
+                "valid-attachment.txt");
+        final IOException collision = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, collisionLedger.engine));
+        assertTrue(collision.getMessage().contains("collision"),
+                "collision error must be actionable: " + collision.getMessage());
+        assertEquals("legacy-data", Files.readString(root.resolve("r\u00e9sum\u00e9.pdf")));
+        assertEquals("colliding-data", Files.readString(root.resolve(candidate)));
+        assertEquals("r\u00e9sum\u00e9.pdf", collisionLedger.engine.getTransactionByUuid(collisionLedger.first.getUuid()).getAttachment());
+
+        final AttachmentStore missingStore = new AttachmentStore(tempDir.resolve("migration-missing"), limits());
+        missingStore.ensureRoot();
+        final LedgerContext missingLedger = createLedger("missing-ledger", "missing-legacy\u00e9.pdf",
+                "valid-attachment.txt");
+        final IOException missing = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(missingStore, missingLedger.engine));
+        assertTrue(missing.getMessage().contains("missing"),
+                "missing file error must be actionable: " + missing.getMessage());
+        assertEquals("missing-legacy\u00e9.pdf", missingLedger.engine.getTransactionByUuid(missingLedger.first.getUuid()).getAttachment());
+    }
+}

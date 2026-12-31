@@ -61,6 +61,9 @@ final class AttachmentTransferClient {
     private static final int MAX_PENDING_FRAMES = 64;
     private static final int PAUSE_READS_THRESHOLD = 48;
     private static final int RESUME_READS_THRESHOLD = 16;
+    private static final int DOWNLOAD_OPEN = 0;
+    private static final int DOWNLOAD_COMMITTED = 1;
+    private static final int DOWNLOAD_CANCELLED = 2;
 
     private final Path tempDirectory;
     private final ThreadPoolExecutor serial = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -374,7 +377,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled || state.cancelled) {
+            if (state.lifecycle.get() != DOWNLOAD_OPEN) {
                 return;
             }
             if (state.tempPath != null) {
@@ -416,7 +419,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled || state.cancelled) {
+            if (state.lifecycle.get() != DOWNLOAD_OPEN) {
                 return;
             }
             if (state.channel == null || state.expectedSize < 0
@@ -429,7 +432,7 @@ final class AttachmentTransferClient {
                 while (buffer.hasRemaining()) {
                     state.channel.write(buffer);
                 }
-                if (state.cancelled) {
+                if (state.lifecycle.get() != DOWNLOAD_OPEN) {
                     return;
                 }
                 state.received += chunk.length;
@@ -446,7 +449,7 @@ final class AttachmentTransferClient {
             return;
         }
         synchronized (state) {
-            if (state.settled || state.cancelled) {
+            if (state.lifecycle.get() != DOWNLOAD_OPEN) {
                 return;
             }
             if (state.channel == null || state.expectedSize < 0 || state.received != state.expectedSize
@@ -469,6 +472,12 @@ final class AttachmentTransferClient {
                         throw new IOException("Attachment download target is not a regular file");
                     }
                 }
+                // Commit boundary: once committed, a concurrent disconnect must not fail the
+                // future; either the move completes and is reported as success, or a cancel
+                // that won the CAS prevents publication entirely.
+                if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_COMMITTED)) {
+                    return;
+                }
                 try {
                     Files.move(state.tempPath, finalPath, StandardCopyOption.ATOMIC_MOVE,
                             StandardCopyOption.REPLACE_EXISTING);
@@ -476,14 +485,17 @@ final class AttachmentTransferClient {
                     throw new IOException("Atomic attachment move is not supported", e);
                 }
                 state.tempPath = null;
-                state.settled = true;
                 if (state.deadline != null) {
                     state.deadline.cancel(false);
                 }
                 downloads.remove(state.requestId, state);
                 state.future.complete(finalPath);
             } catch (final IOException e) {
-                failDownloadLocked(state, e);
+                if (state.lifecycle.compareAndSet(DOWNLOAD_COMMITTED, DOWNLOAD_CANCELLED)) {
+                    finishCancelled(state, e);
+                } else {
+                    failDownloadLocked(state, e);
+                }
             }
         }
     }
@@ -495,10 +507,13 @@ final class AttachmentTransferClient {
     }
 
     private void failDownloadLocked(final DownloadState state, final IOException error) {
-        if (state.settled || state.cancelled) {
+        if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_CANCELLED)) {
             return;
         }
-        state.settled = true;
+        finishCancelled(state, error);
+    }
+
+    private void finishCancelled(final DownloadState state, final IOException error) {
         if (state.deadline != null) {
             state.deadline.cancel(false);
         }
@@ -536,9 +551,14 @@ final class AttachmentTransferClient {
             entry.getValue().completeExceptionally(error);
         }
         final List<DownloadState> states = new ArrayList<>(downloads.values());
-        downloads.clear();
         for (final DownloadState state : states) {
-            state.cancelled = true;
+            // Cancellation is an atomic CAS independent of the state monitor so a blocked disk
+            // operation cannot delay failure reporting. A download that already crossed the
+            // commit boundary keeps its monitor protected move and reports its actual outcome.
+            if (!state.lifecycle.compareAndSet(DOWNLOAD_OPEN, DOWNLOAD_CANCELLED)) {
+                continue;
+            }
+            downloads.remove(state.requestId, state);
             final ScheduledFuture<?> deadline = state.deadline;
             if (deadline != null) {
                 deadline.cancel(false);
@@ -563,10 +583,9 @@ final class AttachmentTransferClient {
 
     private void releaseDownloadResources(final DownloadState state) {
         synchronized (state) {
-            if (state.settled) {
+            if (state.lifecycle.get() != DOWNLOAD_CANCELLED) {
                 return;
             }
-            state.settled = true;
             if (state.channel != null) {
                 try {
                     state.channel.close();
@@ -654,8 +673,7 @@ final class AttachmentTransferClient {
         private FileChannel channel;
         private long expectedSize = -1;
         private long received;
-        private boolean settled;
-        private volatile boolean cancelled;
+        private final AtomicInteger lifecycle = new AtomicInteger(DOWNLOAD_OPEN);
         private volatile ScheduledFuture<?> deadline;
 
         private DownloadState(final String requestId, final String name, final CompletableFuture<Path> future) {

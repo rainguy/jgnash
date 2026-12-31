@@ -37,6 +37,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -173,6 +174,11 @@ class AttachmentSecurityIntegrationTest {
 
     private static void assertNoTempFiles(final Path root) throws IOException {
         assertFalse(hasTempFiles(root), "temporary upload files must be cleaned");
+    }
+
+    private static void awaitRootRuntimeEvicted(final AttachmentStore store) {
+        await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> !AttachmentTransferServer.hasRootRuntime(store));
     }
 
     private static void awaitNoTempFiles(final Path root) throws Exception {
@@ -1072,6 +1078,7 @@ class AttachmentSecurityIntegrationTest {
                     return false;
                 }
             });
+            awaitRootRuntimeEvicted(store);
             startAttachmentServer(wider, rootName,
                     new AttachmentStore(tempDir.resolve(rootName), wider), 2, 64, 200L);
             assertEquals(2, availableWorkerPermits(),
@@ -1139,6 +1146,7 @@ class AttachmentSecurityIntegrationTest {
             await().atMost(5, TimeUnit.SECONDS).until(() -> stopping.pendingCleanups() == 0);
             assertTrue(handle.isChannelClosed());
             awaitNoTempFiles(tempDir.resolve(rootName));
+            awaitRootRuntimeEvicted(store);
 
             final RemoteLimits wider = RemoteLimits.builder()
                     .maxConnectionsTotal(4)
@@ -1231,6 +1239,113 @@ class AttachmentSecurityIntegrationTest {
         try (Stream<Path> stream = Files.list(stagingOf(attachmentRoot))) {
             return stream.filter(path -> path.getFileName().toString().startsWith(TEMP_PREFIX))
                     .findFirst().orElseThrow();
+        }
+    }
+
+    @Test
+    void shutdownDrainsDeferredCleanupAndRunsStagingSweepOffCallerThread() throws Exception {
+        final String rootName = "wire-deferred-cleanup-sweep";
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final BlockingSweepStore store = new BlockingSweepStore(tempDir.resolve(rootName), limits);
+        startAttachmentServer(limits, rootName, store, 1, 1, 200L);
+        final AttachmentTransferServer stopping = server;
+        server = null;
+
+        final CountDownLatch firstStarted = new CountDownLatch(1);
+        final CountDownLatch releaseFirst = new CountDownLatch(1);
+        final CountDownLatch deferredRan = new CountDownLatch(1);
+        try {
+            assertTrue(invokeSubmitCleanup(stopping, () -> {
+                firstStarted.countDown();
+                try {
+                    releaseFirst.await(10, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(invokeSubmitCleanup(stopping, () -> {
+                // queued behind the blocked cleanup task
+            }));
+            assertFalse(invokeSubmitCleanup(stopping, deferredRan::countDown),
+                    "a saturated cleanup queue must defer the task for shutdown drain");
+            assertEquals(3, stopping.pendingCleanups());
+
+            store.blockSweep.set(true);
+            final CountDownLatch stopped = new CountDownLatch(1);
+            final AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+            final Thread stopper = new Thread(() -> {
+                try {
+                    stopping.stopServer();
+                } catch (final Throwable t) {
+                    stopFailure.set(t);
+                } finally {
+                    stopped.countDown();
+                }
+            }, "attachment-deferred-sweep-stop");
+            stopper.start();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS),
+                    "shutdown must not block on a synchronous staging sweep");
+            assertNull(stopFailure.get());
+            assertTrue(store.sweepEntered.await(5, TimeUnit.SECONDS),
+                    "the staging sweep must run asynchronously off the shutdown caller");
+            assertTrue(deferredRan.await(5, TimeUnit.SECONDS),
+                    "deferred cleanup must be drained to the overflow pool instead of stranded");
+            assertTrue(AttachmentTransferServer.hasRootRuntime(store),
+                    "the root runtime must stay accounted while the staging sweep is still running");
+
+            final CountDownLatch postShutdownTask = new CountDownLatch(1);
+            assertTrue(invokeSubmitCleanup(stopping, postShutdownTask::countDown),
+                    "cleanup submitted after shutdown must go to the overflow pool");
+            assertTrue(postShutdownTask.await(5, TimeUnit.SECONDS));
+
+            releaseFirst.countDown();
+            store.releaseSweep.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> stopping.pendingCleanups() == 0);
+            awaitRootRuntimeEvicted(store);
+        } finally {
+            releaseFirst.countDown();
+            store.releaseSweep.countDown();
+        }
+    }
+
+    private static boolean invokeSubmitCleanup(final AttachmentTransferServer target, final Runnable task)
+            throws Exception {
+        final Method method = AttachmentTransferServer.class.getDeclaredMethod("submitCleanup", Runnable.class);
+        method.setAccessible(true);
+        return (boolean) method.invoke(target, task);
+    }
+
+    private static final class BlockingSweepStore extends AttachmentStore {
+        private final AtomicBoolean blockSweep = new AtomicBoolean(false);
+        private final CountDownLatch sweepEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseSweep = new CountDownLatch(1);
+
+        private BlockingSweepStore(final Path root, final RemoteLimits limits) {
+            super(root, limits);
+        }
+
+        @Override
+        public void cleanupTemporaryFiles() {
+            if (blockSweep.get()) {
+                sweepEntered.countDown();
+                try {
+                    releaseSweep.await(10, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            super.cleanupTemporaryFiles();
         }
     }
 

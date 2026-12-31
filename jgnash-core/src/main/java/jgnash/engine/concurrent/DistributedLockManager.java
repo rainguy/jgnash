@@ -214,6 +214,11 @@ public class DistributedLockManager implements LockManager {
             final ConnectionGeneration current = connection;
             if (current != null && !current.retired && current.connection.isConnected()) {
                 keepNew = false;
+            } else if (generation.retired || !generation.connection.isConnected()) {
+                // The new generation was retired or closed while the secure handshake was in
+                // progress (for example a concurrent close raced publication). Never install a
+                // dead generation.
+                keepNew = false;
             } else {
                 previous = current;
                 connection = generation;
@@ -223,7 +228,13 @@ public class DistributedLockManager implements LockManager {
             generation.retired = true;
             failPending(generation, new RemoteSecurityException("Remote lock connection superseded"));
             reapGeneration(generation, true);
-            return true;
+            synchronized (connectLock) {
+                final ConnectionGeneration current = connection;
+                if (current != null && !current.retired && current.connection.isConnected()) {
+                    return true;
+                }
+            }
+            return false;
         }
         if (previous != null) {
             retireGeneration(previous, "Remote lock connection replaced");

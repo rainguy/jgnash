@@ -99,8 +99,18 @@ public class DistributedLockServer {
     private ExecutorService requestExecutor;
     private Semaphore pendingRequests;
     private Semaphore pendingReleases;
-    private volatile Consumer<String> identityFence;
+    private volatile IdentityFence identityFence;
     private volatile boolean started;
+
+    /**
+     * Asynchronous certificate-identity fence. The fence must invoke {@code confirmed} only
+     * after stale database work for the identity has actually terminated or rolled back; until
+     * then the closed session's locks stay held. Timeout or failure must not confirm release.
+     */
+    @FunctionalInterface
+    public interface IdentityFence {
+        void fence(String fingerprint, Runnable confirmed, Consumer<Throwable> failed);
+    }
 
     public DistributedLockServer(final int port, final RemoteSecurityContext security) {
         this(port, security, new RemoteConnectionLimiter(security.limits()));
@@ -130,7 +140,7 @@ public class DistributedLockServer {
      * Installs a fence invoked with the peer certificate fingerprint before a closed session's
      * locks are released, ensuring stale backend work from that identity is terminated first.
      */
-    public void setIdentityFence(final Consumer<String> fence) {
+    public void setIdentityFence(final IdentityFence fence) {
         this.identityFence = fence;
     }
 
@@ -360,17 +370,26 @@ public class DistributedLockServer {
                     cancelled.set(true);
                 }
             }
-            final Consumer<String> fence = identityFence;
+            final Runnable release = () -> {
+                final int released = registry.releaseSession(sessionId);
+                if (released > 0) {
+                    logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
+                }
+            };
+            final IdentityFence fence = identityFence;
             if (fence != null && session.getPeerCertificate() != null) {
                 try {
-                    fence.accept(RemoteAuthorizationPolicy.fingerprint(session.getPeerCertificate()));
+                    fence.fence(RemoteAuthorizationPolicy.fingerprint(session.getPeerCertificate()), release,
+                            error -> logger.log(Level.SEVERE,
+                                    "Lock identity fence did not confirm; retaining locks for closed session",
+                                    error));
                 } catch (final Exception e) {
-                    logger.log(Level.WARNING, "Unable to fence closed lock session identity", e);
+                    // Fail closed: do not release the session's holds without a confirmed fence.
+                    logger.log(Level.SEVERE,
+                            "Unable to fence closed lock session identity; retaining locks", e);
                 }
-            }
-            final int released = registry.releaseSession(sessionId);
-            if (released > 0) {
-                logger.log(Level.WARNING, "Released {0} stale lock(s) for closed remote session", released);
+            } else {
+                release.run();
             }
         }
     }

@@ -1323,29 +1323,36 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
         final int base = freePortBlock();
         final JpaNetworkServer failedServer = new JpaNetworkServer();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicBoolean running = new AtomicBoolean(false);
+        Thread thread = null;
         try (ServerSocket blocker = new ServerSocket()) {
             blocker.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base + 2));
-            final Thread thread = new Thread(() -> {
+            thread = new Thread(() -> {
                 try {
-                    failedServer.startServer(databaseFile, base, password, config, () -> { });
+                    failedServer.startServer(databaseFile, base, password, config, () -> running.set(true));
                 } catch (final Throwable t) {
                     failure.set(t);
                 }
             }, "SecureJdbcGatewayBindFailureTest");
             thread.setDaemon(true);
             thread.start();
-            await().atMost(30, TimeUnit.SECONDS).until(() -> failure.get() != null || !thread.isAlive());
+            final Thread worker = thread;
+            await().atMost(30, TimeUnit.SECONDS).until(
+                    () -> failure.get() != null || running.get() || !worker.isAlive());
             if (failure.get() == null) {
                 failedServer.stopServer();
-                thread.join(TimeUnit.SECONDS.toMillis(20));
             }
-            assertFalse(thread.isAlive(), "failed server startup must return");
+            worker.join();
+            assertFalse(worker.isAlive(), "failed server startup must return");
             assertNotNull(failure.get(), "occupied lock port must fail server startup");
             try (ServerSocket freeCheck = new ServerSocket()) {
                 freeCheck.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), base));
             }
         } finally {
             failedServer.stopServer();
+            if (thread != null) {
+                thread.join();
+            }
         }
         final ServerHandle restarted = new ServerHandle(databaseFile, base, password, config);
         restarted.start();

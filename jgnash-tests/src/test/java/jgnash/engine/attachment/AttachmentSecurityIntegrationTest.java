@@ -2652,11 +2652,13 @@ class AttachmentSecurityIntegrationTest {
             Files.writeString(outcome, "committed-outcome");
             download.complete(outcome);
             final Path delivered = lookup.get(5, TimeUnit.SECONDS);
-            assertEquals(outcome, delivered,
-                    "disconnect must report the committed transfer outcome instead of failure");
+            assertNotNull(delivered, "disconnect must report the committed transfer outcome");
+            assertFalse(delivered.startsWith(cacheDir),
+                    "delivered result must be handed off outside the disposable cache directory");
             assertEquals("committed-outcome", Files.readString(delivered),
-                    "the delivered in-cache result must remain readable after disconnect cleanup");
+                    "the delivered handoff result must remain readable after disconnect cleanup");
             await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(marker));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(cacheDir));
             assertTrue(Files.exists(delivered),
                     "delivered result must survive deferred cache cleanup for caller handoff");
         } finally {
@@ -2673,21 +2675,29 @@ class AttachmentSecurityIntegrationTest {
         final DistributedAttachmentManager manager = new DistributedAttachmentManager("localhost", 1,
                 clientSecurity(support.fullClient, limits));
         final Path cacheDir = (Path) getField(manager, "tempAttachmentPath");
-        final Path deliveredPath = cacheDir.resolve("replacement.bin");
-        Files.writeString(deliveredPath, "delivered-content");
+        final Path cachedPath = cacheDir.resolve("replacement.bin");
+        Files.writeString(cachedPath, "delivered-content");
         try {
             final Future<Path> lookup = manager.getAttachment("replacement.bin");
             final Path delivered = lookup.get(5, TimeUnit.SECONDS);
-            assertEquals(deliveredPath, delivered,
-                    "cached attachment must be handed to the caller from the cache directory");
-            assertTrue(Files.deleteIfExists(deliveredPath),
-                    "test setup must remove the delivered file before caching replacement content");
-            Files.writeString(deliveredPath, "replacement-content-never-delivered");
+            assertNotNull(delivered, "cached attachment lookup must succeed");
+            assertFalse(delivered.startsWith(cacheDir),
+                    "cached attachment must be handed off outside the cache directory");
+            assertEquals("delivered-content", Files.readString(delivered));
+            final long changedTime = Files.getLastModifiedTime(delivered).toMillis() + 5000L;
+            assertTrue(delivered.toFile().setLastModified(changedTime),
+                    "test must be able to change the delivered handoff modification time");
+
+            final Path replacement = cacheDir.resolve("replacement.bin");
+            Files.writeString(replacement, "replacement-content-never-delivered");
 
             manager.disconnectFromServer();
-            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(deliveredPath));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !Files.exists(replacement));
             assertFalse(Files.exists(cacheDir),
                     "cache directory with only undelivered replacement content must be removed");
+            assertTrue(Files.exists(delivered),
+                    "delivered handoff file must remain regardless of cache replacement or metadata");
+            assertEquals("delivered-content", Files.readString(delivered));
         } finally {
             manager.disconnectFromServer();
         }

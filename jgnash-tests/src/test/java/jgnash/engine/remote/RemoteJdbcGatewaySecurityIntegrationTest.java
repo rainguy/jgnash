@@ -1105,11 +1105,20 @@ class RemoteJdbcGatewaySecurityIntegrationTest {
                 }
                 gateway.stop();
                 gateway.start();
+                final Method reserve = RemoteJdbcGateway.class.getDeclaredMethod("reservePendingTermination");
+                reserve.setAccessible(true);
+                final Method release = RemoteJdbcGateway.class.getDeclaredMethod("releasePendingTermination");
+                release.setAccessible(true);
+                assertTrue((boolean) reserve.invoke(gateway),
+                        "restarted gateway must accept a new teardown reservation");
+                assertEquals(1, pendingTerminations(gateway));
                 releaseBarrier.countDown();
                 assertTrue(barrierReturned.await(5, TimeUnit.SECONDS));
                 Thread.sleep(150L);
-                assertEquals(0, pendingTerminations(gateway),
+                assertEquals(1, pendingTerminations(gateway),
                         "stale generation fence completion must not consume restarted reservations");
+                release.invoke(gateway);
+                assertEquals(0, pendingTerminations(gateway));
 
                 final CountDownLatch confirmed = new CountDownLatch(1);
                 final AtomicReference<Throwable> failure = new AtomicReference<>();

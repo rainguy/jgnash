@@ -90,8 +90,14 @@ class XStreamTransactionDAO extends AbstractXStreamDAO implements TransactionDAO
             }
             throw new IOException("Unable to commit attachment reference migration", e);
         } catch (final IOException e) {
-            for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
-                original.getKey().setAttachment(original.getValue());
+            // A failure after the atomic replacement published the batch has changed the ledger
+            // already; keep memory consistent with the published state instead of claiming the
+            // batch was rolled back, while still reporting that durability is unconfirmed.
+            if (!(e instanceof AbstractXStreamContainer.DurableCommitException durable
+                    && durable.isPublished())) {
+                for (final Map.Entry<Transaction, String> original : originals.entrySet()) {
+                    original.getKey().setAttachment(original.getValue());
+                }
             }
             throw e;
         }

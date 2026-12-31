@@ -104,6 +104,29 @@ class JpaAttachmentDurabilityBarrierTest {
     }
 
     @Test
+    void hsqldbBarrierRejectsIncompleteCheckpointArtifactsAndLogOnlyLayout() throws Exception {
+        final Path dir = Files.createDirectories(tempDir.resolve("hsql-artifacts"));
+        final Path base = dir.resolve("ledger");
+        Files.writeString(dir.resolve("ledger.script"), "script");
+        Files.writeString(dir.resolve("ledger.script.new"), "incomplete checkpoint");
+        final IOException incomplete = assertThrows(IOException.class,
+                () -> JpaDatabasePaths.syncHsqlDatabaseFiles("jdbc:hsqldb:file:" + base));
+        assertTrue(incomplete.getMessage().contains(".script.new")
+                        || incomplete.getMessage().contains("Incomplete"),
+                "incomplete checkpoint artifact must reject the barrier: " + incomplete.getMessage());
+        Files.delete(dir.resolve("ledger.script.new"));
+        JpaDatabasePaths.syncHsqlDatabaseFiles("jdbc:hsqldb:file:" + base);
+
+        Files.delete(dir.resolve("ledger.script"));
+        Files.writeString(dir.resolve("ledger.log"), "log");
+        final IOException logOnly = assertThrows(IOException.class,
+                () -> JpaDatabasePaths.syncHsqlDatabaseFiles("jdbc:hsqldb:file:" + base));
+        assertTrue(logOnly.getMessage().contains("No complete"),
+                "a log file alone must not satisfy the main database artifact check: "
+                        + logOnly.getMessage());
+    }
+
+    @Test
     void hsqldbBarrierIgnoresUnrelatedFilesSharingDatabasePrefix() throws Exception {
         final Path database = tempDir.resolve("hsql-healthy-ledger" + JpaHsqlDataStore.FILE_EXT);
         final Path unrelated = tempDir.resolve("hsql-healthy-ledger.notes.txt");

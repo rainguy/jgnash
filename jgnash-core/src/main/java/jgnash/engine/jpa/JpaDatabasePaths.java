@@ -47,7 +47,8 @@ final class JpaDatabasePaths {
     private static final List<String> HSQL_ARTIFACT_SUFFIXES = List.of(".script", ".log", ".data",
             ".backup", ".properties", ".lobs", ".tmp");
 
-    private static final List<String> HSQL_MAIN_SUFFIXES = List.of(".script", ".log", ".data");
+    private static final List<String> HSQL_TRANSIENT_SUFFIXES = List.of(".script.new", ".log.new",
+            ".data.new", ".backup.new", ".properties.new", ".lobs.new");
 
     private JpaDatabasePaths() {
     }
@@ -98,8 +99,15 @@ final class JpaDatabasePaths {
             throw new IOException("HSQLDB database path has no parent directory");
         }
         final String basePrefix = baseName.toString();
+        for (final String transientSuffix : HSQL_TRANSIENT_SUFFIXES) {
+            final String name = basePrefix + transientSuffix;
+            if (Files.exists(parent.resolve(name), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Incomplete HSQLDB checkpoint state during durability barrier: "
+                        + name);
+            }
+        }
         final List<Path> files = new ArrayList<>();
-        boolean mainFile = false;
+        boolean scriptFile = false;
         for (final String suffix : HSQL_ARTIFACT_SUFFIXES) {
             final String name = basePrefix + suffix;
             final Path path = parent.resolve(name);
@@ -114,13 +122,14 @@ final class JpaDatabasePaths {
             }
             if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
                 files.add(path);
-                if (HSQL_MAIN_SUFFIXES.contains(suffix)) {
-                    mainFile = true;
+                if (".script".equals(suffix)) {
+                    scriptFile = true;
                 }
             }
         }
-        if (files.isEmpty() || !mainFile) {
-            throw new IOException("No HSQLDB database files found for durability barrier at " + base);
+        if (files.isEmpty() || !scriptFile) {
+            throw new IOException("No complete HSQLDB database files found for durability barrier at "
+                    + base);
         }
         for (final Path file : files) {
             try {

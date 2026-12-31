@@ -553,6 +553,75 @@ class AttachmentMigrationSecurityTest {
     }
 
     @Test
+    void recoveryRejectsJournalRowWithoutMatchingMigratedReference() throws Exception {
+        final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-missing-row-ref"),
+                limits());
+        final Path root = store.ensureRoot();
+        final String firstLegacy = "r\u00e9sum\u00e9.pdf";
+        final String secondLegacy = "caf\u00e9.txt";
+        final String firstTarget = AttachmentMigration.migratedName(firstLegacy, 128);
+        final String secondTarget = AttachmentMigration.migratedName(secondLegacy, 128);
+        Files.writeString(root.resolve(firstTarget), "resume-data");
+        Files.writeString(root.resolve(secondTarget), "cafe-data");
+        final LedgerContext ledger = createLedger("missing-row-ref-ledger", firstLegacy,
+                "valid-attachment.txt");
+        final Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put(firstLegacy, firstTarget);
+        mapping.put(secondLegacy, secondTarget);
+        final Path journal = AttachmentMigration.journalPath(root);
+        AttachmentMigration.writeJournal(journal, mapping);
+        ledger.engine.updateTransactionAttachments(Map.of(ledger.first.getUuid(), firstTarget));
+
+        final IOException failure = assertThrows(IOException.class,
+                () -> AttachmentMigration.migrate(store, ledger.engine));
+        assertTrue(failure.getMessage().contains("no stored migrated reference")
+                        || failure.getMessage().contains("inconsistent"),
+                "recovery must require a migrated reference for every journal row: "
+                        + failure.getMessage());
+        assertTrue(Files.exists(journal), "inconsistent recovery must retain the journal");
+        assertTrue(Files.exists(root.resolve(firstTarget)));
+        assertTrue(Files.exists(root.resolve(secondTarget)));
+        assertEquals("valid-attachment.txt",
+                ledger.engine.getTransactionByUuid(ledger.second.getUuid()).getAttachment());
+    }
+
+    @Test
+    void xstreamPostPublicationSyncFailureKeepsPublishedReferencesInMemory() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+        for (final DataStoreType type : new DataStoreType[]{DataStoreType.XML, DataStoreType.BINARY_XSTREAM}) {
+            final Path ledgerDir = Files.createDirectories(tempDir.resolve("post-publish-"
+                    + type.name().toLowerCase()));
+            final Path database = ledgerDir.resolve("post-publish." + type.getDataStore().getFileExt());
+            final Engine engine = EngineFactory.bootLocalEngine(database.toString(), EngineFactory.DEFAULT,
+                    EngineFactory.EMPTY_PASSWORD, type);
+            assertNotNull(engine);
+            final LedgerContext ledger = populateLedger(engine, "first.txt", "second.txt");
+            final UUID firstUuid = ledger.first.getUuid();
+            try {
+                // Write+execute without read permits the atomic temp write/replace but makes the
+                // parent directory fsync fail after publication.
+                Files.setPosixFilePermissions(ledgerDir, PosixFilePermissions.fromString("-wx------"));
+                final IOException failure = assertThrows(IOException.class,
+                        () -> ledger.engine.updateTransactionAttachments(
+                                Map.of(firstUuid, "updated-first.txt")));
+                assertTrue(failure.getMessage().contains("published"),
+                        "post-publication sync failure must report published state: "
+                                + failure.getMessage());
+                assertEquals("updated-first.txt", ledger.first.getAttachment(),
+                        "published batch must not be reported as rolled back in memory: " + type);
+            } finally {
+                Files.setPosixFilePermissions(ledgerDir, PosixFilePermissions.fromString("rwx------"));
+            }
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+            final Engine reopened = EngineFactory.bootLocalEngine(database.toString(),
+                    EngineFactory.DEFAULT, EngineFactory.EMPTY_PASSWORD, type);
+            assertEquals("updated-first.txt", reopened.getTransactionByUuid(firstUuid).getAttachment(),
+                    "published ledger and memory must agree after post-publication failure: " + type);
+            EngineFactory.closeEngine(EngineFactory.DEFAULT);
+        }
+    }
+
+    @Test
     void hsqldbMigrationConfirmsDatabaseDurabilityBeforeRemovingJournal() throws Exception {
         final AttachmentStore store = new AttachmentStore(tempDir.resolve("migration-hsql"), limits());
         final Path root = store.ensureRoot();

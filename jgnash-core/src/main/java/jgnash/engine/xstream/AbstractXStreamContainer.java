@@ -260,6 +260,23 @@ abstract class AbstractXStreamContainer {
      */
     abstract void commitDurably() throws IOException;
 
+    /**
+     * Reports whether the atomic replacement already published the new container state before
+     * a later durability step failed.
+     */
+    static class DurableCommitException extends IOException {
+        private final boolean published;
+
+        DurableCommitException(final String message, final boolean published, final Throwable cause) {
+            super(message, cause);
+            this.published = published;
+        }
+
+        boolean isPublished() {
+            return published;
+        }
+    }
+
     final void ensureOpen() throws IOException {
         if (closed) {
             throw new IOException("XStream database is closed");

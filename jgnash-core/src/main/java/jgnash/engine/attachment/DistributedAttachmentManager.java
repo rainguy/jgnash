@@ -2,6 +2,7 @@ package jgnash.engine.attachment;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -9,7 +10,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
@@ -17,7 +17,6 @@ import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -39,6 +38,7 @@ public class DistributedAttachmentManager implements AttachmentManager {
 
     private static final Logger logger = Logger.getLogger(DistributedAttachmentManager.class.getName());
     private static final String TEMP_ATTACHMENT_PATH = "jGnashTemp-";
+    private static final String DELIVERED_ATTACHMENT_PATH = "jGnashDelivered-";
 
     private final ExecutorService executorService = Executors.newCachedThreadPool();
 
@@ -48,10 +48,11 @@ public class DistributedAttachmentManager implements AttachmentManager {
     private final RemoteLimits limits;
 
     private volatile Path tempAttachmentPath;
+    private volatile Path deliveredAttachmentPath;
     private volatile AttachmentTransferClient fileClient;
     private final Object lookupLock = new Object();
     private final Set<LookupFuture> activeLookups = new HashSet<>();
-    private final Map<Path, DeliveredFile> deliveredResults = new ConcurrentHashMap<>();
+    private final Map<String, Set<Path>> deliveredByName = new ConcurrentHashMap<>();
     private boolean disconnected;
     private boolean cacheCleanupPending;
 
@@ -62,19 +63,46 @@ public class DistributedAttachmentManager implements AttachmentManager {
         this.security = security;
         this.limits = security.limits();
 
+        Path cache = null;
+        Path delivered = null;
         try {
-            if (!OS.isSystemWindows()) {
-                final EnumSet<PosixFilePermission> permissions = EnumSet.of(PosixFilePermission.OWNER_READ,
-                        PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
-                final FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(permissions);
-                tempAttachmentPath = Files.createTempDirectory(TEMP_ATTACHMENT_PATH, attr);
-                Files.setPosixFilePermissions(tempAttachmentPath, permissions);
-            } else {
-                tempAttachmentPath = Files.createTempDirectory(TEMP_ATTACHMENT_PATH);
-            }
-            fileClient = new AttachmentTransferClient(tempAttachmentPath);
+            cache = createSecureTempDirectory(null, TEMP_ATTACHMENT_PATH);
+            delivered = createSecureTempDirectory(null, DELIVERED_ATTACHMENT_PATH);
+            tempAttachmentPath = cache;
+            deliveredAttachmentPath = delivered;
+            fileClient = new AttachmentTransferClient(cache);
         } catch (final IOException e) {
+            deleteQuietly(cache);
+            deleteQuietly(delivered);
             logger.log(Level.SEVERE, "Unable to create secure attachment cache directory", e);
+        }
+    }
+
+    private static Path createSecureTempDirectory(final Path parent, final String prefix)
+            throws IOException {
+        final Path directory;
+        if (!OS.isSystemWindows()) {
+            final EnumSet<PosixFilePermission> permissions = EnumSet.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
+            final FileAttribute<Set<PosixFilePermission>> attr =
+                    PosixFilePermissions.asFileAttribute(permissions);
+            directory = parent == null ? Files.createTempDirectory(prefix, attr)
+                    : Files.createTempDirectory(parent, prefix, attr);
+            Files.setPosixFilePermissions(directory, permissions);
+        } else {
+            directory = parent == null ? Files.createTempDirectory(prefix)
+                    : Files.createTempDirectory(parent, prefix);
+        }
+        return directory;
+    }
+
+    private static void deleteQuietly(final Path path) {
+        if (path != null) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (final IOException ignored) {
+                // best effort cleanup of an unusable cache layout
+            }
         }
     }
 
@@ -151,6 +179,16 @@ public class DistributedAttachmentManager implements AttachmentManager {
                         && Files.isRegularFile(cached, LinkOption.NOFOLLOW_LINKS)
                         && !Files.isSymbolicLink(cached)) {
                     Files.deleteIfExists(cached);
+                }
+                final Set<Path> handoffs = deliveredByName.remove(name);
+                if (handoffs != null) {
+                    for (final Path handoff : handoffs) {
+                        Files.deleteIfExists(handoff);
+                        final Path generation = handoff.getParent();
+                        if (generation != null) {
+                            Files.deleteIfExists(generation);
+                        }
+                    }
                 }
             }
         } catch (final IOException | RuntimeException ignored) {
@@ -282,42 +320,52 @@ public class DistributedAttachmentManager implements AttachmentManager {
                     || future.isCancelled() || future.isDone()) {
                 return;
             }
-            if (result != null) {
-                // Retain the delivered cache file across disconnect cleanup so the caller can
-                // open the path returned by the completed future. Retention is tied to this
-                // file's identity, not its historical pathname.
-                final Path normalized = result.toAbsolutePath().normalize();
-                try {
-                    deliveredResults.put(normalized, DeliveredFile.capture(normalized));
-                } catch (final IOException | RuntimeException e) {
-                    logger.log(Level.FINE, "Unable to record delivered attachment identity", e);
-                }
-            }
-            future.complete(result);
+            // A result inside the shared cache directory is moved into a separately owned
+            // handoff location before the caller receives it, so later cache replacement at the
+            // same pathname or disconnect cache cleanup can never modify or remove the delivered
+            // file regardless of filesystem metadata support.
+            final Path deliveredResult = result == null ? null : publishDeliveredResult(result);
+            future.complete(deliveredResult);
         }
     }
 
-    private record DeliveredFile(Object fileKey, long size, FileTime lastModified) {
-        private static DeliveredFile capture(final Path path) throws IOException {
-            final BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class,
-                    LinkOption.NOFOLLOW_LINKS);
-            return new DeliveredFile(attributes.fileKey(), attributes.size(),
-                    attributes.lastModifiedTime());
+    private Path publishDeliveredResult(final Path result) {
+        final Path cacheRoot = tempAttachmentPath;
+        if (cacheRoot == null) {
+            return result;
         }
-
-        private boolean matches(final Path candidate) {
-            try {
-                final BasicFileAttributes attributes = Files.readAttributes(candidate,
-                        BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (attributes.isSymbolicLink() || !attributes.isRegularFile()) {
-                    return false;
-                }
-                return Objects.equals(fileKey, attributes.fileKey())
-                        && size == attributes.size()
-                        && lastModified.equals(attributes.lastModifiedTime());
-            } catch (final IOException e) {
-                return false;
+        final Path normalized = result.toAbsolutePath().normalize();
+        final Path normalizedCache = cacheRoot.toAbsolutePath().normalize();
+        if (!normalized.startsWith(normalizedCache) || normalized.equals(normalizedCache)) {
+            // Results outside the cache directory are never touched by cache cleanup.
+            return result;
+        }
+        final Path deliveredRoot = deliveredAttachmentPath;
+        if (deliveredRoot == null) {
+            logger.warning("Delivered attachment handoff directory is unavailable");
+            return null;
+        }
+        try {
+            final String name = normalized.getFileName().toString();
+            final Path generation = createSecureTempDirectory(deliveredRoot, "handoff-");
+            final Path handoff = generation.resolve(name).normalize();
+            if (handoff.getParent() == null || !handoff.getParent().equals(generation)) {
+                deleteQuietly(generation);
+                throw new IOException("Delivered attachment handoff escapes its owned directory");
             }
+            try {
+                Files.move(normalized, handoff, StandardCopyOption.ATOMIC_MOVE);
+            } catch (final AtomicMoveNotSupportedException e) {
+                Files.move(normalized, handoff);
+            }
+            generation.toFile().deleteOnExit();
+            handoff.toFile().deleteOnExit();
+            deliveredRoot.toFile().deleteOnExit();
+            deliveredByName.computeIfAbsent(name, ignored -> ConcurrentHashMap.newKeySet()).add(handoff);
+            return handoff;
+        } catch (final IOException | RuntimeException e) {
+            logger.log(Level.WARNING, "Unable to move delivered attachment into owned handoff storage", e);
+            return null;
         }
     }
 
@@ -415,36 +463,20 @@ public class DistributedAttachmentManager implements AttachmentManager {
         if (cacheRoot == null) {
             return;
         }
-        boolean retained = false;
         try (final DirectoryStream<Path> stream = Files.newDirectoryStream(cacheRoot)) {
             for (final Path path : stream) {
                 if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
                     continue;
-                }
-                final Path normalized = path.toAbsolutePath().normalize();
-                final DeliveredFile delivered = deliveredResults.get(normalized);
-                if (delivered != null && delivered.matches(normalized)) {
-                    if (!retained) {
-                        cacheRoot.toFile().deleteOnExit();
-                    }
-                    normalized.toFile().deleteOnExit();
-                    retained = true;
-                    continue;
-                }
-                if (delivered != null) {
-                    deliveredResults.remove(normalized, delivered);
                 }
                 Files.deleteIfExists(path);
             }
         } catch (final IOException e) {
             logger.log(Level.FINE, "Unable to clean attachment cache", e);
         }
-        if (!retained) {
-            try {
-                Files.deleteIfExists(cacheRoot);
-            } catch (final IOException e) {
-                logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
-            }
+        try {
+            Files.deleteIfExists(cacheRoot);
+        } catch (final IOException e) {
+            logger.log(Level.FINE, "Unable to delete attachment cache directory", e);
         }
     }
 }

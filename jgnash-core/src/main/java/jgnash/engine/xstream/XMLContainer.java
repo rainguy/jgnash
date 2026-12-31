@@ -170,7 +170,12 @@ class XMLContainer extends AbstractXStreamContainer {
                     throw new IOException("Atomic XML database replacement is not supported", e);
                 }
                 temp = null;
-                forceParentDirectoryDurably(path);
+                try {
+                    forceParentDirectoryDurably(path);
+                } catch (final IOException | RuntimeException e) {
+                    throw new DurableCommitException("XML database was atomically published but its "
+                            + "directory durability could not be confirmed", true, e);
+                }
             } catch (final IOException e) {
                 throw e;
             } catch (final RuntimeException e) {

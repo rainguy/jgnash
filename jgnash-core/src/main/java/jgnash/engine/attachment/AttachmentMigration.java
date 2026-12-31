@@ -343,6 +343,7 @@ public final class AttachmentMigration {
         boolean legacyReferenceSeen = false;
         boolean unmovedJournalEntrySeen = false;
         boolean unjournaledTargetEntrySeen = false;
+        final List<String> missingTargetReferences = new ArrayList<>();
         for (final Map.Entry<String, String> entry : mapping.entrySet()) {
             final String legacy = entry.getKey();
             final String target = entry.getValue();
@@ -374,6 +375,7 @@ public final class AttachmentMigration {
                 }
             }
             final List<String> targetReferences = referencesByIdentity.get(targetIdentity);
+            boolean exactTargetReferenced = false;
             if (targetReferences != null) {
                 for (final String reference : targetReferences) {
                     if (!reference.equals(target)) {
@@ -381,6 +383,7 @@ public final class AttachmentMigration {
                                 + "' -> '" + target + "'; stored attachment reference '" + reference
                                 + "' resolves to the migration target");
                     }
+                    exactTargetReferenced = true;
                     migratedTargetReferenceSeen = true;
                     if (!(resumedTarget && targetExists && !sourceExists)) {
                         throw new IOException("Attachment migration name collision for '" + legacy
@@ -391,6 +394,9 @@ public final class AttachmentMigration {
                         unjournaledTargetEntrySeen = true;
                     }
                 }
+            }
+            if (!exactTargetReferenced) {
+                missingTargetReferences.add("'" + legacy + "' -> '" + target + "'");
             }
             if (sourceExists || !targetExists) {
                 unmovedJournalEntrySeen = true;
@@ -450,6 +456,12 @@ public final class AttachmentMigration {
                 throw new IOException("Attachment migration recovery is inconsistent; stored references "
                         + "use migration targets while a journaled attachment file has not moved; restore "
                         + "the attachment files before starting the secure server");
+            }
+            if (!missingTargetReferences.isEmpty()) {
+                throw new IOException("Attachment migration recovery is inconsistent; journaled mappings "
+                        + "have no stored migrated reference: "
+                        + String.join(", ", missingTargetReferences)
+                        + "; restore the journal or references before starting the secure server");
             }
         }
         return moves;

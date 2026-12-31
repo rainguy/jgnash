@@ -138,9 +138,9 @@ final class JpaDatabasePaths {
                 throw new IOException("Unable to sync HSQLDB database file " + file.getFileName(), e);
             }
         }
-        try (final FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ)) {
-            directory.force(true);
-        } catch (final IOException | UnsupportedOperationException e) {
+        try {
+            jgnash.engine.DirectoryDurability.forceDirectory(parent);
+        } catch (final IOException | RuntimeException e) {
             throw new IOException("Unable to sync HSQLDB database directory", e);
         }
     }

@@ -330,9 +330,9 @@ abstract class AbstractXStreamContainer {
         if (parent == null) {
             throw new IOException("XStream durability barrier requires a parent directory");
         }
-        try (FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ)) {
-            directory.force(true);
-        } catch (final IOException | UnsupportedOperationException e) {
+        try {
+            jgnash.engine.DirectoryDurability.forceDirectory(parent);
+        } catch (final IOException | RuntimeException e) {
             throw new IOException("XStream durability barrier could not sync the database directory", e);
         }
     }

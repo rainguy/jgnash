@@ -53,6 +53,7 @@ public final class RemoteJdbcClientTunnel {
     private final Set<Socket> activeRemoteSockets = new HashSet<>();
 
     private ServerSocket serverSocket;
+    private Thread acceptorThread;
     private volatile boolean closed;
     private int localPort;
     private InetAddress boundAddress;
@@ -77,7 +78,7 @@ public final class RemoteJdbcClientTunnel {
         localPort = socket.getLocalPort();
         boundAddress = loopback;
         closed = false;
-        Thread.ofVirtual().name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
+        acceptorThread = Thread.ofVirtual().name("jGnash JDBC Tunnel Acceptor").start(this::acceptLoop);
     }
 
     public int getLocalPort() {
@@ -89,10 +90,11 @@ public final class RemoteJdbcClientTunnel {
     }
 
     private void acceptLoop() {
+        final ServerSocket listener = serverSocket;
         while (!closed) {
             final Socket localSocket;
             try {
-                localSocket = serverSocket.accept();
+                localSocket = listener.accept();
             } catch (final SocketException e) {
                 break;
             } catch (final IOException e) {
@@ -187,6 +189,7 @@ public final class RemoteJdbcClientTunnel {
 
     public void close() {
         final List<Socket> sockets;
+        final Thread acceptor;
         synchronized (this) {
             if (closed) {
                 return;
@@ -196,6 +199,8 @@ public final class RemoteJdbcClientTunnel {
             sockets.addAll(activeRemoteSockets);
             activeLocalSockets.clear();
             activeRemoteSockets.clear();
+            acceptor = acceptorThread;
+            acceptorThread = null;
             if (serverSocket != null) {
                 closeQuietly(serverSocket);
                 serverSocket = null;
@@ -203,6 +208,15 @@ public final class RemoteJdbcClientTunnel {
         }
         for (final Socket socket : sockets) {
             closeQuietly(socket);
+        }
+        if (acceptor != null && acceptor != Thread.currentThread()) {
+            try {
+                // Wait for the acceptor to observe the closed listener so the local port is
+                // guaranteed to stop accepting before close returns.
+                acceptor.join(TimeUnit.SECONDS.toMillis(5));
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

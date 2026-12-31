@@ -583,9 +583,9 @@ public final class AttachmentMigration {
         if (directory == null) {
             throw new IOException("Attachment migration directory durability sync requires a directory");
         }
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-            channel.force(true);
-        } catch (final IOException | UnsupportedOperationException e) {
+        try {
+            jgnash.engine.DirectoryDurability.forceDirectory(directory);
+        } catch (final IOException | RuntimeException e) {
             throw new IOException("Attachment migration requires durable directory sync at '" + directory
                     + "'; refusing crash-unsafe migration", e);
         }

@@ -18,12 +18,14 @@
 package jgnash.engine.concurrent;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -48,7 +50,9 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -439,6 +443,106 @@ class RemoteLockSecurityIntegrationTest {
             second.close();
             await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedLocks() == 0);
         }
+    }
+
+    @Test
+    void serverBoundsRemoteLockOwnersAndHolds() throws Exception {
+        server.stopServer();
+        final RemoteLimits bounded = RemoteLimits.builder()
+                .maxLockWaitSeconds(1)
+                .maxLockPendingRequests(8)
+                .maxLockOwnersPerSession(1)
+                .maxLockOwnersTotal(2)
+                .maxLockHoldsPerOwner(2)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final RemoteSecurityContext serverSecurity =
+                RemoteSecurityContext.server(support.serverConfig(bounded, support.lockPolicy()));
+        server = new DistributedLockServer(port, serverSecurity);
+        assertTrue(server.startServer());
+        try (RawLockSession first = new RawLockSession(support.lockOnlyClient);
+             RawLockSession second = new RawLockSession(support.lockOnlyClient);
+             RawLockSession third = new RawLockSession(support.lockOnlyClient)) {
+            assertEquals("req-1 OK", first.sendLock("req-1", "LOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-2 BUSY", first.sendLock("req-2", "LOCK", "lock-b", "2", "WRITE"),
+                    "a session must not register unbounded live lock owners");
+            assertEquals("req-1 OK", second.sendLock("req-1", "LOCK", "lock-b", "1", "WRITE"));
+            assertEquals("req-1 BUSY", third.sendLock("req-1", "LOCK", "lock-c", "1", "WRITE"),
+                    "total live lock owners must be bounded");
+            assertEquals(2, registryField().trackedOwners());
+            assertEquals(2, registryField().trackedSessions());
+
+            assertEquals("req-3 OK", first.sendLock("req-3", "LOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-4 BUSY", first.sendLock("req-4", "LOCK", "lock-a", "1", "WRITE"),
+                    "per-owner held lock depth must be bounded");
+            assertEquals("req-5 OK", first.sendLock("req-5", "UNLOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-6 OK", first.sendLock("req-6", "LOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-7 OK", first.sendLock("req-7", "UNLOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-8 OK", first.sendLock("req-8", "UNLOCK", "lock-a", "1", "WRITE"));
+            assertEquals("req-2 OK", second.sendLock("req-2", "UNLOCK", "lock-b", "1", "WRITE"));
+            first.close();
+            second.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedOwners() == 0);
+            await().atMost(5, TimeUnit.SECONDS).until(() -> registryField().trackedLocks() == 0);
+        }
+    }
+
+    @Test
+    void lockManagerBindsPendingAndInvalidationToConnectionGeneration() throws Exception {
+        final DistributedLockManager manager =
+                new DistributedLockManager("localhost", port, clientSecurity(support.lockOnlyClient));
+        final AtomicInteger fenceCalls = new AtomicInteger();
+        manager.setInvalidationFence(fenceCalls::incrementAndGet);
+        try {
+            assertTrue(manager.connectToServer());
+            final Object firstGeneration = connectionField(manager);
+            assertNotNull(firstGeneration);
+            assertTrue(manager.connectToServer(), "connecting while already connected must be idempotent");
+            assertSame(firstGeneration, connectionField(manager),
+                    "idempotent connect must keep the same live connection generation");
+
+            final ReentrantReadWriteLock lock = manager.getLock("generation-lock");
+            lock.writeLock().lock();
+            lock.writeLock().unlock();
+
+            manager.disconnectFromServer();
+            Thread.sleep(250L);
+            assertEquals(0, fenceCalls.get(),
+                    "an orderly disconnect must not trigger the unexpected-close fence");
+
+            assertTrue(manager.connectToServer());
+            final Object secondGeneration = connectionField(manager);
+            assertNotNull(secondGeneration);
+            assertNotSame(firstGeneration, secondGeneration);
+
+            invokeHandleGenerationClosed(manager, firstGeneration);
+            assertSame(secondGeneration, connectionField(manager),
+                    "a stale generation close must not invalidate the replacement connection");
+            assertEquals(0, fenceCalls.get(),
+                    "a stale generation close must not fence the active connection");
+            lock.writeLock().lock();
+            lock.writeLock().unlock();
+
+            server.stopServer();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> fenceCalls.get() == 1);
+            assertEquals(1, fenceCalls.get(),
+                    "unexpected close of the active generation must trigger the fence exactly once");
+            assertNull(connectionField(manager));
+            invokeHandleGenerationClosed(manager, secondGeneration);
+            assertEquals(1, fenceCalls.get(), "the fence must run at most once per generation");
+        } finally {
+            manager.disconnectFromServer();
+        }
+    }
+
+    private static void invokeHandleGenerationClosed(final DistributedLockManager manager,
+                                                     final Object generation) throws Exception {
+        final Method method = DistributedLockManager.class.getDeclaredMethod(
+                "handleGenerationClosed", generation.getClass());
+        method.setAccessible(true);
+        method.invoke(manager, generation);
     }
 
     private static Object connectionField(final DistributedLockManager manager) throws Exception {

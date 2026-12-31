@@ -42,8 +42,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RemoteBusSecurityIntegrationTest {
 
+    private static final String SOURCE = "00000000-0000-0000-0000-000000000001";
     private static final String VALID_MESSAGE_XML = "<Message><channel>TRANSACTION</channel>"
-            + "<event>TRANSACTION_ADD</event><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
+            + "<event>TRANSACTION_ADD</event><source>" + SOURCE + "</source><properties>"
+            + "<property key=\"TRANSACTION\" type=\"Transaction\" "
+            + "uuid=\"00000000-0000-0000-0000-000000000002\"/>"
+            + "<property key=\"ACCOUNT\" type=\"Account\" "
+            + "uuid=\"00000000-0000-0000-0000-000000000003\"/></properties></Message>";
 
     private static RemoteSecurityTestSupport support;
     private static final RemoteLimits LIMITS = RemoteLimits.defaults();
@@ -140,7 +145,11 @@ class RemoteBusSecurityIntegrationTest {
             assertNotNull(second.sessionId.get());
 
             final String spoofedXml = "<Message><channel>TRANSACTION</channel><event>TRANSACTION_ADD</event>"
-                    + "<source>spoofed-source</source><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
+                    + "<source>11111111-1111-1111-1111-111111111111</source><properties>"
+                    + "<property key=\"TRANSACTION\" type=\"Transaction\" "
+                    + "uuid=\"00000000-0000-0000-0000-000000000002\"/>"
+                    + "<property key=\"ACCOUNT\" type=\"Account\" "
+                    + "uuid=\"00000000-0000-0000-0000-000000000003\"/></properties></Message>";
             first.send(RemoteOpcodes.BUS_MESSAGE, spoofedXml);
 
             final RemoteFrame firstFrame = first.await(RemoteOpcodes.BUS_MESSAGE);
@@ -149,12 +158,14 @@ class RemoteBusSecurityIntegrationTest {
             final String secondPayload = RemoteProtocol.decodeUtf8(secondFrame.payload(), LIMITS.maxMessageBytes());
             assertEquals(first.sessionId.get() + " " + spoofedXml, firstPayload);
             assertEquals(firstPayload, secondPayload);
-            assertFalse(firstPayload.contains("spoofed-source "));
+            assertTrue(firstPayload.startsWith(first.sessionId.get() + " "));
 
             assertEquals(spoofedXml, localEvents.poll(3, TimeUnit.SECONDS));
 
             final String secondXml = "<Message><channel>ACCOUNT</channel><event>ACCOUNT_MODIFY</event>"
-                    + "<source>other</source><MessageProperty>ACCOUNT</MessageProperty></Message>";
+                    + "<source>22222222-2222-2222-2222-222222222222</source><properties>"
+                    + "<property key=\"ACCOUNT\" type=\"Account\" "
+                    + "uuid=\"00000000-0000-0000-0000-000000000004\"/></properties></Message>";
             second.send(RemoteOpcodes.BUS_MESSAGE, secondXml);
             final RemoteFrame fromSecond = first.await(RemoteOpcodes.BUS_MESSAGE);
             assertEquals(second.sessionId.get() + " " + secondXml,
@@ -221,7 +232,8 @@ class RemoteBusSecurityIntegrationTest {
         try (Client system = new Client(support.busOnlyClient)) {
             assertTrue(system.connect());
             system.send(RemoteOpcodes.BUS_MESSAGE,
-                    "<Message><channel>SYSTEM</channel><event>FILE_CLOSING</event></Message>");
+                    "<Message><channel>SYSTEM</channel><event>FILE_CLOSING</event><source>"
+                            + SOURCE + "</source><properties></properties></Message>");
             assertTrue(system.closed.await(3, TimeUnit.SECONDS),
                     "a SYSTEM lifecycle event must not be accepted over the message bus");
         }
@@ -232,8 +244,9 @@ class RemoteBusSecurityIntegrationTest {
         try (Client badProperty = new Client(support.busOnlyClient)) {
             assertTrue(badProperty.connect());
             badProperty.send(RemoteOpcodes.BUS_MESSAGE,
-                    "<Message><channel>ACCOUNT</channel><event>ACCOUNT_ADD</event>"
-                            + "<MessageProperty>CONFIG</MessageProperty></Message>");
+                    "<Message><channel>ACCOUNT</channel><event>ACCOUNT_ADD</event><source>"
+                            + SOURCE + "</source><properties><property key=\"CONFIG\" type=\"Config\" "
+                            + "uuid=\"00000000-0000-0000-0000-000000000005\"/></properties></Message>");
             assertTrue(badProperty.closed.await(3, TimeUnit.SECONDS),
                     "a disallowed channel/event/property combination must be rejected");
         }

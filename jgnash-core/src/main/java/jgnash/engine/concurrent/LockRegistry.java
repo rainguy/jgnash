@@ -7,22 +7,20 @@
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 package jgnash.engine.concurrent;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
+import java.util.Iterator;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -35,8 +33,10 @@ import java.util.function.BooleanSupplier;
  * in-process engine operations are {@code local:threadId}. Lock ownership is bound to the
  * authenticated session, so one session can never release another session's locks.
  *
- * <p>The number of active lock names per session and the total number of active lock entries
- * are bounded; entries with no held owners and no in-flight acquisitions are reclaimed safely.
+ * <p>Active lock names per session, total lock entries, live/pending owner tokens per session
+ * and overall, and held/pending hold depth per owner are bounded. Ownership is indexed by
+ * session and owner so disconnect cleanup only visits that session's bounded state, and empty
+ * session state is reclaimed atomically.
  */
 public final class LockRegistry {
 
@@ -47,22 +47,35 @@ public final class LockRegistry {
         BUSY
     }
 
-    private final Object entryLock = new Object();
+    private final ReentrantLock stateLock = new ReentrantLock();
     private final Map<String, ManagedLock> locks = new HashMap<>();
-    private final Map<String, Map<String, Integer>> sessionLockNames = new HashMap<>();
+    private final Map<String, SessionState> sessions = new HashMap<>();
     private final int maxEntriesPerSession;
     private final int maxEntriesTotal;
+    private final int maxOwnersPerSession;
+    private final int maxOwnersTotal;
+    private final int maxHoldsPerOwner;
+    private int totalOwners;
 
     public LockRegistry() {
-        this(Integer.MAX_VALUE, Integer.MAX_VALUE);
+        this(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE);
     }
 
     public LockRegistry(final int maxEntriesPerSession, final int maxEntriesTotal) {
-        if (maxEntriesPerSession < 1 || maxEntriesTotal < 1) {
-            throw new IllegalArgumentException("Lock entry bounds must be positive");
+        this(maxEntriesPerSession, maxEntriesTotal, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    public LockRegistry(final int maxEntriesPerSession, final int maxEntriesTotal,
+                        final int maxOwnersPerSession, final int maxOwnersTotal, final int maxHoldsPerOwner) {
+        if (maxEntriesPerSession < 1 || maxEntriesTotal < 1 || maxOwnersPerSession < 1
+                || maxOwnersTotal < 1 || maxHoldsPerOwner < 1) {
+            throw new IllegalArgumentException("Lock registry bounds must be positive");
         }
         this.maxEntriesPerSession = maxEntriesPerSession;
         this.maxEntriesTotal = maxEntriesTotal;
+        this.maxOwnersPerSession = maxOwnersPerSession;
+        this.maxOwnersTotal = maxOwnersTotal;
+        this.maxHoldsPerOwner = maxHoldsPerOwner;
     }
 
     public Result acquire(final String lockId, final String owner, final boolean write, final long timeoutMillis) {
@@ -74,97 +87,112 @@ public final class LockRegistry {
         if (lockId == null || owner == null) {
             return Result.ERROR;
         }
-        final String session = sessionOf(owner);
-        final ManagedLock managedLock;
-        synchronized (entryLock) {
-            Map<String, Integer> names = sessionLockNames.get(session);
-            final boolean ownsName = names != null && names.containsKey(lockId);
-            if (!ownsName && names != null && names.size() >= maxEntriesPerSession) {
-                return Result.BUSY;
-            }
-            ManagedLock existing = locks.get(lockId);
-            if (existing == null && locks.size() >= maxEntriesTotal) {
-                return Result.BUSY;
-            }
-            if (names == null) {
-                names = new HashMap<>();
-                sessionLockNames.put(session, names);
-            }
-            if (existing == null) {
-                existing = new ManagedLock();
-                locks.put(lockId, existing);
-            }
-            names.merge(lockId, 1, Integer::sum);
-            existing.references++;
-            managedLock = existing;
-        }
-
-        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
-        Result result = Result.ERROR;
+        final String sessionId = sessionOf(owner);
+        stateLock.lock();
         try {
-            managedLock.mutex.lock();
+            if (isCancelled(cancelled)) {
+                return Result.ERROR;
+            }
+            final SessionState session = sessions.get(sessionId);
+            if (session != null && session.closed) {
+                return Result.ERROR;
+            }
+            final ManagedLock existing = locks.get(lockId);
+            final SessionState targetSession;
+            if (session == null) {
+                targetSession = new SessionState();
+                sessions.put(sessionId, targetSession);
+            } else {
+                targetSession = session;
+            }
+            final int nameCount = targetSession.nameRefs.getOrDefault(lockId, 0);
+            if (nameCount == 0 && targetSession.nameRefs.size() >= maxEntriesPerSession) {
+                // Roll back a newly-created session when the request is rejected.
+                if (session == null) {
+                    removeEmptySession(sessionId, targetSession);
+                }
+                return Result.BUSY;
+            }
+            if (existing == null && locks.size() >= maxEntriesTotal) {
+                if (session == null) {
+                    removeEmptySession(sessionId, targetSession);
+                }
+                return Result.BUSY;
+            }
+            OwnerRecord record = targetSession.owners.get(owner);
+            final boolean newOwner = record == null;
+            if (newOwner && targetSession.owners.size() >= maxOwnersPerSession) {
+                if (session == null) {
+                    removeEmptySession(sessionId, targetSession);
+                }
+                return Result.BUSY;
+            }
+            if (newOwner && totalOwners >= maxOwnersTotal) {
+                if (session == null) {
+                    removeEmptySession(sessionId, targetSession);
+                }
+                return Result.BUSY;
+            }
+            if (record == null) {
+                record = new OwnerRecord();
+                targetSession.owners.put(owner, record);
+                totalOwners++;
+            }
+            if (record.heldHolds + record.pendingHolds >= maxHoldsPerOwner) {
+                removeOwnerIfUnused(targetSession, owner, record);
+                if (session == null) {
+                    removeEmptySession(sessionId, targetSession);
+                }
+                return Result.BUSY;
+            }
+            final ManagedLock managedLock;
+            if (existing == null) {
+                managedLock = new ManagedLock();
+                managedLock.changed = stateLock.newCondition();
+                locks.put(lockId, managedLock);
+            } else {
+                managedLock = existing;
+            }
+            targetSession.nameRefs.merge(lockId, 1, Integer::sum);
+            targetSession.pendingReservations++;
+            record.pendingHolds++;
+            managedLock.references++;
+
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+            boolean granted = false;
             try {
-                boolean granted = false;
                 if (write) {
                     managedLock.waitingWriters++;
                 }
                 try {
                     while (true) {
-                        if (cancelled != null && cancelled.getAsBoolean()) {
-                            result = Result.ERROR;
-                            return result;
+                        if (targetSession.closed || isCancelled(cancelled)) {
+                            cleanupFailedAcquisition(sessionId, targetSession, lockId, managedLock, owner, record);
+                            return Result.ERROR;
                         }
                         final boolean canGrant = write ? canGrantWrite(managedLock, owner)
                                 : canGrantRead(managedLock, owner);
                         if (canGrant) {
-                            if (cancelled != null && cancelled.getAsBoolean()) {
-                                result = Result.ERROR;
-                                return result;
+                            if (targetSession.closed || isCancelled(cancelled)) {
+                                cleanupFailedAcquisition(sessionId, targetSession, lockId, managedLock, owner, record);
+                                return Result.ERROR;
                             }
-                            if (write) {
-                                if (managedLock.writer == null) {
-                                    managedLock.writer = owner;
-                                    managedLock.writes = 1;
-                                } else {
-                                    managedLock.writes++;
-                                }
-                            } else {
-                                managedLock.readers.merge(owner, 1, Integer::sum);
-                            }
-                            if (cancelled != null && cancelled.getAsBoolean()) {
-                                if (write) {
-                                    managedLock.writes--;
-                                    if (managedLock.writes <= 0) {
-                                        managedLock.writes = 0;
-                                        managedLock.writer = null;
-                                    }
-                                } else {
-                                    final Integer count = managedLock.readers.get(owner);
-                                    if (count != null && count <= 1) {
-                                        managedLock.readers.remove(owner);
-                                    } else if (count != null) {
-                                        managedLock.readers.put(owner, count - 1);
-                                    }
-                                }
-                                managedLock.changed.signalAll();
-                                result = Result.ERROR;
-                                return result;
-                            }
+                            grant(managedLock, owner, record, lockId, write);
+                            targetSession.pendingReservations--;
                             granted = true;
-                            result = Result.OK;
-                            return result;
+                            return Result.OK;
                         }
                         final long remaining = deadline - System.nanoTime();
                         if (remaining <= 0L) {
-                            result = Result.TIMEOUT;
-                            return result;
+                            cleanupFailedAcquisition(sessionId, targetSession, lockId, managedLock, owner, record);
+                            return Result.TIMEOUT;
                         }
                         try {
                             managedLock.changed.awaitNanos(remaining);
                         } catch (final InterruptedException e) {
                             Thread.currentThread().interrupt();
-                            result = Result.ERROR;
-                            return result;
+                            cleanupFailedAcquisition(sessionId, targetSession, lockId, managedLock, owner, record);
+                            return Result.ERROR;
                         }
                     }
                 } finally {
@@ -176,32 +204,74 @@ public final class LockRegistry {
                     }
                 }
             } finally {
-                managedLock.mutex.unlock();
+                if (!granted) {
+                    // cleanupFailedAcquisition already removed reservations and reclaimed empty state
+                }
             }
         } finally {
-            if (result != Result.OK) {
-                decrementSessionName(session, lockId);
-            }
-            releaseReference(lockId, managedLock);
+            stateLock.unlock();
         }
+    }
+
+    private void grant(final ManagedLock managedLock, final String owner, final OwnerRecord record,
+                       final String lockId, final boolean write) {
+        record.pendingHolds--;
+        final HoldCounts holds = record.holds.computeIfAbsent(lockId, k -> new HoldCounts());
+        if (write) {
+            if (managedLock.writer == null) {
+                managedLock.writer = owner;
+                managedLock.writes = 1;
+            } else {
+                managedLock.writes++;
+            }
+            holds.writes++;
+        } else {
+            managedLock.readers.merge(owner, 1, Integer::sum);
+            holds.reads++;
+        }
+        record.heldHolds++;
+    }
+
+    private void cleanupFailedAcquisition(final String sessionId, final SessionState session, final String lockId,
+                                          final ManagedLock managedLock, final String owner,
+                                          final OwnerRecord record) {
+        session.pendingReservations = Math.max(0, session.pendingReservations - 1);
+        record.pendingHolds = Math.max(0, record.pendingHolds - 1);
+        decrementNameRef(session, lockId);
+        managedLock.references = Math.max(0, managedLock.references - 1);
+        removeOwnerIfUnused(session, owner, record);
+        if (managedLock.references == 0 && managedLock.writer == null && managedLock.readers.isEmpty()) {
+            locks.remove(lockId, managedLock);
+        }
+        removeEmptySession(sessionId, session);
+        managedLock.changed.signalAll();
     }
 
     public boolean release(final String lockId, final String owner, final boolean write) {
         if (lockId == null || owner == null) {
             return false;
         }
-        final ManagedLock managedLock;
-        synchronized (entryLock) {
-            managedLock = locks.get(lockId);
-        }
-        if (managedLock == null) {
-            return false;
-        }
-        boolean released = false;
-        managedLock.mutex.lock();
+        final String sessionId = sessionOf(owner);
+        stateLock.lock();
         try {
+            final ManagedLock managedLock = locks.get(lockId);
+            final SessionState session = sessions.get(sessionId);
+            if (managedLock == null || session == null) {
+                return false;
+            }
+            final OwnerRecord record = session.owners.get(owner);
+            if (record == null) {
+                return false;
+            }
+            final HoldCounts holds = record.holds.get(lockId);
+            if (holds == null) {
+                return false;
+            }
+            boolean released = false;
             if (write) {
-                if (owner.equals(managedLock.writer)) {
+                if (holds.writes > 0 && owner.equals(managedLock.writer)) {
+                    holds.writes--;
+                    record.heldHolds--;
                     managedLock.writes--;
                     if (managedLock.writes <= 0) {
                         managedLock.writes = 0;
@@ -210,27 +280,38 @@ public final class LockRegistry {
                     released = true;
                 }
             } else {
-                final Integer count = managedLock.readers.get(owner);
-                if (count != null) {
-                    if (count <= 1) {
-                        managedLock.readers.remove(owner);
-                    } else {
-                        managedLock.readers.put(owner, count - 1);
+                if (holds.reads > 0) {
+                    final Integer count = managedLock.readers.get(owner);
+                    if (count != null) {
+                        if (count <= 1) {
+                            managedLock.readers.remove(owner);
+                        } else {
+                            managedLock.readers.put(owner, count - 1);
+                        }
                     }
+                    holds.reads--;
+                    record.heldHolds--;
                     released = true;
                 }
             }
-            if (released) {
-                managedLock.changed.signalAll();
+            if (!released) {
+                return false;
             }
+            if (holds.reads == 0 && holds.writes == 0) {
+                record.holds.remove(lockId);
+            }
+            decrementNameRef(session, lockId);
+            managedLock.references = Math.max(0, managedLock.references - 1);
+            removeOwnerIfUnused(session, owner, record);
+            if (managedLock.references == 0 && managedLock.writer == null && managedLock.readers.isEmpty()) {
+                locks.remove(lockId, managedLock);
+            }
+            removeEmptySession(sessionId, session);
+            managedLock.changed.signalAll();
+            return true;
         } finally {
-            managedLock.mutex.unlock();
+            stateLock.unlock();
         }
-        if (released) {
-            decrementSessionName(sessionOf(owner), lockId);
-            removeIfIdle(lockId, managedLock);
-        }
-        return released;
     }
 
     /**
@@ -243,124 +324,151 @@ public final class LockRegistry {
         if (sessionId == null) {
             return 0;
         }
-        final List<String> lockIds;
-        synchronized (entryLock) {
-            final Map<String, Integer> names = sessionLockNames.remove(sessionId);
-            if (names == null || names.isEmpty()) {
+        stateLock.lock();
+        try {
+            final SessionState session = sessions.get(sessionId);
+            if (session == null) {
                 return 0;
             }
-            lockIds = new ArrayList<>(names.keySet());
-        }
-        final String prefix = sessionId + ':';
-        int released = 0;
-        for (final String lockId : lockIds) {
-            final ManagedLock managedLock;
-            synchronized (entryLock) {
-                managedLock = locks.get(lockId);
+            session.closed = true;
+            int released = 0;
+            final ArrayList<String> affectedLocks = new ArrayList<>(session.nameRefs.keySet());
+            final ArrayList<ManagedLock> signalled = new ArrayList<>();
+            for (final String lockId : affectedLocks) {
+                final ManagedLock managedLock = locks.get(lockId);
+                if (managedLock != null) {
+                    signalled.add(managedLock);
+                }
             }
-            if (managedLock == null) {
-                continue;
-            }
-            boolean changed = false;
-            managedLock.mutex.lock();
-            try {
-                final Set<String> readerKeys = new HashSet<>(managedLock.readers.keySet());
-                for (final String key : readerKeys) {
-                    if (key.startsWith(prefix)) {
-                        managedLock.readers.remove(key);
-                        released++;
-                        changed = true;
+            final Iterator<Map.Entry<String, OwnerRecord>> ownerIterator =
+                    session.owners.entrySet().iterator();
+            while (ownerIterator.hasNext()) {
+                final Map.Entry<String, OwnerRecord> ownerEntry = ownerIterator.next();
+                final String owner = ownerEntry.getKey();
+                final OwnerRecord record = ownerEntry.getValue();
+                final Iterator<Map.Entry<String, HoldCounts>> holdIterator =
+                        record.holds.entrySet().iterator();
+                while (holdIterator.hasNext()) {
+                    final Map.Entry<String, HoldCounts> holdEntry = holdIterator.next();
+                    final String lockId = holdEntry.getKey();
+                    final HoldCounts holds = holdEntry.getValue();
+                    final ManagedLock managedLock = locks.get(lockId);
+                    if (managedLock != null) {
+                        final int heldCount = holds.reads + holds.writes;
+                        if (holds.reads > 0 && managedLock.readers.remove(owner) != null) {
+                            released++;
+                        }
+                        if (holds.writes > 0 && owner.equals(managedLock.writer)) {
+                            managedLock.writer = null;
+                            managedLock.writes = 0;
+                            released++;
+                        }
+                        if (heldCount > 0) {
+                            managedLock.references = Math.max(0, managedLock.references - heldCount);
+                            final Integer nameCount = session.nameRefs.get(lockId);
+                            if (nameCount != null) {
+                                final int remaining = nameCount - heldCount;
+                                if (remaining <= 0) {
+                                    session.nameRefs.remove(lockId);
+                                } else {
+                                    session.nameRefs.put(lockId, remaining);
+                                }
+                            }
+                            if (managedLock.references == 0 && managedLock.writer == null
+                                    && managedLock.readers.isEmpty()) {
+                                locks.remove(lockId, managedLock);
+                            }
+                        }
                     }
+                    holdIterator.remove();
                 }
-                if (managedLock.writer != null && managedLock.writer.startsWith(prefix)) {
-                    managedLock.writer = null;
-                    managedLock.writes = 0;
-                    released++;
-                    changed = true;
+                record.heldHolds = 0;
+                if (record.pendingHolds == 0) {
+                    ownerIterator.remove();
+                    totalOwners = Math.max(0, totalOwners - 1);
                 }
-                if (changed) {
-                    managedLock.changed.signalAll();
-                }
-            } finally {
-                managedLock.mutex.unlock();
             }
-            if (changed) {
-                removeIfIdle(lockId, managedLock);
+            for (final ManagedLock managedLock : signalled) {
+                managedLock.changed.signalAll();
             }
+            if (session.pendingReservations == 0) {
+                removeEmptySession(sessionId, session);
+            }
+            return released;
+        } finally {
+            stateLock.unlock();
         }
-        return released;
     }
 
     /**
      * Wakes all lock waiters so cancelled requests can observe cancellation promptly.
      */
     public void signalAll() {
-        final List<ManagedLock> snapshot;
-        synchronized (entryLock) {
-            snapshot = new ArrayList<>(locks.values());
-        }
-        for (final ManagedLock managedLock : snapshot) {
-            managedLock.mutex.lock();
-            try {
+        stateLock.lock();
+        try {
+            for (final ManagedLock managedLock : locks.values()) {
                 managedLock.changed.signalAll();
-            } finally {
-                managedLock.mutex.unlock();
             }
+        } finally {
+            stateLock.unlock();
         }
     }
 
     int trackedLocks() {
-        synchronized (entryLock) {
+        stateLock.lock();
+        try {
             return locks.size();
+        } finally {
+            stateLock.unlock();
         }
     }
 
-    private void decrementSessionName(final String session, final String lockId) {
-        synchronized (entryLock) {
-            final Map<String, Integer> names = sessionLockNames.get(session);
-            if (names == null) {
-                return;
-            }
-            final Integer count = names.get(lockId);
-            if (count == null) {
-                return;
-            }
-            if (count <= 1) {
-                names.remove(lockId);
-            } else {
-                names.put(lockId, count - 1);
-            }
+    int trackedSessions() {
+        stateLock.lock();
+        try {
+            return sessions.size();
+        } finally {
+            stateLock.unlock();
         }
     }
 
-    private void releaseReference(final String lockId, final ManagedLock managedLock) {
-        synchronized (entryLock) {
-            managedLock.references--;
-            if (managedLock.references <= 0) {
-                managedLock.references = 0;
-                removeIfIdleLocked(lockId, managedLock);
-            }
+    int trackedOwners() {
+        stateLock.lock();
+        try {
+            return totalOwners;
+        } finally {
+            stateLock.unlock();
         }
     }
 
-    private void removeIfIdle(final String lockId, final ManagedLock managedLock) {
-        synchronized (entryLock) {
-            removeIfIdleLocked(lockId, managedLock);
-        }
-    }
-
-    private void removeIfIdleLocked(final String lockId, final ManagedLock managedLock) {
-        if (managedLock.references != 0) {
+    private void decrementNameRef(final SessionState session, final String lockId) {
+        final Integer count = session.nameRefs.get(lockId);
+        if (count == null) {
             return;
         }
-        managedLock.mutex.lock();
-        try {
-            if (managedLock.references == 0 && managedLock.writer == null && managedLock.readers.isEmpty()) {
-                locks.remove(lockId, managedLock);
-            }
-        } finally {
-            managedLock.mutex.unlock();
+        if (count <= 1) {
+            session.nameRefs.remove(lockId);
+        } else {
+            session.nameRefs.put(lockId, count - 1);
         }
+    }
+
+    private void removeOwnerIfUnused(final SessionState session, final String owner, final OwnerRecord record) {
+        if (record.heldHolds == 0 && record.pendingHolds == 0) {
+            if (session.owners.remove(owner, record)) {
+                totalOwners = Math.max(0, totalOwners - 1);
+            }
+        }
+    }
+
+    private void removeEmptySession(final String sessionId, final SessionState session) {
+        if (session.pendingReservations == 0 && session.owners.isEmpty() && session.nameRefs.isEmpty()) {
+            sessions.remove(sessionId, session);
+        }
+    }
+
+    private static boolean isCancelled(final BooleanSupplier cancelled) {
+        return cancelled != null && cancelled.getAsBoolean();
     }
 
     private static String sessionOf(final String owner) {
@@ -386,12 +494,29 @@ public final class LockRegistry {
     }
 
     private static final class ManagedLock {
-        private final ReentrantLock mutex = new ReentrantLock();
-        private final Condition changed = mutex.newCondition();
+        private Condition changed;
         private final Map<String, Integer> readers = new HashMap<>();
         private String writer;
         private int writes;
         private int waitingWriters;
         private int references;
+    }
+
+    private static final class SessionState {
+        private final Map<String, Integer> nameRefs = new HashMap<>();
+        private final Map<String, OwnerRecord> owners = new HashMap<>();
+        private int pendingReservations;
+        private boolean closed;
+    }
+
+    private static final class OwnerRecord {
+        private final Map<String, HoldCounts> holds = new HashMap<>();
+        private int heldHolds;
+        private int pendingHolds;
+    }
+
+    private static final class HoldCounts {
+        private int reads;
+        private int writes;
     }
 }

@@ -45,7 +45,10 @@ public record RemoteLimits(
         int maxLockPendingRequests,
         int maxLockWaitSeconds,
         int maxLockEntriesPerSession,
-        int maxLockEntriesTotal) {
+        int maxLockEntriesTotal,
+        int maxLockOwnersPerSession,
+        int maxLockOwnersTotal,
+        int maxLockHoldsPerOwner) {
 
     public RemoteLimits {
         positive(maxConnectionsTotal, "maxConnectionsTotal");
@@ -73,6 +76,9 @@ public record RemoteLimits(
         positive(maxLockWaitSeconds, "maxLockWaitSeconds");
         positive(maxLockEntriesPerSession, "maxLockEntriesPerSession");
         positive(maxLockEntriesTotal, "maxLockEntriesTotal");
+        positive(maxLockOwnersPerSession, "maxLockOwnersPerSession");
+        positive(maxLockOwnersTotal, "maxLockOwnersTotal");
+        positive(maxLockHoldsPerOwner, "maxLockHoldsPerOwner");
         if (failedAuthBackoffMaxMillis < failedAuthBackoffBaseMillis) {
             throw new IllegalArgumentException("failedAuthBackoffMaxMillis must be >= base");
         }
@@ -127,6 +133,9 @@ public record RemoteLimits(
         private int maxLockWaitSeconds = 90;
         private int maxLockEntriesPerSession = 256;
         private int maxLockEntriesTotal = 4096;
+        private int maxLockOwnersPerSession = 256;
+        private int maxLockOwnersTotal = 4096;
+        private int maxLockHoldsPerOwner = 256;
 
         private Builder() {
         }
@@ -256,6 +265,21 @@ public record RemoteLimits(
             return this;
         }
 
+        public Builder maxLockOwnersPerSession(final int value) {
+            this.maxLockOwnersPerSession = value;
+            return this;
+        }
+
+        public Builder maxLockOwnersTotal(final int value) {
+            this.maxLockOwnersTotal = value;
+            return this;
+        }
+
+        public Builder maxLockHoldsPerOwner(final int value) {
+            this.maxLockHoldsPerOwner = value;
+            return this;
+        }
+
         public RemoteLimits build() {
             return new RemoteLimits(maxConnectionsTotal, maxConnectionsPerChannel, maxConnectionsPerIp,
                     maxUnauthenticatedHandshakes, handshakeTimeoutMillis, heartbeatIntervalMillis,
@@ -265,7 +289,8 @@ public record RemoteLimits(
                     maxDatabaseAttemptBurst, databaseAttemptRefillMillis, maxDatabaseAttemptsInProgress,
                     databaseAttemptBackoffBaseMillis, databaseAttemptBackoffMaxMillis,
                     maxLockPendingRequests, maxLockWaitSeconds, maxLockEntriesPerSession,
-                    maxLockEntriesTotal);
+                    maxLockEntriesTotal, maxLockOwnersPerSession, maxLockOwnersTotal,
+                    maxLockHoldsPerOwner);
         }
     }
 }

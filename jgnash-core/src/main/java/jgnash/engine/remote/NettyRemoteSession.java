@@ -41,6 +41,7 @@ final class NettyRemoteSession implements RemoteSession {
     private static final int WRITE_QUEUED = 0;
     private static final int WRITE_SUBMITTED = 1;
     private static final int WRITE_CANCELLED = 2;
+    private static final long TRANSPORT_CLOSE_TIMEOUT_MILLIS = 1_000L;
 
     private final ChannelHandlerContext context;
     private final RemoteChannel channel;
@@ -52,6 +53,7 @@ final class NettyRemoteSession implements RemoteSession {
     private final RemoteAuthorizationPolicy policy;
     private final RemoteLimits limits;
     private final Consumer<String> protocolFailureHandler;
+    private final Consumer<String> overloadFailureHandler;
     private final long maxPendingOutboundBytes;
     private final Object outboundLock = new Object();
     private long sequence = 0L;
@@ -62,6 +64,15 @@ final class NettyRemoteSession implements RemoteSession {
                        final char direction, final String principal, final Set<RemoteCapability> capabilities,
                        final X509Certificate peerCertificate, final RemoteAuthorizationPolicy policy,
                        final RemoteLimits limits, final Consumer<String> protocolFailureHandler) {
+        this(context, channel, sessionId, direction, principal, capabilities, peerCertificate, policy, limits,
+                protocolFailureHandler, protocolFailureHandler);
+    }
+
+    NettyRemoteSession(final ChannelHandlerContext context, final RemoteChannel channel, final String sessionId,
+                       final char direction, final String principal, final Set<RemoteCapability> capabilities,
+                       final X509Certificate peerCertificate, final RemoteAuthorizationPolicy policy,
+                       final RemoteLimits limits, final Consumer<String> protocolFailureHandler,
+                       final Consumer<String> overloadFailureHandler) {
         this.context = context;
         this.channel = channel;
         this.sessionId = sessionId;
@@ -73,6 +84,8 @@ final class NettyRemoteSession implements RemoteSession {
         this.policy = policy;
         this.limits = limits;
         this.protocolFailureHandler = protocolFailureHandler;
+        this.overloadFailureHandler = overloadFailureHandler == null
+                ? protocolFailureHandler : overloadFailureHandler;
         this.maxPendingOutboundBytes = Math.max(limits.maxFrameBytes() * 2L, 128L * 1024L);
     }
 
@@ -234,29 +247,35 @@ final class NettyRemoteSession implements RemoteSession {
         // future settles (success -> committed, failure -> aborted), or the transport is fully
         // closed while the write promise is still unresolved (it can no longer be delivered).
         // Never report an abort while a successful delivery is still possible, and never let an
-        // interrupt escape without settling the outcome.
+        // interrupt escape without settling the outcome. If the graceful close request fails or
+        // does not settle, escalate to a bounded forced transport close.
         final ChannelFuture closeFuture = context.close();
+        final long closeDeadlineNanos = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(TRANSPORT_CLOSE_TIMEOUT_MILLIS);
+        final long forcedCloseDeadlineNanos = closeDeadlineNanos
+                + TimeUnit.MILLISECONDS.toNanos(TRANSPORT_CLOSE_TIMEOUT_MILLIS);
         boolean interrupted = false;
+        boolean forced = false;
         try {
             while (true) {
                 if (written.isDone()) {
-                    try {
-                        written.get();
-                        return true;
-                    } catch (final ExecutionException e) {
-                        return false;
-                    } catch (final InterruptedException e) {
-                        interrupted = true;
-                    }
+                    return resolveWritten(written);
                 }
-                if (closeFuture.isDone() && !context.channel().isActive()) {
-                    if (written.isDone()) {
-                        continue;
-                    }
-                    return false;
+                if (!context.channel().isActive()) {
+                    return abortUnresolved(written, releaseOnce);
+                }
+                final long now = System.nanoTime();
+                if (!forced && ((closeFuture != null && closeFuture.isDone() && !closeFuture.isSuccess())
+                        || now - closeDeadlineNanos >= 0L)) {
+                    closeForcibly();
+                    forced = true;
+                } else if (forced && now - forcedCloseDeadlineNanos >= 0L) {
+                    // The transport did not confirm inactivity after a forced close; keep the
+                    // terminal outcome bounded and release the reservation exactly once.
+                    return abortUnresolved(written, releaseOnce);
                 }
                 try {
-                    written.get(100L, TimeUnit.MILLISECONDS);
+                    written.get(50L, TimeUnit.MILLISECONDS);
                 } catch (final TimeoutException ignored) {
                     // poll the close state as well
                 } catch (final ExecutionException e) {
@@ -269,6 +288,30 @@ final class NettyRemoteSession implements RemoteSession {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private boolean resolveWritten(final CompletableFuture<Void> written) {
+        return written.isDone() && !written.isCompletedExceptionally();
+    }
+
+    private boolean abortUnresolved(final CompletableFuture<Void> written, final Runnable releaseOnce) {
+        releaseOnce.run();
+        if (!written.completeExceptionally(new WriteCancelledException())) {
+            return resolveWritten(written);
+        }
+        return false;
+    }
+
+    private void closeForcibly() {
+        try {
+            if (context.executor().inEventLoop()) {
+                context.channel().unsafe().closeForcibly();
+            } else {
+                context.executor().execute(() -> context.channel().unsafe().closeForcibly());
+            }
+        } catch (final RuntimeException e) {
+            context.close();
         }
     }
 
@@ -392,6 +435,11 @@ final class NettyRemoteSession implements RemoteSession {
     @Override
     public void failProtocol(final String reason) {
         protocolFailureHandler.accept(reason);
+    }
+
+    @Override
+    public void failOverload(final String reason) {
+        overloadFailureHandler.accept(reason);
     }
 
     @Override

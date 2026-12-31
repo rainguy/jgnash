@@ -5,11 +5,12 @@ import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -77,6 +78,8 @@ public final class AttachmentTransferServer {
     private static final int CLEANUP_THREADS = 2;
     private static final int MAX_CLEANUP_QUEUE = 64;
     private static final long DEFAULT_SESSION_DRAIN_TIMEOUT_MILLIS = 30_000L;
+    private static final Object ROOT_RUNTIME_LOCK = new Object();
+    private static final Map<String, RootRuntime> ROOT_RUNTIMES = new HashMap<>();
 
     private final int port;
     private final AttachmentStore store;
@@ -99,9 +102,71 @@ public final class AttachmentTransferServer {
     private EventLoopGroup workerGroup;
     private ScheduledExecutorService scheduler;
     private ExecutorService cleanupExecutor;
-    private Semaphore transferPermits;
-    private Semaphore cleanupSlots;
-    private Semaphore workerPermits;
+    private volatile Semaphore transferPermits;
+    private volatile Semaphore cleanupSlots;
+    private volatile Semaphore workerPermits;
+    private volatile RootRuntime runtime;
+
+    private static final class RootRuntime {
+        private final int workerCapacity;
+        private final int transferCapacity;
+        private final int cleanupCapacity;
+        private final Semaphore workerPermits;
+        private final Semaphore transferPermits;
+        private final Semaphore cleanupSlots;
+        private int activeServers;
+
+        private RootRuntime(final int workerCapacity, final int transferCapacity, final int cleanupCapacity) {
+            this.workerCapacity = workerCapacity;
+            this.transferCapacity = transferCapacity;
+            this.cleanupCapacity = cleanupCapacity;
+            this.workerPermits = new Semaphore(workerCapacity);
+            this.transferPermits = new Semaphore(transferCapacity);
+            this.cleanupSlots = new Semaphore(cleanupCapacity);
+        }
+
+        private boolean sameCapacity(final int workers, final int transfers, final int cleanups) {
+            return workerCapacity == workers && transferCapacity == transfers && cleanupCapacity == cleanups;
+        }
+
+        private boolean isIdle() {
+            return activeServers == 0 && workerPermits.availablePermits() == workerCapacity
+                    && transferPermits.availablePermits() == transferCapacity
+                    && cleanupSlots.availablePermits() == cleanupCapacity;
+        }
+    }
+
+    private RootRuntime acquireRootRuntime(final String rootKey, final int workerCapacity,
+                                           final int transferCapacity, final int cleanupCapacity) {
+        synchronized (ROOT_RUNTIME_LOCK) {
+            RootRuntime existing = ROOT_RUNTIMES.get(rootKey);
+            if (existing == null) {
+                existing = new RootRuntime(workerCapacity, transferCapacity, cleanupCapacity);
+                ROOT_RUNTIMES.put(rootKey, existing);
+            } else if (!existing.sameCapacity(workerCapacity, transferCapacity, cleanupCapacity)) {
+                if (!existing.isIdle()) {
+                    logger.severe("Attachment server capacity mismatch while prior work for this root is still live");
+                    return null;
+                }
+                existing = new RootRuntime(workerCapacity, transferCapacity, cleanupCapacity);
+                ROOT_RUNTIMES.put(rootKey, existing);
+            }
+            existing.activeServers++;
+            return existing;
+        }
+    }
+
+    private void releaseRootRuntime(final RootRuntime released, final String rootKey) {
+        if (released == null) {
+            return;
+        }
+        synchronized (ROOT_RUNTIME_LOCK) {
+            released.activeServers = Math.max(0, released.activeServers - 1);
+            if (released.activeServers == 0 && released.isIdle()) {
+                ROOT_RUNTIMES.remove(rootKey, released);
+            }
+        }
+    }
 
     public AttachmentTransferServer(final int port, final Path attachmentPath,
                                     final RemoteSecurityContext security) {
@@ -161,13 +226,30 @@ public final class AttachmentTransferServer {
             logger.severe("Attachment server requires a server security context");
             return false;
         }
+        if (runtime != null) {
+            return true;
+        }
+        final String rootKey;
         try {
             store.ensureRoot();
             store.cleanupTemporaryFiles();
+            rootKey = store.rootIdentity();
         } catch (final IOException e) {
             logger.log(Level.SEVERE, "Unable to prepare the attachment store", e);
             return false;
         }
+        final int workerCapacity = Math.max(1, limits.maxConnectionsTotal());
+        final int transferCapacity = limits.maxConcurrentAttachmentTransfers();
+        final int cleanupCapacity = cleanupThreads + maxCleanupQueue;
+        final RootRuntime acquired = acquireRootRuntime(rootKey, workerCapacity, transferCapacity,
+                cleanupCapacity);
+        if (acquired == null) {
+            return false;
+        }
+        runtime = acquired;
+        transferPermits = acquired.transferPermits;
+        cleanupSlots = acquired.cleanupSlots;
+        workerPermits = acquired.workerPermits;
 
         scheduler = Executors.newSingleThreadScheduledExecutor(
                 new DefaultDaemonThreadFactory("jGnash Attachment Scheduler"));
@@ -175,14 +257,14 @@ public final class AttachmentTransferServer {
                 new ArrayBlockingQueue<>(maxCleanupQueue),
                 new DefaultDaemonThreadFactory("jGnash Attachment Cleanup"),
                 new ThreadPoolExecutor.AbortPolicy());
-        transferPermits = new Semaphore(limits.maxConcurrentAttachmentTransfers());
-        cleanupSlots = new Semaphore(cleanupThreads + maxCleanupQueue);
         // Live session worker threads (which may still be blocked in filesystem work after a
         // disconnect releases its socket admission permit) are bounded independently of sockets.
-        workerPermits = new Semaphore(Math.max(1, limits.maxConnectionsTotal()));
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
 
+        final Semaphore capturedTransferPermits = acquired.transferPermits;
+        final Semaphore capturedCleanupSlots = acquired.cleanupSlots;
+        final Semaphore capturedWorkerPermits = acquired.workerPermits;
         final ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
@@ -199,7 +281,7 @@ public final class AttachmentTransferServer {
                         });
                         final AttachmentServerDelegate delegate =
                                 new AttachmentServerDelegate(store, limits, scheduler, cleanupExecutor,
-                                        transferPermits);
+                                        capturedTransferPermits, capturedCleanupSlots, capturedWorkerPermits);
                         RemoteNettySupport.initializeServerChannel(socketChannel, security, limiter,
                                 RemoteChannel.ATTACHMENT, delegate);
                     }
@@ -246,6 +328,17 @@ public final class AttachmentTransferServer {
         final boolean drained = drainSessionExecutors();
         shutdownCleanupExecutor();
         store.cleanupTemporaryFiles();
+        final RootRuntime releasedRuntime = runtime;
+        runtime = null;
+        if (releasedRuntime != null) {
+            String rootKey = null;
+            try {
+                rootKey = store.rootIdentity();
+            } catch (final RuntimeException e) {
+                logger.log(Level.FINE, "Unable to compute attachment root identity for runtime release", e);
+            }
+            releaseRootRuntime(releasedRuntime, rootKey);
+        }
         if (drained) {
             logger.info("Secure attachment server stopped");
         } else {
@@ -336,18 +429,6 @@ public final class AttachmentTransferServer {
         drainDeferredCleanups();
     }
 
-    private boolean tryAcquireCleanupSlot() {
-        final Semaphore slots = cleanupSlots;
-        return slots != null && slots.tryAcquire();
-    }
-
-    private void releaseCleanupSlot() {
-        final Semaphore slots = cleanupSlots;
-        if (slots != null) {
-            slots.release();
-        }
-    }
-
     private final class TrackedSessionExecutor extends ThreadPoolExecutor {
         private final Semaphore permits;
 
@@ -422,6 +503,8 @@ public final class AttachmentTransferServer {
         private final ScheduledExecutorService scheduler;
         private final ExecutorService cleanupExecutor;
         private final Semaphore transferPermits;
+        private final Semaphore cleanupSlots;
+        private final Semaphore workerPermits;
         private final Map<String, ActiveUpload> uploads = new ConcurrentHashMap<>();
         private final Map<String, ActiveDownload> downloads = new ConcurrentHashMap<>();
         private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -434,12 +517,15 @@ public final class AttachmentTransferServer {
         private AttachmentServerDelegate(final AttachmentStore store, final RemoteLimits limits,
                                          final ScheduledExecutorService scheduler,
                                          final ExecutorService cleanupExecutor,
-                                         final Semaphore transferPermits) {
+                                         final Semaphore transferPermits, final Semaphore cleanupSlots,
+                                         final Semaphore workerPermits) {
             this.store = store;
             this.limits = limits;
             this.scheduler = scheduler;
             this.cleanupExecutor = cleanupExecutor;
             this.transferPermits = transferPermits;
+            this.cleanupSlots = cleanupSlots;
+            this.workerPermits = workerPermits;
         }
 
         @Override
@@ -447,7 +533,7 @@ public final class AttachmentTransferServer {
             final Semaphore permits = workerPermits;
             if (permits == null || !permits.tryAcquire()) {
                 logger.warning("Attachment session worker capacity is exhausted");
-                session.failProtocol("Attachment session worker capacity is exhausted");
+                session.failOverload("Attachment session worker capacity is exhausted");
                 return;
             }
             final ThreadPoolExecutor newExecutor = new TrackedSessionExecutor(permits);
@@ -502,7 +588,7 @@ public final class AttachmentTransferServer {
                 }
             }
             if (session.isOpen()) {
-                session.failProtocol("Too many pending attachment requests");
+                session.failOverload("Too many pending attachment requests");
             }
         }
 
@@ -517,6 +603,14 @@ public final class AttachmentTransferServer {
                 case RemoteOpcodes.ATTACH_DELETE -> handleDelete(session, text);
                 default -> session.failProtocol("Unexpected attachment opcode");
             }
+        }
+
+        private boolean tryAcquireCleanupSlot() {
+            return cleanupSlots.tryAcquire();
+        }
+
+        private void releaseCleanupSlot() {
+            cleanupSlots.release();
         }
 
         private void handleUploadBegin(final RemoteSession session, final String text) throws RemoteSecurityException {
@@ -582,7 +676,7 @@ public final class AttachmentTransferServer {
                 if (!registered) {
                     transferPermits.release();
                     if (handle != null) {
-                        abortUploadHandle(handle, AttachmentTransferServer.this::releaseCleanupSlot);
+                        abortUploadHandle(handle, this::releaseCleanupSlot);
                     } else {
                         releaseCleanupSlot();
                     }
@@ -914,7 +1008,7 @@ public final class AttachmentTransferServer {
 
             void releaseCleanupSlot() {
                 if (cleanupSlotReleased.compareAndSet(false, true)) {
-                    AttachmentTransferServer.this.releaseCleanupSlot();
+                    AttachmentServerDelegate.this.releaseCleanupSlot();
                 }
             }
         }

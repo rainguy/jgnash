@@ -148,9 +148,13 @@ class AttachmentSecurityIntegrationTest {
     }
 
     private int availableWorkerPermits() throws Exception {
+        return availableWorkerPermits(server);
+    }
+
+    private static int availableWorkerPermits(final AttachmentTransferServer target) throws Exception {
         final Field field = AttachmentTransferServer.class.getDeclaredField("workerPermits");
         field.setAccessible(true);
-        return ((Semaphore) field.get(server)).availablePermits();
+        return ((Semaphore) field.get(target)).availablePermits();
     }
 
     private RemoteSecurityContext clientSecurity(final RemoteSecurityTestSupport.Identity identity,
@@ -916,6 +920,227 @@ class AttachmentSecurityIntegrationTest {
                     session.close();
                 }
             }
+        }
+    }
+
+    @Test
+    void attachmentsReserveFilesystemEquivalentTargetNames() throws Exception {
+        final Path root = tempDir.resolve("store-fs-alias");
+        final AttachmentStore insensitive = new AttachmentStore(root, storeLimits()) {
+            @Override
+            protected boolean isCaseInsensitiveFileSystem(final Path probeRoot) {
+                return true;
+            }
+        };
+        final AttachmentStore insensitivePeer = new AttachmentStore(root, storeLimits()) {
+            @Override
+            protected boolean isCaseInsensitiveFileSystem(final Path probeRoot) {
+                return true;
+            }
+        };
+        insensitive.ensureRoot();
+        final AttachmentStore.UploadHandle report = insensitive.openUpload("Report.TXT", 4);
+        assertThrows(IOException.class, () -> insensitive.openUpload("report.txt", 4),
+                "case-equivalent names must share one reserved target identity");
+        assertThrows(IOException.class, () -> insensitivePeer.openUpload("REPORT.TXT", 4),
+                "filesystem-equivalent target reservations must be shared across stores");
+        report.abort();
+        final AttachmentStore.UploadHandle reopened = insensitivePeer.openUpload("report.txt", 4);
+        reopened.abort();
+
+        final Path nfcRoot = tempDir.resolve("store-nfc-alias");
+        final AttachmentStore nfcStore = new AttachmentStore(nfcRoot, storeLimits());
+        final AttachmentStore.UploadHandle composed = nfcStore.openUpload("caf\u00e9.txt", 4);
+        assertThrows(IOException.class, () -> nfcStore.openUpload("cafe\u0301.txt", 4),
+                "Unicode-normalized equivalent names must share one reserved target identity");
+        composed.abort();
+        final AttachmentStore.UploadHandle decomposed = nfcStore.openUpload("cafe\u0301.txt", 4);
+        decomposed.abort();
+    }
+
+    @Test
+    void deletionReservesTargetForUploadsUntilUnlinkCompletes() throws Exception {
+        final Path root = tempDir.resolve("store-delete-reserve");
+        final CountDownLatch deleteEntered = new CountDownLatch(1);
+        final CountDownLatch releaseDelete = new CountDownLatch(1);
+        final AttachmentStore store = new AttachmentStore(root, storeLimits()) {
+            @Override
+            protected boolean isCaseInsensitiveFileSystem(final Path probeRoot) {
+                return true;
+            }
+
+            @Override
+            protected void deleteTarget(final Path target) throws IOException {
+                deleteEntered.countDown();
+                try {
+                    if (!releaseDelete.await(15, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting to release stalled deleteTarget");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while stalled in deleteTarget", e);
+                }
+                super.deleteTarget(target);
+            }
+        };
+        final Path created = store.ensureRoot();
+        Files.writeString(created.resolve("Delete.Bin"), "data");
+        final java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            final Future<Boolean> deletion = executor.submit(() -> store.delete("Delete.Bin"));
+            assertTrue(deleteEntered.await(5, TimeUnit.SECONDS));
+            assertThrows(IOException.class, () -> store.openUpload("Delete.Bin", 4),
+                    "upload must not take ownership of a target being deleted");
+            assertThrows(IOException.class, () -> store.openUpload("delete.bin", 4),
+                    "case-equivalent upload must not race an in-progress deletion");
+            releaseDelete.countDown();
+            assertTrue(deletion.get(5, TimeUnit.SECONDS));
+            assertFalse(Files.exists(created.resolve("Delete.Bin")));
+            final AttachmentStore.UploadHandle handle = store.openUpload("Delete.Bin", 4);
+            handle.abort();
+        } finally {
+            releaseDelete.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void attachmentRootRuntimePermitsAreSharedAcrossRestartsAndCapacityMismatchRejected() throws Exception {
+        final String rootName = "wire-root-runtime";
+        final RemoteLimits base = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(1)
+                .build();
+        final StallingAttachmentStore store = new StallingAttachmentStore(tempDir.resolve(rootName), base);
+        store.stallDeleteOnce.set(true);
+        store.ignoreDeleteInterrupts.set(true);
+        startAttachmentServer(base, rootName, store, 2, 64, 200L);
+        final AttachmentTransferServer oldServer = server;
+        Files.writeString(attachmentRoot.resolve("stalled-delete.txt"), "content");
+        final RawAttachmentSession stalledSession = new RawAttachmentSession(support.fullClient);
+        try {
+            stalledSession.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("stalled-delete.txt"));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.deleteEntered.getCount() == 0);
+            oldServer.stopServer();
+            server = null;
+
+            startAttachmentServer(base, rootName,
+                    new AttachmentStore(tempDir.resolve(rootName), base), 2, 64, 200L);
+            assertEquals(0, availableWorkerPermits(),
+                    "restarted server must share worker permits retained by pre-restart root work");
+            server.stopServer();
+            server = null;
+
+            final RemoteLimits wider = RemoteLimits.builder()
+                    .maxConnectionsTotal(2)
+                    .maxConnectionsPerChannel(2)
+                    .maxConnectionsPerIp(2)
+                    .maxAttachmentBytes(1024)
+                    .maxConcurrentAttachmentTransfers(1)
+                    .attachmentTransferTimeoutMillis(60_000)
+                    .failedAuthBackoffBaseMillis(1)
+                    .failedAuthBackoffMaxMillis(1)
+                    .failedAuthBlockDurationMillis(1)
+                    .build();
+            final RemoteSecurityContext widerSecurity =
+                    RemoteSecurityContext.server(support.serverConfig(wider, support.attachmentPolicy()));
+            final AttachmentTransferServer mismatched = new AttachmentTransferServer(
+                    RemoteSecurityTestSupport.freePort(), widerSecurity,
+                    new jgnash.engine.remote.RemoteConnectionLimiter(wider),
+                    new AttachmentStore(tempDir.resolve(rootName), wider), 2, 64, 200L);
+            try {
+                assertFalse(mismatched.startServer(),
+                        "a different permit capacity must be rejected while prior root work is still live");
+            } finally {
+                mismatched.stopServer();
+            }
+
+            store.releaseDelete.countDown();
+            stalledSession.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                try {
+                    return trackedSessionExecutors(oldServer) == 0;
+                } catch (final Exception e) {
+                    return false;
+                }
+            });
+            startAttachmentServer(wider, rootName,
+                    new AttachmentStore(tempDir.resolve(rootName), wider), 2, 64, 200L);
+            assertEquals(2, availableWorkerPermits(),
+                    "an idle root runtime may be replaced with the new capacity");
+        } finally {
+            store.releaseDelete.countDown();
+            stalledSession.close();
+            if (server != null) {
+                server.stopServer();
+                server = null;
+            }
+        }
+    }
+
+    @Test
+    void attachmentWorkerOverloadDoesNotChargeAuthenticationBackoff() throws Exception {
+        final String rootName = "wire-overload-backoff";
+        final RemoteLimits limits = RemoteLimits.builder()
+                .maxConnectionsTotal(1)
+                .maxConnectionsPerChannel(1)
+                .maxConnectionsPerIp(1)
+                .maxAttachmentBytes(1024)
+                .maxConcurrentAttachmentTransfers(1)
+                .attachmentTransferTimeoutMillis(60_000)
+                .failedAuthBackoffBaseMillis(1)
+                .failedAuthBackoffMaxMillis(1)
+                .failedAuthBlockDurationMillis(60_000)
+                .build();
+        final StallingAttachmentStore store = new StallingAttachmentStore(tempDir.resolve(rootName), limits);
+        store.stallDeleteOnce.set(true);
+        startAttachmentServer(limits, rootName, store, 2, 64, 200L);
+        final AttachmentTransferServer currentServer = server;
+        Files.writeString(attachmentRoot.resolve("overload-delete.txt"), "content");
+        final RawAttachmentSession stalled = new RawAttachmentSession(support.fullClient);
+        try {
+            stalled.send(RemoteOpcodes.ATTACH_DELETE,
+                    "req-1 " + RemoteProtocol.encodeBase64Url("overload-delete.txt"));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> store.deleteEntered.getCount() == 0);
+            stalled.close();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                try {
+                    return trackedSessionExecutors() == 1 && availableWorkerPermits() == 0;
+                } catch (final Exception e) {
+                    return false;
+                }
+            });
+
+            for (int attempt = 0; attempt < 10; attempt++) {
+                try (RawAttachmentSession overloaded = new RawAttachmentSession(support.fullClient)) {
+                    await().atMost(5, TimeUnit.SECONDS).until(() -> overloaded.raw.isClosedByPeer());
+                } catch (final Exception expected) {
+                    // A saturated end is rejected/closed; repeated overload must never trip auth backoff.
+                }
+            }
+
+            store.releaseDelete.countDown();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                try {
+                    return trackedSessionExecutors(currentServer) == 0 && availableWorkerPermits() == 1;
+                } catch (final Exception e) {
+                    return false;
+                }
+            });
+            try (RawAttachmentSession recovered = new RawAttachmentSession(support.fullClient)) {
+                assertNotNull(recovered);
+            }
+        } finally {
+            store.releaseDelete.countDown();
+            stalled.close();
         }
     }
 
@@ -1703,6 +1928,7 @@ class AttachmentSecurityIntegrationTest {
         private final AtomicBoolean ignoreMoveInterrupts = new AtomicBoolean(false);
         private final AtomicBoolean stallAllMoves = new AtomicBoolean(false);
         private final AtomicBoolean stallDeleteOnce = new AtomicBoolean(false);
+        private final AtomicBoolean ignoreDeleteInterrupts = new AtomicBoolean(false);
         private final AtomicInteger createdUploads = new AtomicInteger();
         private final List<StallingUploadHandle> uploads = new CopyOnWriteArrayList<>();
         private final CountDownLatch forceEntered = new CountDownLatch(1);
@@ -1730,13 +1956,18 @@ class AttachmentSecurityIntegrationTest {
         public boolean delete(final String name) throws IOException {
             if (stallDeleteOnce.compareAndSet(true, false)) {
                 deleteEntered.countDown();
-                try {
-                    if (!releaseDelete.await(15, TimeUnit.SECONDS)) {
-                        throw new IOException("Timed out waiting to release stalled delete");
+                while (true) {
+                    try {
+                        if (!releaseDelete.await(15, TimeUnit.SECONDS)) {
+                            throw new IOException("Timed out waiting to release stalled delete");
+                        }
+                        break;
+                    } catch (final InterruptedException e) {
+                        if (!ignoreDeleteInterrupts.get()) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Interrupted while stalled in delete", e);
+                        }
                     }
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted while stalled in delete", e);
                 }
             }
             return super.delete(name);

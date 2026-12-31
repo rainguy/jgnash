@@ -17,13 +17,12 @@
  */
 package jgnash.engine.message;
 
-import java.io.CharArrayWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -35,6 +34,7 @@ import jgnash.engine.DataStoreType;
 import jgnash.engine.Engine;
 import jgnash.engine.EngineFactory;
 import jgnash.engine.ExchangeRate;
+import jgnash.engine.Tag;
 import jgnash.engine.Transaction;
 import jgnash.engine.budget.Budget;
 import jgnash.engine.recurring.Reminder;
@@ -52,9 +52,6 @@ import jgnash.engine.remote.RemoteSecurityException;
 import jgnash.engine.remote.RemoteSession;
 import jgnash.util.DefaultDaemonThreadFactory;
 
-import com.thoughtworks.xstream.XStream;
-import com.thoughtworks.xstream.io.xml.CompactWriter;
-
 /**
  * Secure message bus client for remote connections.
  *
@@ -65,15 +62,17 @@ class MessageBusClient {
     private static final Logger logger = Logger.getLogger(MessageBusClient.class.getName());
 
     private static final int SESSION_ID_PREFIX_BYTES = RemoteProtocol.TOKEN_HEX_LENGTH + 1;
+    private static final int MAX_PENDING_MESSAGES = 256;
 
     private final String host;
     private final int port;
     private final String name;
     private final RemoteSecurityContext security;
     private final RemoteLimits limits;
-    private final XStream xstream;
-    private final ExecutorService executorService =
-            Executors.newSingleThreadExecutor(new DefaultDaemonThreadFactory("MessageBus Client"));
+    private final ThreadPoolExecutor executorService = new ThreadPoolExecutor(1, 1, 0L,
+            TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(MAX_PENDING_MESSAGES),
+            new DefaultDaemonThreadFactory("MessageBus Client"),
+            new ThreadPoolExecutor.AbortPolicy());
 
     private final CountDownLatch metadataLatch = new CountDownLatch(1);
     private final CountDownLatch shutdownAck = new CountDownLatch(1);
@@ -96,7 +95,6 @@ class MessageBusClient {
         this.name = name;
         this.security = Objects.requireNonNull(security, "security");
         this.limits = security.limits();
-        this.xstream = XStreamFactory.getInstance();
     }
 
     String getDataBasePath() {
@@ -179,9 +177,13 @@ class MessageBusClient {
             logger.log(Level.FINE, "Local-only or non-remote message was not sent: {0}", message.getEvent());
             return;
         }
-        final CharArrayWriter writer = new CharArrayWriter();
-        xstream.marshal(message, new CompactWriter(writer));
-        final String xml = writer.toString();
+        final String xml;
+        try {
+            xml = RemoteMessageCodec.encode(message);
+        } catch (final RemoteSecurityException e) {
+            logger.log(Level.FINE, "Local-only or non-remote message was not sent: {0}", message.getEvent());
+            return;
+        }
         if (xml.getBytes(StandardCharsets.UTF_8).length + SESSION_ID_PREFIX_BYTES > limits.maxMessageBytes()) {
             logger.warning("Remote message exceeds the configured maximum size and was not sent");
             return;
@@ -206,19 +208,14 @@ class MessageBusClient {
 
     private void processRemoteXml(final String xml) {
         try {
-            RemoteMessageXmlValidator.validateMessageXml(xml);
-            final Message message = (Message) xstream.fromXML(xml);
-            if (message == null) {
-                logger.warning("Remote message XML did not contain a message");
-                return;
-            }
-            RemoteMessageXmlValidator.validateRemoteMessage(message.getChannel(), message.getEvent(),
-                    message.propertyKeys());
+            final RemoteMessageXmlValidator.ParsedMessage parsed =
+                    RemoteMessageXmlValidator.parseMessageXml(xml, limits.maxMessageBytes());
             final Engine engine = EngineFactory.getEngine(name);
             if (engine == null) {
                 logger.fine("No engine is open for remote message refresh");
                 return;
             }
+            final Message message = RemoteMessageCodec.decode(parsed, engine);
             processRemoteMessage(message, engine);
         } catch (final RemoteSecurityException e) {
             logger.warning("Rejected malformed remote message XML");
@@ -256,7 +253,7 @@ class MessageBusClient {
                         logger.log(Level.FINE, "Remote data store type is: {0}", dataBaseType.name());
                         signalMetadata();
                     }
-                    case RemoteOpcodes.BUS_MESSAGE -> handleMessage(frame);
+                    case RemoteOpcodes.BUS_MESSAGE -> handleMessage(session, frame);
                     case RemoteOpcodes.BUS_SHUTTING_DOWN -> {
                         if (frame.payload().length != 0) {
                             throw new RemoteSecurityException("Malformed shutdown broadcast");
@@ -282,7 +279,7 @@ class MessageBusClient {
             }
         }
 
-        private void handleMessage(final RemoteFrame frame) throws RemoteSecurityException {
+        private void handleMessage(final RemoteSession session, final RemoteFrame frame) throws RemoteSecurityException {
             final String payload = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
             final int separator = payload.indexOf(' ');
             if (separator <= 0 || separator == payload.length() - 1) {
@@ -296,8 +293,10 @@ class MessageBusClient {
             }
             try {
                 executorService.execute(() -> processRemoteXml(xml));
-            } catch (final RejectedExecutionException ignored) {
-                // client is closing
+            } catch (final RejectedExecutionException e) {
+                if (!executorService.isShutdown() && session.isOpen()) {
+                    session.failOverload("Message bus client ingress queue is full");
+                }
             }
         }
 
@@ -355,6 +354,11 @@ class MessageBusClient {
                 case BUDGET_GOAL_UPDATE:
                     engine.refresh(budget);
                     message.setObject(MessageProperty.BUDGET, engine.getBudgetByUuid(budget.getUuid()));
+                    if (message.getEvent() == ChannelEvent.BUDGET_GOAL_UPDATE) {
+                        final Account account = message.getObject(MessageProperty.ACCOUNT);
+                        engine.refresh(account);
+                        message.setObject(MessageProperty.ACCOUNT, engine.getAccountByUuid(account.getUuid()));
+                    }
                     break;
                 default:
                     break;
@@ -373,6 +377,8 @@ class MessageBusClient {
                 case SECURITY_MODIFY:
                 case SECURITY_HISTORY_ADD:
                 case SECURITY_HISTORY_REMOVE:
+                case SECURITY_HISTORY_EVENT_ADD:
+                case SECURITY_HISTORY_EVENT_REMOVE:
                     final CommodityNode node = message.getObject(MessageProperty.COMMODITY);
                     engine.refresh(node);
                     message.setObject(MessageProperty.COMMODITY, engine.getSecurityNodeByUuid(node.getUuid()));
@@ -398,6 +404,7 @@ class MessageBusClient {
             switch (message.getEvent()) {
                 case REMINDER_ADD:
                 case REMINDER_REMOVE:
+                case REMINDER_UPDATE:
                     final Reminder reminder = message.getObject(MessageProperty.REMINDER);
                     engine.refresh(reminder);
                     message.setObject(MessageProperty.REMINDER, engine.getReminderByUuid(reminder.getUuid()));
@@ -405,6 +412,13 @@ class MessageBusClient {
                 default:
                     break;
             }
+        }
+
+        if (message.getChannel() == MessageChannel.TAG) {
+            final Tag tag = message.getObject(MessageProperty.TAG);
+            engine.refresh(tag);
+            message.setObject(MessageProperty.TAG,
+                    engine.getStoredObjectByUuid(Tag.class, tag.getUuid()));
         }
 
         if (message.getChannel() == MessageChannel.TRANSACTION) {

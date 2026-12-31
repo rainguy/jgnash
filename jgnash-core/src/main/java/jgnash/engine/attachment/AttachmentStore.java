@@ -36,10 +36,13 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,18 +63,26 @@ public class AttachmentStore {
     private static final String TEMP_SUFFIX = ".tmp";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Set<Path> ACTIVE_TEMP_PATHS = ConcurrentHashMap.newKeySet();
-    private static final Set<Path> ACTIVE_TARGET_PATHS = ConcurrentHashMap.newKeySet();
+    private static final Object TARGET_RESERVATION_LOCK = new Object();
+    private static final Map<String, TargetReservation> ACTIVE_TARGETS = new HashMap<>();
 
     private final Path configuredRoot;
     private final RemoteLimits limits;
     private final Map<String, UploadHandle> activeUploads = new ConcurrentHashMap<>();
+    private final ThreadLocal<TargetReservation> pendingUploadReservation = new ThreadLocal<>();
 
     private volatile Path realRoot;
     private boolean posix;
+    private volatile boolean caseInsensitive;
 
     public AttachmentStore(final Path root, final RemoteLimits limits) {
         this.configuredRoot = root.toAbsolutePath().normalize();
         this.limits = limits;
+    }
+
+    String rootIdentity() {
+        final Path root = realRoot;
+        return root == null ? null : targetIdentity(root);
     }
 
     public synchronized Path ensureRoot() throws IOException {
@@ -99,9 +110,98 @@ public class AttachmentStore {
             throw new IOException("Attachment root is not a real directory");
         }
         this.posix = Files.getFileStore(real).supportsFileAttributeView(PosixFileAttributeView.class);
+        this.caseInsensitive = isCaseInsensitiveFileSystem(real);
         setOwnerOnlyDirectory(real);
         realRoot = real;
         return realRoot;
+    }
+
+    /**
+     * Probes whether the attachment root filesystem treats names case-insensitively so
+     * reservations use a filesystem-equivalent target identity.
+     */
+    protected boolean isCaseInsensitiveFileSystem(final Path root) throws IOException {
+        final byte[] random = new byte[8];
+        RANDOM.nextBytes(random);
+        final StringBuilder token = new StringBuilder(16);
+        for (final byte value : random) {
+            token.append(Character.forDigit((value >> 4) & 0xf, 16));
+            token.append(Character.forDigit(value & 0xf, 16));
+        }
+        final String probeName = TEMP_PREFIX + "case-probe-" + token + TEMP_SUFFIX;
+        final Path probe = root.resolve(probeName);
+        final Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS);
+        try {
+            Files.newByteChannel(probe, options).close();
+            final String alternate = probeName.toUpperCase(Locale.ROOT);
+            try {
+                return !alternate.equals(probeName)
+                        && Files.exists(root.resolve(alternate), LinkOption.NOFOLLOW_LINKS);
+            } catch (final RuntimeException e) {
+                return false;
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(probe);
+            } catch (final IOException ignored) {
+                // best effort probe cleanup
+            }
+        }
+    }
+
+    private String targetIdentity(final Path target) {
+        String normalized = Normalizer.normalize(target.toAbsolutePath().normalize().toString(), Normalizer.Form.NFC);
+        if (caseInsensitive) {
+            normalized = normalized.toLowerCase(Locale.ROOT);
+        }
+        return normalized;
+    }
+
+    private static TargetReservation tryReserveTarget(final String identity) {
+        synchronized (TARGET_RESERVATION_LOCK) {
+            if (ACTIVE_TARGETS.containsKey(identity)) {
+                return null;
+            }
+            final TargetReservation reservation = new TargetReservation(identity);
+            ACTIVE_TARGETS.put(identity, reservation);
+            return reservation;
+        }
+    }
+
+    private static void releaseTargetReservation(final TargetReservation reservation) {
+        if (reservation == null) {
+            return;
+        }
+        synchronized (TARGET_RESERVATION_LOCK) {
+            ACTIVE_TARGETS.remove(reservation.identity, reservation);
+        }
+    }
+
+    private TargetReservation claimUploadReservation(final Path target) {
+        final TargetReservation pending = pendingUploadReservation.get();
+        pendingUploadReservation.remove();
+        if (pending != null && pending.identity.equals(targetIdentity(target))) {
+            return pending;
+        }
+        if (pending != null) {
+            releaseTargetReservation(pending);
+        }
+        final TargetReservation reservation = tryReserveTarget(targetIdentity(target));
+        if (reservation == null) {
+            throw new IllegalStateException("Attachment upload is already in progress");
+        }
+        return reservation;
+    }
+
+    private static final class TargetReservation {
+        private final String identity;
+        private final java.util.concurrent.atomic.AtomicBoolean released =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        private TargetReservation(final String identity) {
+            this.identity = identity;
+        }
     }
 
     private FileAttribute<?>[] directoryAttributes(final Path probe) {
@@ -198,8 +298,8 @@ public class AttachmentStore {
             throw new IOException("Attachment size exceeds the configured maximum");
         }
         final Path target = resolveTarget(root, name);
-        final Path normalizedTarget = target.toAbsolutePath().normalize();
-        if (!ACTIVE_TARGET_PATHS.add(normalizedTarget)) {
+        final TargetReservation reservation = tryReserveTarget(targetIdentity(target));
+        if (reservation == null) {
             throw new IOException("Attachment upload is already in progress");
         }
         Path tempPath = null;
@@ -207,9 +307,11 @@ public class AttachmentStore {
         UploadHandle handle = null;
         try {
             rejectUnsafeExistingTarget(target);
+            pendingUploadReservation.set(reservation);
             tempPath = createTempFile(root);
             channel = openTempChannel(tempPath);
             handle = createUploadHandle(name, tempPath, channel, declaredSize);
+            pendingUploadReservation.remove();
             if (activeUploads.putIfAbsent(name, handle) != null) {
                 handle.abort();
                 handle = null;
@@ -217,6 +319,7 @@ public class AttachmentStore {
             }
             return handle;
         } catch (final IOException | RuntimeException e) {
+            pendingUploadReservation.remove();
             if (handle != null) {
                 handle.abort();
             } else {
@@ -236,7 +339,7 @@ public class AttachmentStore {
                     }
                     ACTIVE_TEMP_PATHS.remove(normalizedTemp);
                 }
-                ACTIVE_TARGET_PATHS.remove(normalizedTarget);
+                releaseTargetReservation(reservation);
             }
             throw e instanceof IOException io ? io : new IOException("Unable to open attachment upload", e);
         }
@@ -316,22 +419,31 @@ public class AttachmentStore {
         final Path root = ensureRoot();
         validateFileName(name, limits.maxAttachmentPathBytes());
         final Path target = resolveTarget(root, name);
-        if (ACTIVE_TARGET_PATHS.contains(target.toAbsolutePath().normalize())) {
+        final TargetReservation reservation = tryReserveTarget(targetIdentity(target));
+        if (reservation == null) {
             throw new IOException("Attachment is being finalized");
         }
-        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            return false;
+        try {
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            final BasicFileAttributes attributes = Files.readAttributes(target, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isSymbolicLink()) {
+                throw new IOException("Attachment must not be a symbolic link");
+            }
+            if (!attributes.isRegularFile()) {
+                throw new IOException("Attachment deletion refuses non-regular files");
+            }
+            deleteTarget(target);
+            return true;
+        } finally {
+            releaseTargetReservation(reservation);
         }
-        final BasicFileAttributes attributes = Files.readAttributes(target, BasicFileAttributes.class,
-                LinkOption.NOFOLLOW_LINKS);
-        if (attributes.isSymbolicLink()) {
-            throw new IOException("Attachment must not be a symbolic link");
-        }
-        if (!attributes.isRegularFile()) {
-            throw new IOException("Attachment deletion refuses non-regular files");
-        }
+    }
+
+    protected void deleteTarget(final Path target) throws IOException {
         Files.delete(target);
-        return true;
     }
 
     public Path existingPath(final String name) {
@@ -405,6 +517,7 @@ public class AttachmentStore {
         private final String name;
         private final Path tempPath;
         private final Path targetPath;
+        private final TargetReservation targetReservation;
         private final FileChannel channel;
         private final long declaredSize;
         private final java.util.concurrent.atomic.AtomicInteger state =
@@ -423,8 +536,14 @@ public class AttachmentStore {
             this.targetPath = store.realRoot.resolve(name).toAbsolutePath().normalize();
             this.channel = channel;
             this.declaredSize = declaredSize;
+            this.targetReservation = store.claimUploadReservation(targetPath);
             ACTIVE_TEMP_PATHS.add(tempPath.toAbsolutePath().normalize());
-            ACTIVE_TARGET_PATHS.add(targetPath);
+        }
+
+        private void releaseTargetReservation() {
+            if (targetReservation != null && targetReservation.released.compareAndSet(false, true)) {
+                AttachmentStore.releaseTargetReservation(targetReservation);
+            }
         }
 
         public String name() {
@@ -499,7 +618,7 @@ public class AttachmentStore {
                 if (finished) {
                     store.removeActiveUpload(name, this);
                     ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
-                    ACTIVE_TARGET_PATHS.remove(targetPath);
+                    releaseTargetReservation();
                     physicalCleanupStarted.set(true);
                     physicalCleanupDone.countDown();
                 }
@@ -553,7 +672,7 @@ public class AttachmentStore {
             } finally {
                 store.removeActiveUpload(name, this);
                 ACTIVE_TEMP_PATHS.remove(tempPath.toAbsolutePath().normalize());
-                ACTIVE_TARGET_PATHS.remove(targetPath);
+                releaseTargetReservation();
                 physicalCleanupDone.countDown();
             }
         }

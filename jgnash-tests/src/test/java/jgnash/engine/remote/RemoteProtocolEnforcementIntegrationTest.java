@@ -141,7 +141,11 @@ class RemoteProtocolEnforcementIntegrationTest {
     @Test
     void replayWrongDirectionWrongSessionWrongChannelAndServerOnlyOpcodesAreRejected() throws Exception {
         final String validMessage = "<Message><channel>TRANSACTION</channel>"
-                + "<event>TRANSACTION_ADD</event><MessageProperty>TRANSACTION</MessageProperty><MessageProperty>ACCOUNT</MessageProperty></Message>";
+                + "<event>TRANSACTION_ADD</event><source>00000000-0000-0000-0000-000000000001</source>"
+                + "<properties><property key=\"TRANSACTION\" type=\"Transaction\" "
+                + "uuid=\"00000000-0000-0000-0000-000000000002\"/>"
+                + "<property key=\"ACCOUNT\" type=\"Account\" "
+                + "uuid=\"00000000-0000-0000-0000-000000000003\"/></properties></Message>";
         try (RawSession session = new RawSession()) {
             final String valid = session.encode(RemoteOpcodes.BUS_MESSAGE, validMessage);
             session.sendFrame(valid);

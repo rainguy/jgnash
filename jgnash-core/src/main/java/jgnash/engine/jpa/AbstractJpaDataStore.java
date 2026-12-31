@@ -157,6 +157,8 @@ abstract class AbstractJpaDataStore implements DataStore {
                 if (remoteEm != null) {
                     lockManager = new DistributedLockManager(host, port
                             + JpaNetworkServer.LOCK_SERVER_INCREMENT, security);
+                    final RemoteJdbcClientTunnel lockTunnelFence = tunnel;
+                    lockManager.setInvalidationFence(lockTunnelFence::close);
 
                     final boolean lockManagerResult = lockManager.connectToServer();
 

@@ -109,7 +109,8 @@ public class DistributedLockServer {
         this.security = Objects.requireNonNull(security, "security");
         this.limiter = Objects.requireNonNull(limiter, "limiter");
         this.limits = security.limits();
-        this.registry = new LockRegistry(limits.maxLockEntriesPerSession(), limits.maxLockEntriesTotal());
+        this.registry = new LockRegistry(limits.maxLockEntriesPerSession(), limits.maxLockEntriesTotal(),
+                limits.maxLockOwnersPerSession(), limits.maxLockOwnersTotal(), limits.maxLockHoldsPerOwner());
         this.inProcessLockManager = new RegistryLockManager(registry, "local",
                 limits.maxLockWaitSeconds() * 1000L);
     }
@@ -291,7 +292,11 @@ public class DistributedLockServer {
                     try {
                         final LockRegistry.Result result = registry.acquire(lockId, owner, write,
                                 limits.maxLockWaitSeconds() * 1000L, cancelled::get);
-                        final String reply = cancelled.get() ? "ERROR" : switch (result) {
+                        final boolean cancelledAfter = cancelled.get();
+                        if (cancelledAfter && result == LockRegistry.Result.OK) {
+                            registry.release(lockId, owner, write);
+                        }
+                        final String reply = cancelledAfter ? "ERROR" : switch (result) {
                             case OK -> "OK";
                             case TIMEOUT -> "TIMEOUT";
                             case BUSY -> "BUSY";

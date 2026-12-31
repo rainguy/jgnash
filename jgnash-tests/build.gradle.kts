@@ -52,6 +52,8 @@ jgnashTestLanes {
         "jgnash.engine.XMLEngineTest",
         "jgnash.engine.net.security.IEXParserTest",
         "jgnash.engine.net.security.YahooEventParserTest",
+        "jgnash.engine.message.RemoteMessageCodecTest",
+        "jgnash.engine.message.RemoteMessageDispatchIntegrationTest",
         "jgnash.engine.remote.RemoteBusSecurityIntegrationTest",
         "jgnash.engine.remote.RemoteJdbcGatewaySecurityIntegrationTest",
         "jgnash.engine.remote.RemoteProtocolEnforcementIntegrationTest",

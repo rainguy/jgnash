@@ -278,30 +278,37 @@ public class MessageBusServer {
         }
     }
 
-    private void handleMessage(final RemoteSession session, final RemoteFrame frame)
-            throws RemoteSecurityException {
-        final String xml = RemoteProtocol.decodeUtf8(frame.payload(), limits.maxMessageBytes());
-        RemoteMessageXmlValidator.validateMessageXml(xml);
-        final byte[] broadcastPayload =
-                RemoteProtocol.payloadUtf8(session.getSessionId() + ' ' + xml);
-        if (broadcastPayload.length > limits.maxMessageBytes()) {
-            throw new RemoteSecurityException("Message bus payload exceeds the broadcast maximum");
-        }
+    private void handleMessage(final RemoteSession session, final RemoteFrame frame) {
+        final byte[] payload = frame.payload().clone();
         final ExecutorService executor = executorService;
         if (executor == null) {
             return;
         }
         try {
-            executor.execute(() -> {
-                broadcast(RemoteOpcodes.BUS_MESSAGE, broadcastPayload);
-                for (final LocalServerListener listener : listeners) {
-                    listener.messagePosted(xml);
-                }
-                logger.log(Level.FINE, "Broadcast secure message from session {0}",
-                        session.getSessionId());
-            });
+            executor.execute(() -> processBroadcast(session, payload));
         } catch (final RejectedExecutionException e) {
-            session.failProtocol("Message bus server is overloaded");
+            session.failOverload("Message bus server is overloaded");
+        }
+    }
+
+    private void processBroadcast(final RemoteSession session, final byte[] payload) {
+        try {
+            final String xml = RemoteProtocol.decodeUtf8(payload, limits.maxMessageBytes());
+            RemoteMessageXmlValidator.parseMessageXml(xml, limits.maxMessageBytes());
+            final byte[] broadcastPayload =
+                    RemoteProtocol.payloadUtf8(session.getSessionId() + ' ' + xml);
+            if (broadcastPayload.length > limits.maxMessageBytes()) {
+                throw new RemoteSecurityException("Message bus payload exceeds the broadcast maximum");
+            }
+            broadcast(RemoteOpcodes.BUS_MESSAGE, broadcastPayload);
+            for (final LocalServerListener listener : listeners) {
+                listener.messagePosted(xml);
+            }
+            logger.log(Level.FINE, "Broadcast secure message from session {0}", session.getSessionId());
+        } catch (final RemoteSecurityException e) {
+            session.failProtocol(e.getMessage());
+        } catch (final RuntimeException e) {
+            session.failProtocol("Malformed message bus request");
         }
     }
 

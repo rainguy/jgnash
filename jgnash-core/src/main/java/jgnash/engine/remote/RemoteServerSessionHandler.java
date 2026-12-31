@@ -21,6 +21,7 @@ import java.security.cert.X509Certificate;
 import java.util.Date;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLSession;
 import io.netty.channel.ChannelHandlerContext;
@@ -47,7 +48,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
     private String principal;
     private java.util.Set<RemoteCapability> capabilities;
     private boolean tlsComplete;
-    private boolean failed;
+    private final AtomicBoolean failed = new AtomicBoolean(false);
     private boolean closedNotified;
     private NettyRemoteSession session;
     private long lastClientSequence;
@@ -84,7 +85,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
     }
 
     private void runOnEventLoop(final Runnable task) {
-        if (context == null || failed) {
+        if (context == null || failed.get()) {
             return;
         }
         if (context.executor().inEventLoop()) {
@@ -95,7 +96,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
     }
 
     private void processTlsSuccess() {
-        if (tlsComplete || failed) {
+        if (tlsComplete || failed.get()) {
             return;
         }
         try {
@@ -130,7 +131,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
 
     @Override
     protected void channelRead0(final ChannelHandlerContext ctx, final String line) {
-        if (failed) {
+        if (failed.get()) {
             return;
         }
         lastReadNanos = System.nanoTime();
@@ -173,7 +174,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
         final String welcome = RemoteProtocol.encodeWelcome(sessionId, serverNonce);
         context.writeAndFlush(welcome + "\n");
         session = new NettyRemoteSession(context, channel, sessionId, 'S', principal, capabilities,
-                peerCertificate, security.policy(), limits, this::failProtocol);
+                peerCertificate, security.policy(), limits, this::failProtocol, this::failOverload);
         guard.markAuthenticated();
         startHeartbeat();
         try {
@@ -205,7 +206,7 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
     private void startHeartbeat() {
         final long interval = limits.heartbeatIntervalMillis();
         heartbeat = context.executor().scheduleAtFixedRate(() -> {
-            if (failed || session == null) {
+            if (failed.get() || session == null) {
                 return;
             }
             final long now = System.nanoTime();
@@ -227,17 +228,28 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
         fail(new RemoteSecurityException(reason));
     }
 
+    private void failOverload(final String reason) {
+        closeForFailure(new RemoteSecurityException(reason), false);
+    }
+
     private void fail(final Throwable cause) {
-        if (failed) {
+        closeForFailure(cause, true);
+    }
+
+    private void closeForFailure(final Throwable cause, final boolean recordAuthFailure) {
+        if (!failed.compareAndSet(false, true)) {
             return;
         }
-        failed = true;
         if (heartbeat != null) {
             heartbeat.cancel(false);
         }
-        guard.recordFailure();
-        logger.warning("Remote " + channel + " connection failed security/protocol validation: "
-                + cause.getClass().getSimpleName());
+        if (recordAuthFailure) {
+            guard.recordFailure();
+            logger.warning("Remote " + channel + " connection failed security/protocol validation: "
+                    + cause.getClass().getSimpleName());
+        } else {
+            logger.info("Remote " + channel + " connection closed due to overload: " + cause.getMessage());
+        }
         if (context != null) {
             context.close();
         }
@@ -261,9 +273,9 @@ final class RemoteServerSessionHandler extends SimpleChannelInboundHandler<Strin
 
     @Override
     public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) {
-        if (!failed && session == null) {
+        if (!failed.get() && session == null) {
             fail(cause);
-        } else if (!failed) {
+        } else if (!failed.get()) {
             logger.warning("Remote " + channel + " connection I/O error: " + cause.getClass().getSimpleName());
             ctx.close();
         }

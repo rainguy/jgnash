@@ -166,4 +166,119 @@ class LockRegistryTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void liveAndPendingOwnersAreBoundedPerSessionAndGlobally() throws Exception {
+        final LockRegistry registry = new LockRegistry(10, 10, 1, 2, 10);
+        try {
+            assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessA:1", false, 1000L));
+            assertEquals(LockRegistry.Result.BUSY, registry.acquire("l1", "sessA:2", false, 100L),
+                    "a session must not register unbounded live owner tokens");
+            assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessB:1", false, 1000L));
+            assertEquals(LockRegistry.Result.BUSY, registry.acquire("l1", "sessC:1", false, 100L),
+                    "total live owner tokens must be bounded");
+            assertEquals(2, registry.trackedOwners());
+
+            assertTrue(registry.release("l1", "sessA:1", false));
+            assertEquals(1, registry.trackedOwners(), "released owner tokens must be reclaimed");
+            assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessC:1", false, 1000L));
+            assertTrue(registry.release("l1", "sessB:1", false));
+            assertTrue(registry.release("l1", "sessC:1", false));
+            assertEquals(0, registry.trackedOwners());
+        } finally {
+            registry.signalAll();
+        }
+    }
+
+    @Test
+    void pendingAcquisitionHoldsCountAgainstOwnerAndHoldBounds() throws Exception {
+        final LockRegistry registry = new LockRegistry(10, 10, 1, 10, 1);
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            assertEquals(LockRegistry.Result.OK, registry.acquire("held", "holder:1", true, 1000L));
+            final Future<LockRegistry.Result> waiter =
+                    executor.submit(() -> registry.acquire("held", "sessA:1", true, 5000L));
+            Thread.sleep(150L);
+            assertEquals(LockRegistry.Result.BUSY, registry.acquire("other", "sessA:1", true, 100L),
+                    "a pending hold request must count against the per-owner hold bound");
+            assertEquals(LockRegistry.Result.BUSY, registry.acquire("other", "sessA:2", true, 100L),
+                    "pending owner tokens must count against per-session owner bounds when saturated");
+            assertEquals(2, registry.trackedOwners(), "rejected requests must not retain owner tokens");
+            assertTrue(registry.release("held", "holder:1", true));
+            assertEquals(LockRegistry.Result.OK, waiter.get(3, TimeUnit.SECONDS));
+            assertTrue(registry.release("held", "sessA:1", true));
+            assertEquals(0, registry.trackedOwners());
+            assertEquals(0, registry.trackedLocks());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void reentrantHoldsPerOwnerAreBounded() {
+        final LockRegistry registry = new LockRegistry(10, 10, 10, 10, 2);
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessA:1", true, 1000L));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l1", "sessA:1", true, 1000L));
+        assertEquals(LockRegistry.Result.BUSY, registry.acquire("l1", "sessA:1", true, 100L),
+                "reentrant holds per owner must be bounded");
+        assertEquals(LockRegistry.Result.BUSY, registry.acquire("l2", "sessA:1", true, 100L),
+                "distinct held lock names count against the per-owner hold bound");
+        assertTrue(registry.release("l1", "sessA:1", true));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("l2", "sessA:1", true, 1000L));
+        assertTrue(registry.release("l1", "sessA:1", true));
+        assertTrue(registry.release("l2", "sessA:1", true));
+        assertEquals(0, registry.trackedOwners());
+    }
+
+    @Test
+    void closingSessionWhileRequestsArePendingReclaimsAllState() throws Exception {
+        final LockRegistry registry = new LockRegistry(10, 10, 10, 10, 10);
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            assertEquals(LockRegistry.Result.OK, registry.acquire("held", "holder:1", true, 1000L));
+            final Future<LockRegistry.Result> waiter =
+                    executor.submit(() -> registry.acquire("held", "sessA:1", true, 5000L));
+            final Future<LockRegistry.Result> secondWaiter =
+                    executor.submit(() -> registry.acquire("held", "sessA:2", false, 5000L));
+            Thread.sleep(200L);
+            assertEquals(2, registry.trackedSessions());
+            assertEquals(0, registry.releaseSession("sessA"));
+            assertEquals(LockRegistry.Result.ERROR, waiter.get(3, TimeUnit.SECONDS));
+            assertEquals(LockRegistry.Result.ERROR, secondWaiter.get(3, TimeUnit.SECONDS));
+            assertEquals(1, registry.trackedSessions(), "closed session state must be reclaimed once pending settles");
+            assertEquals(1, registry.trackedOwners());
+            assertEquals(LockRegistry.Result.ERROR,
+                    registry.acquire("held", "sessA:3", true, 100L, () -> true),
+                    "a request for a closed session must be rejected without registering state");
+            assertEquals(1, registry.trackedSessions());
+            assertTrue(registry.release("held", "holder:1", true));
+            assertEquals(0, registry.trackedSessions());
+            assertEquals(0, registry.trackedLocks());
+            assertEquals(0, registry.trackedOwners());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void cancelledAcquisitionLeavesNoRetainedState() {
+        final LockRegistry registry = new LockRegistry(10, 10, 10, 10, 10);
+        assertEquals(LockRegistry.Result.ERROR,
+                registry.acquire("l1", "sessA:1", true, 1000L, () -> true));
+        assertEquals(0, registry.trackedSessions());
+        assertEquals(0, registry.trackedLocks());
+        assertEquals(0, registry.trackedOwners());
+    }
+
+    @Test
+    void manyReadersOfOneLockAreBounded() {
+        final LockRegistry registry = new LockRegistry(10, 10, 10, 3, 10);
+        assertEquals(LockRegistry.Result.OK, registry.acquire("shared", "sessA:1", false, 1000L));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("shared", "sessB:1", false, 1000L));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("shared", "sessC:1", false, 1000L));
+        assertEquals(LockRegistry.Result.BUSY, registry.acquire("shared", "sessD:1", false, 100L));
+        assertEquals(1, registry.trackedLocks());
+        assertTrue(registry.release("shared", "sessA:1", false));
+        assertEquals(LockRegistry.Result.OK, registry.acquire("shared", "sessD:1", false, 1000L));
+    }
 }

@@ -45,6 +45,14 @@ public interface RemoteSession {
 
     void failProtocol(String reason);
 
+    /**
+     * Reports a resource overload (capacity exhaustion) and closes the session without
+     * charging failed-authentication backoff for the shared peer address.
+     */
+    default void failOverload(String reason) {
+        failProtocol(reason);
+    }
+
     void close();
 
     default void setReadsPaused(boolean paused) {

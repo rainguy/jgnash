@@ -25,7 +25,12 @@ lib/
 *.fdb*
 *.out
 
-# keep the exe file for easy dist build on non Windows platfroms
-!rust-launcher/target/release/jGnash.exe
+# keep the Rust release target directory so the security workflow can stage a
+# freshly built Windows launcher without tracking a prebuilt binary
+!rust-launcher/target/
+rust-launcher/target/*
+!rust-launcher/target/release/
+rust-launcher/target/release/*
+!rust-launcher/target/release/.gitkeep
 __pycache__/
 *.pyc

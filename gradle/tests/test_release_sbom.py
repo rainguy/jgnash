@@ -337,6 +337,51 @@ class InventoryTests(unittest.TestCase):
                 )
 
 
+    def test_rejects_misplaced_extra_and_case_variant_jars(self) -> None:
+        cases = (
+            {"lib/extra.jar": b"x"},
+            {"lib/extra.JAR": b"x"},
+            {"plugins/jgnash-core-1.0.jar": b"x"},
+            {"lib/nested/jgnash-core-1.0.jar": b"x"},
+            {"lib/mt940-3.7.8.jar": b"plugin"},
+            {"lib/javafx-base-21.0.13-linux.jar": b"x"},
+            {"readme.adoc": b"duplicate"},
+            {"../escape.txt": b"x"},
+            {"lib/../escape.txt": b"x"},
+        )
+        for extra in cases:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                archive = fixture.create_zip("linux-x64", extra_entries=extra)
+                with self.assertRaises(ValueError):
+                    sbom.inventory_zip(
+                        archive, fixture.target("linux-x64"), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
+
+    def test_rejects_windows_separators_and_drive_paths(self) -> None:
+        for entry in ("lib\\jgnash-core-1.0.jar", "C:/evil.txt", "/absolute.txt"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                archive = fixture.create_zip("linux-x64", extra_entries={entry: b"x"})
+                with self.assertRaises(ValueError):
+                    sbom.inventory_zip(
+                        archive, fixture.target("linux-x64"), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
+
+
+class ArchivePathTests(unittest.TestCase):
+    def test_rejects_ambiguous_paths_and_case_collisions(self) -> None:
+        tracker = sbom.ArchivePathTracker()
+        tracker.add("root/lib/file.jar")
+        with self.assertRaises(ValueError):
+            tracker.add("root/lib/FILE.jar")
+        for bad in ("root\\file", "C:evil", "/root/file", "root/./file", "root//file", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sbom.ArchivePathTracker().add(bad)
+
+
 class InventoryModelTests(unittest.TestCase):
     def test_target_jars_requires_every_module_for_classifier(self) -> None:
         jars = {

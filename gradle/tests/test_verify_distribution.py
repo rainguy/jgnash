@@ -105,7 +105,15 @@ def build_tree(
     return set(jars)
 
 
-def namespace(target: str = "linux-x64") -> argparse.Namespace:
+def default_jars(classifier: str) -> set[str]:
+    return {
+        f"jgnash-fx-{VERSION}.jar",
+        "jgnash-core-1.0.jar",
+        *(f"javafx-{module}-{JAVAFX_VERSION}-{classifier}.jar" for module in MODULES),
+    }
+
+
+def namespace(target: str = "linux-x64", expected_jars: set[str] | None = None) -> argparse.Namespace:
     classifier = {"linux-x64": "linux", "windows-x64": "win", "macos-aarch64": "mac-aarch64"}[target]
     return argparse.Namespace(
         archive=Path("ignored.zip"),
@@ -115,6 +123,7 @@ def namespace(target: str = "linux-x64") -> argparse.Namespace:
         fx_classifier=classifier,
         java_home=Path("/unused"),
         report=Path("ignored-report.json"),
+        _expected_lib_jars=sorted(default_jars(classifier) if expected_jars is None else expected_jars),
     )
 
 
@@ -226,6 +235,88 @@ class LayoutTests(unittest.TestCase):
                 verifier.verify_layout(root, namespace())
 
 
+class ExactLayoutTests(unittest.TestCase):
+    def test_rejects_extra_misplaced_and_case_variant_jars(self) -> None:
+        cases = (
+            ("extra jar in lib", lambda root: (root / "lib" / "extra.jar").write_bytes(b"x")),
+            ("case variant jar in lib", lambda root: (root / "lib" / "extra.JAR").write_bytes(b"x")),
+            ("extra jar in plugins", lambda root: (root / "plugins" / "extra.jar").write_bytes(b"x")),
+            ("nested jar path", lambda root: (root / "lib" / "nested").mkdir() or
+             (root / "lib" / "nested" / "jgnash-core-1.0.jar").write_bytes(b"x")),
+            ("non-jar in lib", lambda root: (root / "lib" / "notes.txt").write_text("x", encoding="utf-8")),
+            ("unexpected plugin jar", lambda root: (root / "plugins" / "other-1.0.jar").write_bytes(b"x")),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / ROOT
+                build_tree(root)
+                mutate(root)
+                with self.assertRaises(verifier.VerificationError):
+                    verifier.verify_layout(root, namespace())
+
+    def test_rejects_wrong_expected_javafx_version_or_missing_fx(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ROOT
+            build_tree(root)
+            expected = default_jars("linux")
+            expected.remove(f"javafx-web-{JAVAFX_VERSION}-linux.jar")
+            with self.assertRaises(verifier.VerificationError):
+                verifier.verify_layout(root, namespace(expected_jars=expected))
+
+    def test_reads_expected_jar_list_from_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / ROOT
+            jars = build_tree(root)
+            expected_file = workspace / "expected.txt"
+            expected_file.write_text("\n".join(sorted(jars)) + "\n", encoding="utf-8")
+            args = namespace()
+            del args._expected_lib_jars
+            args.expected_jars_file = expected_file
+            layout = verifier.verify_layout(root, args)
+            self.assertEqual(layout["libJars"], len(jars))
+
+            expected_file.write_text("lib/evil.jar\n", encoding="utf-8")
+            invalid = namespace()
+            del invalid._expected_lib_jars
+            invalid.expected_jars_file = expected_file
+            with self.assertRaises(verifier.VerificationError):
+                verifier.verify_layout(root, invalid)
+
+    def test_windows_launcher_hash_matches_fresh_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / f"jGnash-{VERSION}-windows-x64"
+            build_tree(root, classifier="win")
+            (root / "jGnash").unlink()
+            (root / "jGnash.exe").write_bytes(b"fresh-launcher")
+            source = workspace / "jGnash.exe"
+            source.write_bytes(b"fresh-launcher")
+            args = namespace("windows-x64")
+            args.launcher_source = source
+            self.assertEqual(
+                verifier.verify_windows_launcher_identity(root, args),
+                verifier.sha256(source),
+            )
+            source.write_bytes(b"stale-launcher")
+            with self.assertRaises(verifier.VerificationError):
+                verifier.verify_windows_launcher_identity(root, args)
+            del args.launcher_source
+            with self.assertRaises(verifier.VerificationError):
+                verifier.verify_windows_launcher_identity(root, args)
+
+
+class FirstRunProbeTests(unittest.TestCase):
+    def test_parses_marker_and_rejects_missing_marker(self) -> None:
+        output = "logs\nFIRST_RUN_SMOKE: PASS stageShowing=true plugins=x\n"
+        self.assertEqual(
+            verifier.parse_first_run_smoke(output),
+            "PASS stageShowing=true plugins=x",
+        )
+        with self.assertRaises(ValueError):
+            verifier.parse_first_run_smoke("no marker here")
+
+
 class ArchiveTests(unittest.TestCase):
     def test_extracts_entries_and_preserves_execute_bits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -245,7 +336,12 @@ class ArchiveTests(unittest.TestCase):
         cases = (
             [f"{ROOT}/../evil.txt"],
             [f"{ROOT}/README.adoc", f"{ROOT}/README.adoc"],
+            [f"{ROOT}/README.adoc", f"{ROOT}/readme.adoc"],
             ["/absolute.txt"],
+            [f"{ROOT}\\README.adoc"],
+            ["C:/evil.txt"],
+            [f"{ROOT}/./evil.txt"],
+            [f"{ROOT}//evil.txt"],
         )
         for entries in cases:
             with self.subTest(entries=entries), tempfile.TemporaryDirectory() as directory:
@@ -291,11 +387,14 @@ class MainTests(unittest.TestCase):
                     "--javafx-version", JAVAFX_VERSION,
                     "--fx-classifier", "linux",
                     "--java-home", str(workspace / "jdk"),
+                    "--expected-jars-file", str(workspace / "expected.txt"),
+                    "--monocle-jar", str(workspace / "monocle.jar"),
                     "--report", str(report),
                 ],
             ), mock.patch.object(verifier, "verify_layout", return_value={
                 "libJars": 2, "javafxJars": [], "pluginActivator": "example.Plugin",
             }), mock.patch.object(verifier, "verify_offline_probe", return_value="probe ok"), \
+               mock.patch.object(verifier, "verify_first_run", return_value="first run ok"), \
                mock.patch.object(verifier, "verify_launchers", return_value="launcher ok"):
                 verifier.main()
 
@@ -303,6 +402,8 @@ class MainTests(unittest.TestCase):
             self.assertEqual(data["target"], "linux-x64")
             self.assertEqual(data["archiveSha256"], verifier.sha256(archive))
             self.assertEqual(data["checks"]["offlineProbe"], "probe ok")
+            self.assertEqual(data["checks"]["firstRunSmoke"], "first run ok")
+            self.assertIsNone(data["launcherSha256"])
 
 
 if __name__ == "__main__":

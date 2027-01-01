@@ -2,6 +2,7 @@ import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
 import jgnash.buildlogic.JpackageToolchain
 import jgnash.buildlogic.NativePlatform
 import org.gradle.api.attributes.Attribute
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.Exec
@@ -118,6 +119,15 @@ jgnashTestLanes {
 // jpackage can only build for the host that runs it, so build and verify these tasks
 // natively on Linux x64, Windows x64, and macOS Apple Silicon.
 val nativePlatform = NativePlatform.detect(System.getProperty("os.name"), System.getProperty("os.arch"))
+
+fun monocleJar(): File {
+    val jar = configurations.getByName("testRuntimeClasspath").files
+        .firstOrNull { it.name.startsWith("openjfx-monocle-") && it.name.endsWith(".jar") }
+    if (jar == null) {
+        throw GradleException("TestFX Monocle JAR is unavailable; run the dependency resolution tasks")
+    }
+    return jar
+}
 
 if (nativePlatform == null) {
     val unsupportedMessage = NativePlatform.unsupportedMessage(
@@ -276,6 +286,7 @@ if (nativePlatform == null) {
                 "--fx-classifier", nativePlatform.fxClassifier,
                 "--glass-entry", nativePlatform.glassLibraryEntry,
                 "--java-home", java21Home.get().absolutePath,
+                "--monocle-jar", monocleJar().absolutePath,
                 "--report", nativeImageReport.absolutePath,
             )
         }
@@ -296,6 +307,32 @@ val distributionDirectory = providers.gradleProperty("jgnash.distDir")
     .orElse(rootDir)
 val applicationJar = tasks.named("jar")
 val runtimeClasspathFiles = configurations.runtimeClasspath.get()
+val windowsHost = nativePlatform?.isWindows == true
+val windowsLauncherOverride = providers.gradleProperty("jgnash.windowsLauncher")
+    .map { rootProject.file(it) }
+val buildWindowsLauncher = if (windowsHost) {
+    tasks.register<Exec>("buildWindowsLauncher") {
+        group = "distribution"
+        description = "Builds the Windows Rust launcher with the locked Cargo graph"
+        workingDir = rootProject.file("rust-launcher")
+        commandLine("cargo", "build", "--locked", "--release")
+        inputs.files(
+            rootProject.fileTree("rust-launcher/src"),
+            rootProject.file("rust-launcher/Cargo.toml"),
+            rootProject.file("rust-launcher/Cargo.lock"),
+        )
+        outputs.file(rootProject.file("rust-launcher/target/release/jGnash.exe"))
+        doFirst {
+            val binary = rootProject.file("rust-launcher/target/release/jGnash.exe")
+            if (binary.exists()) {
+                binary.delete()
+            }
+        }
+    }
+} else {
+    null
+}
+val platformRuntimeFilesByPlatform = mutableMapOf<String, ConfigurableFileCollection>()
 val platformDistributionTasks = NativePlatform.supported.associate { platform ->
     val platformName = platform.id.split("-").joinToString("") { part ->
         part.replaceFirstChar { it.uppercase() }
@@ -305,6 +342,7 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
         runtimeClasspathFiles.filter { !platform.isForeignJavaFxJar(it.name) },
         applicationJar,
     )
+    platformRuntimeFilesByPlatform[platform.id] = platformRuntimeFiles
 
     val startScriptsDirectory = layout.buildDirectory
         .dir("platform-scripts/${platform.id}").get().asFile
@@ -354,7 +392,32 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
                 into("scripts")
             }
             if (platform.isWindows) {
-                from("../rust-launcher/target/release/jGnash.exe")
+                if (windowsHost) {
+                    dependsOn(buildWindowsLauncher!!)
+                    from(rootProject.file("rust-launcher/target/release/jGnash.exe")) {
+                        rename { "jGnash.exe" }
+                    }
+                } else if (windowsLauncherOverride.isPresent) {
+                    val sourceLauncher = windowsLauncherOverride.get()
+                    doFirst {
+                        if (!sourceLauncher.isFile) {
+                            throw GradleException(
+                                "The supplied -Pjgnash.windowsLauncher does not exist: $sourceLauncher",
+                            )
+                        }
+                    }
+                    from(sourceLauncher) {
+                        rename { "jGnash.exe" }
+                    }
+                } else {
+                    doFirst {
+                        throw GradleException(
+                            "The Windows distribution requires a freshly built Rust launcher. " +
+                                "Build it on Windows or pass " +
+                                "-Pjgnash.windowsLauncher=<path to a freshly built jGnash.exe>.",
+                        )
+                    }
+                }
             } else {
                 from(rootProject.file("jGnash"))
             }
@@ -389,7 +452,11 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
 val distPlatformZips = tasks.register("distPlatformZips") {
     group = "distribution"
     description = "Builds the supported per-platform distribution ZIPs"
-    dependsOn(platformDistributionTasks.values)
+    platformDistributionTasks.forEach { (platformId, task) ->
+        if (platformId != "windows-x64" || windowsHost || windowsLauncherOverride.isPresent) {
+            dependsOn(task)
+        }
+    }
 }
 
 // The single cross-platform distribution is replaced by platform ZIPs so no
@@ -501,17 +568,33 @@ if (nativePlatform == null) {
     val distributionReport = layout.buildDirectory.file(
         "reports/native-image/${nativePlatform.id}-distribution.json",
     ).get().asFile
+    val expectedJarsFile = layout.buildDirectory.file(
+        "platform-distributions/${nativePlatform.id}-expected-jars.txt",
+    ).get().asFile
+    val hostRuntimeFiles = platformRuntimeFilesByPlatform.getValue(nativePlatform.id)
+    val writeExpectedJars = tasks.register("writeExpectedDistributionJars") {
+        group = "verification"
+        description = "Writes the exact runtime JAR names expected in the ${nativePlatform.id} ZIP"
+        dependsOn(applicationJar)
+        outputs.file(expectedJarsFile)
+        doLast {
+            expectedJarsFile.parentFile.mkdirs()
+            val names = hostRuntimeFiles.files.map { it.name }.sorted()
+            expectedJarsFile.writeText(names.joinToString("\n") + "\n")
+        }
+    }
     val java21Home = extensions.getByType(JavaToolchainService::class.java).launcherFor {
         languageVersion.set(JavaLanguageVersion.of(21))
     }
     tasks.register<Exec>("verifyPlatformDistribution") {
         group = "verification"
         description = "Verifies the ${nativePlatform.id} distribution ZIP starts offline"
-        dependsOn(platformZip, rootProject.tasks.named("testNativeImageVerifier"))
+        dependsOn(platformZip, writeExpectedJars, rootProject.tasks.named("testNativeImageVerifier"))
         val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
         inputs.file(distributionVerifier)
+        inputs.file(expectedJarsFile)
         doFirst {
-            commandLine(
+            val command = mutableListOf(
                 pythonCommand,
                 distributionVerifier.absolutePath,
                 "--archive", platformZip.get().archiveFile.get().asFile.absolutePath,
@@ -520,8 +603,17 @@ if (nativePlatform == null) {
                 "--javafx-version", libs.versions.javafx.get(),
                 "--fx-classifier", nativePlatform.fxClassifier,
                 "--java-home", java21Home.get().metadata.installationPath.asFile.absolutePath,
+                "--expected-jars-file", expectedJarsFile.absolutePath,
+                "--monocle-jar", monocleJar().absolutePath,
                 "--report", distributionReport.absolutePath,
             )
+            if (nativePlatform.isWindows) {
+                command += listOf(
+                    "--launcher-source",
+                    rootProject.file("rust-launcher/target/release/jGnash.exe").absolutePath,
+                )
+            }
+            commandLine(command)
         }
     }
 }

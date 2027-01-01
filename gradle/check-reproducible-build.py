@@ -26,11 +26,17 @@ def build_and_hash(zip_dir: Path) -> dict[str, str]:
     jars = sorted(archive for archive in ROOT.glob("*/build/libs/*.jar")
                   if archive.relative_to(ROOT).parts[0] != "build-logic")
     names = {archive.name for archive in zips}
-    if len(zips) != 3 or tars or not jars:
-        raise SystemExit(f"Expected three platform distribution ZIPs and module JARs. "
-                         f"Found {len(zips)} ZIPs, {len(tars)} TARs and {len(jars)} JARs.")
+    expected_targets = ["linux-x64", "macos-aarch64"]
+    if sys.platform == "win32":
+        expected_targets.append("windows-x64")
+    if len(zips) != len(expected_targets) or tars or not jars:
+        raise SystemExit(
+            f"Expected {len(expected_targets)} platform distribution ZIPs "
+            f"({expected_targets}) and module JARs. "
+            f"Found {len(zips)} ZIPs, {len(tars)} TARs and {len(jars)} JARs."
+        )
     if not all(any(name.endswith(f"-{target}-bin.zip") for name in names)
-               for target in ("linux-x64", "windows-x64", "macos-aarch64")):
+               for target in expected_targets):
         raise SystemExit(f"Missing expected platform distribution ZIPs: {sorted(names)}")
 
     hashes: dict[str, str] = {

@@ -642,7 +642,8 @@ in the execution path. Mixing JVM and JDK versions can prevent jGnash from start
 <p>jGnash uses OpenJFX 21 for the user interface. Each distribution artifact
 bundles the matching platform&#8217;s JavaFX modules and native libraries, and
 native application images bundle the Java 21 runtime as well. No JavaFX
-components or executable JARs are downloaded at first launch.</p>
+components or executable JARs are downloaded at first launch; JavaFX extracts
+its bundled native libraries into the per-user JavaFX cache during startup.</p>
 </div>
 </div>
 <div class="sect2">
@@ -716,7 +717,9 @@ images bundle the Java 21 runtime.</p>
 <div class="paragraph">
 <p>Unzip the Windows archive and double-click <code>jGnash.exe</code> in the extracted
 <code>jGnash-&lt;version&gt;-windows-x64</code> directory. The archive contains only the Windows
-JavaFX libraries and launchers; no files are downloaded or unpacked at first launch.</p>
+JavaFX libraries and launchers. No JavaFX components or executable JARs are
+downloaded, and no restart is required; JavaFX extracts its bundled native
+libraries (for example, Glass) into the per-user JavaFX cache on first launch.</p>
 </div>
 </div>
 <div class="sect2">
@@ -735,7 +738,8 @@ and copy <code>jGnash.app</code> to <code>/Applications</code>.</p>
 <div class="paragraph">
 <p>Executable files are provided for Windows and UN*X users at the root of the installation directory. (These are <code>.exe</code>
 and <code>bash shell</code> files, respectively). Platform archives also contain <code>bin/jgnash</code> and
-<code>bin/jgnash.bat</code> start scripts. No restart is required after the first launch.</p>
+<code>bin/jgnash.bat</code> start scripts. No restart is required after the first launch;
+the bundled JavaFX native libraries are extracted into the JavaFX cache during startup.</p>
 </div>
 <div class="ulist">
 <ul>
@@ -834,12 +838,15 @@ Otherwise, the Gradle build may fail when building the windows executables.</em>
 </div>
 </div>
 <div class="paragraph">
-<p>This produces <code>jgnash-&lt;version&gt;-linux-x64-bin.zip</code>,
+<p>On Windows this produces <code>jgnash-&lt;version&gt;-linux-x64-bin.zip</code>,
 <code>jgnash-&lt;version&gt;-windows-x64-bin.zip</code>, and
-<code>jgnash-&lt;version&gt;-macos-aarch64-bin.zip</code> at the repository root. Each ZIP
-contains only its target platform&#8217;s JavaFX libraries. Use
+<code>jgnash-&lt;version&gt;-macos-aarch64-bin.zip</code> at the repository root using a freshly
+built Rust launcher. On Linux or macOS it produces the Linux and macOS ZIPs; to
+include the Windows ZIP on a non-Windows host, supply a freshly built launcher
+with <code>-Pjgnash.windowsLauncher=&lt;path to jGnash.exe&gt;</code>. Each ZIP contains only its
+target platform&#8217;s JavaFX libraries and starts offline. Use
 <code>./gradlew :jgnash-fx:verifyPlatformDistribution</code> to verify the host archive
-starts offline, and see
+starts offline, including the first-run application smoke, and see
 <a href="https://github.com/rainguy/jgnash/blob/master/docs/building.md">the build guide</a>
 for native application image tasks.</p>
 </div>
@@ -849,7 +856,7 @@ for native application image tasks.</p>
 </div>
 <div id="footer">
 <div id="footer-text">
-Last updated 2026-12-31 18:47:09 -0500
+Last updated 2026-12-31 19:52:10 -0500
 </div>
 </div>
 </body>

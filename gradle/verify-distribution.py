@@ -9,9 +9,19 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from archive_paths import ArchivePathError, ArchivePathTracker, safe_extraction_target
+from first_run_probe import (
+    FIRST_RUN_PROBE_CLASS,
+    FIRST_RUN_PROBE_JAR,
+    FIRST_RUN_PROBE_SOURCE,
+    parse_first_run_smoke,
+)
 
 JAVAFX_MODULES = ("base", "controls", "fxml", "graphics", "media", "swing", "web")
 FOREIGN_CLASSIFIERS = ("linux", "win", "mac", "mac-aarch64", "linux-aarch64", "win-x86")
@@ -128,6 +138,17 @@ def jvm_property(name: str, value: Path | str) -> str:
     return f"-D{name}={text}"
 
 
+def agent_tool_options(probe_jar: Path, monocle: Path) -> list[str]:
+    text = str(probe_jar)
+    if '"' in text:
+        fail(f"path contains an unsupported quote character: {text}")
+    if any(character.isspace() for character in text):
+        agent_option = f'-javaagent:"{text}"'
+    else:
+        agent_option = f"-javaagent:{text}"
+    return [agent_option, jvm_property("firstRunProbe.monocle", monocle)]
+
+
 def isolated_environment(home: Path, java_home: Path | None = None) -> dict[str, str]:
     home = home.resolve()
     home.mkdir(parents=True, exist_ok=True)
@@ -173,20 +194,25 @@ def same_path(actual: str, expected: Path) -> bool:
 
 
 def extract_archive(archive: Path, destination: Path) -> Path:
+    tracker = ArchivePathTracker()
+    entries: list[tuple[zipfile.ZipInfo, Path]] = []
     with zipfile.ZipFile(archive) as bundle:
-        entries = {}
         for info in bundle.infolist():
+            try:
+                parts = tracker.add(info.filename, directory=info.is_dir())
+            except ArchivePathError as error:
+                fail(str(error))
             if info.is_dir():
                 continue
-            path = PurePosixPath(info.filename)
-            if path.is_absolute() or ".." in path.parts or not path.parts:
-                fail(f"unsafe ZIP entry: {info.filename}")
-            if info.filename in entries:
-                fail(f"duplicate ZIP entry: {info.filename}")
-            entries[info.filename] = info
-        for name, info in entries.items():
-            target = destination.joinpath(*PurePosixPath(name).parts)
+            try:
+                target = safe_extraction_target(destination, parts)
+            except ArchivePathError as error:
+                fail(str(error))
+            entries.append((info, target))
+        for info, target in entries:
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink():
+                fail(f"refusing to write through a symlink: {target}")
             with bundle.open(info) as stream, target.open("wb") as output:
                 output.write(stream.read())
             mode = (info.external_attr >> 16) & 0o777
@@ -206,6 +232,37 @@ def plugin_activator(plugin_jar: Path) -> str:
             return line.split(":", 1)[1].strip()
     fail(f"plugin {plugin_jar.name} is missing Plugin-Activator")
     return ""
+
+
+def expected_lib_jars(args: argparse.Namespace) -> set[str]:
+    cached = getattr(args, "_expected_lib_jars", None)
+    if cached is not None:
+        return set(cached)
+    path_value = getattr(args, "expected_jars_file", None)
+    if path_value is None:
+        fail("distribution verification requires the expected runtime JAR list")
+    path = Path(path_value)
+    if not path.is_file():
+        fail(f"expected runtime JAR list does not exist: {path}")
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        name = raw.strip()
+        if not name:
+            continue
+        if "/" in name or "\\" in name or ":" in name or name in (".", ".."):
+            fail(f"expected runtime JAR list contains an invalid entry: {name!r}")
+        if not name.endswith(".jar"):
+            fail(f"expected runtime JAR is not a .jar file: {name!r}")
+        folded = name.casefold()
+        if folded in seen:
+            fail(f"expected runtime JAR list contains a duplicate entry: {name!r}")
+        seen.add(folded)
+        names.append(name)
+    if not names:
+        fail("expected runtime JAR list is empty")
+    args._expected_lib_jars = sorted(names)
+    return set(names)
 
 
 def verify_start_script(
@@ -233,27 +290,51 @@ def verify_start_script(
 
 
 def verify_layout(root: Path, args: argparse.Namespace) -> dict:
-    lib = root / "lib"
-    if not lib.is_dir():
-        fail(f"missing lib directory in {root}")
-    jars = {path.name for path in lib.glob("*.jar")}
+    expected_lib = expected_lib_jars(args)
+    expected_fx = {
+        f"javafx-{module}-{args.javafx_version}-{args.fx_classifier}.jar"
+        for module in JAVAFX_MODULES
+    }
+    for name in expected_lib:
+        if name.startswith("javafx-") and name not in expected_fx:
+            fail(f"unexpected JavaFX runtime jar in expected inventory: {name}")
+    missing_fx = sorted(expected_fx - expected_lib)
+    if missing_fx:
+        fail(f"expected runtime inventory is missing host JavaFX jars: {missing_fx}")
+    app_jar_name = f"jgnash-fx-{args.version}.jar"
+    if app_jar_name not in expected_lib:
+        fail(f"expected runtime inventory is missing application jar {app_jar_name}")
+    plugin_rel = f"plugins/mt940-{args.version}.jar"
+    expected_jar_paths = {f"lib/{name}" for name in expected_lib} | {plugin_rel}
 
-    for module in JAVAFX_MODULES:
-        expected = f"javafx-{module}-{args.javafx_version}-{args.fx_classifier}.jar"
-        if expected not in jars:
-            fail(f"missing host JavaFX jar {expected}")
-    for name in jars:
-        if not name.startswith("javafx-"):
-            continue
-        if not name.endswith(f"-{args.fx_classifier}.jar"):
-            fail(f"foreign JavaFX classifier in distribution: {name}")
+    files: dict[str, Path] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            fail(f"distribution contains a symbolic link: {path.relative_to(root).as_posix()}")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = path
+    if not (root / "lib").is_dir():
+        fail(f"missing lib directory in {root}")
+    for relative in files:
+        folded = relative.casefold()
+        if folded.endswith(".jar") and relative not in expected_jar_paths:
+            fail(f"unexpected JAR path in distribution: {relative}")
+        if relative.startswith("lib/") and relative not in expected_jar_paths:
+            fail(f"unexpected entry in lib directory: {relative}")
+        if relative.startswith("plugins/") and relative != plugin_rel:
+            fail(f"unexpected entry in plugins directory: {relative}")
+    missing_files = sorted(expected_jar_paths - set(files))
+    if missing_files:
+        fail(f"missing distribution JAR paths: {missing_files}")
+    for name in sorted(expected_lib):
+        if name.startswith("javafx-") and name not in expected_fx:
+            fail(f"unexpected JavaFX jar in distribution: {name}")
         for classifier in FOREIGN_CLASSIFIERS:
             if classifier != args.fx_classifier and name.endswith(f"-{classifier}.jar"):
                 fail(f"foreign JavaFX classifier {classifier} in distribution: {name}")
 
-    app_jar = lib / f"jgnash-fx-{args.version}.jar"
-    if not app_jar.is_file():
-        fail(f"missing application jar {app_jar.name}")
+    jars = expected_lib
+    app_jar = root / "lib" / app_jar_name
     with zipfile.ZipFile(app_jar) as archive:
         for entry in archive.namelist():
             if entry.startswith("jgnash/bootloader/") or entry.endswith("bootloader.properties"):
@@ -276,7 +357,7 @@ def verify_layout(root: Path, args: argparse.Namespace) -> dict:
                 script, text, jars, r"^set CLASSPATH=(.+)$", ";", allow_wildcard=True
             )
 
-    plugin_jar = root / "plugins" / f"mt940-{args.version}.jar"
+    plugin_jar = root / plugin_rel
     if not plugin_jar.is_file():
         fail(f"missing shipped plugin {plugin_jar.name}")
     activator = plugin_activator(plugin_jar)
@@ -300,6 +381,23 @@ def verify_layout(root: Path, args: argparse.Namespace) -> dict:
         "javafxJars": sorted(name for name in jars if name.startswith("javafx-")),
         "pluginActivator": activator,
     }
+
+
+def verify_windows_launcher_identity(root: Path, args: argparse.Namespace) -> str | None:
+    if not args.target.startswith("windows"):
+        return None
+    source_value = getattr(args, "launcher_source", None)
+    if source_value is None:
+        fail("Windows distribution verification requires --launcher-source")
+    source = Path(source_value)
+    if not source.is_file():
+        fail(f"fresh Windows launcher source does not exist: {source}")
+    packaged = root / "jGnash.exe"
+    if not packaged.is_file():
+        fail("Windows distribution is missing jGnash.exe")
+    if sha256(source) != sha256(packaged):
+        fail("packaged Windows launcher does not match the freshly built Rust launcher")
+    return sha256(packaged)
 
 
 def verify_offline_probe(root: Path, args: argparse.Namespace, expected_plugin: str) -> str:
@@ -359,6 +457,85 @@ def verify_offline_probe(root: Path, args: argparse.Namespace, expected_plugin: 
     return "offline probe loaded jGnash, JavaFX, Glass, and the bundled plugin with network access denied"
 
 
+def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str) -> str:
+    java_home = Path(args.java_home)
+    javac = java_home / "bin" / ("javac.exe" if args.target.startswith("windows") else "javac")
+    if not javac.is_file():
+        fail(f"Java 21 compiler is unavailable under {java_home}")
+    monocle_value = getattr(args, "monocle_jar", None)
+    if monocle_value is None:
+        fail("first-run smoke requires --monocle-jar")
+    monocle = Path(monocle_value)
+    if not monocle.is_file():
+        fail(f"Monocle headless JavaFX jar does not exist: {monocle}")
+
+    with tempfile.TemporaryDirectory(prefix="jgnash-distribution-first-run-") as directory:
+        workspace = Path(directory)
+        probe_home = workspace / "home"
+        environment = isolated_environment(probe_home, java_home)
+        source = workspace / f"{FIRST_RUN_PROBE_CLASS}.java"
+        source.write_text(FIRST_RUN_PROBE_SOURCE, encoding="utf-8")
+        classes = workspace / "classes"
+        classes.mkdir()
+        compile_result = run([str(javac), "-d", str(classes), str(source)])
+        if compile_result.returncode != 0:
+            fail(
+                f"first-run probe failed to compile:\n"
+                f"{compile_result.stdout}\n{compile_result.stderr}"
+            )
+        probe_jar = workspace / FIRST_RUN_PROBE_JAR
+        with zipfile.ZipFile(probe_jar, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "META-INF/MANIFEST.MF",
+                f"Manifest-Version: 1.0\nPremain-Class: {FIRST_RUN_PROBE_CLASS}\n\n",
+            )
+            for class_file in sorted(classes.rglob("*.class")):
+                archive.write(class_file, class_file.relative_to(classes).as_posix())
+        environment["JAVA_TOOL_OPTIONS"] = " ".join(
+            [environment["JAVA_TOOL_OPTIONS"], *agent_tool_options(probe_jar, monocle)]
+        )
+        if args.target.startswith("windows"):
+            if os.name != "nt":
+                fail("Windows first-run smoke requires a Windows host")
+            launcher = [str(root / "jGnash.exe")]
+        else:
+            launcher = [str(root / "jGnash")]
+        result = run(launcher, env=environment)
+        if result.returncode != 0:
+            fail(
+                f"offline first-run smoke failed with exit code {result.returncode}:\n"
+                f"{result.stdout}\n{result.stderr}"
+            )
+        try:
+            detail = parse_first_run_smoke(result.stdout)
+        except ValueError as error:
+            fail(f"{error}:\n{result.stdout}\n{result.stderr}")
+        if not detail.startswith("PASS"):
+            fail(f"offline first-run smoke did not report PASS: {detail}")
+        fields = dict(
+            item.split("=", 1) for item in detail.split() if "=" in item
+        )
+        for required in ("stageShowing", "scene", "menuBar", "tabViewPane", "statusBar"):
+            if fields.get(required) != "true":
+                fail(f"offline first-run smoke did not confirm {required}: {detail}")
+        plugins = [entry for entry in fields.get("plugins", "").split(",") if entry]
+        if plugins != [expected_plugin]:
+            fail(
+                f"offline first-run smoke loaded plugins {plugins}, "
+                f"expected {[expected_plugin]}"
+            )
+        cache_files = [
+            path.name for path in (probe_home / "javafx-cache").rglob("*") if path.is_file()
+        ]
+        if not cache_files:
+            fail("offline first-run smoke did not populate the isolated JavaFX cache")
+        network = fields.get("networkDenied", "unknown")
+    return (
+        f"offline first-run smoke showed the application window with plugin "
+        f"{expected_plugin} (networkDenied={network})"
+    )
+
+
 def verify_launchers(root: Path, args: argparse.Namespace) -> str:
     java_home = Path(args.java_home)
     with tempfile.TemporaryDirectory(prefix="jgnash-distribution-launcher-") as directory:
@@ -366,30 +543,46 @@ def verify_launchers(root: Path, args: argparse.Namespace) -> str:
         if args.target.startswith("windows"):
             if os.name != "nt":
                 return "Windows launcher execution skipped on non-Windows host"
-            launcher = [["cmd.exe", "/c", str(root / "bin" / "jgnash.bat"), "--version"],
-                        ["cmd.exe", "/c", str(root / "bin" / "jgnash.bat"), "--help"]]
+            checks = [
+                ("jGnash.exe --version", [str(root / "jGnash.exe"), "--version"], "version"),
+                ("jGnash.exe --help", [str(root / "jGnash.exe"), "--help"], "help"),
+                ("bin/jgnash.bat --version",
+                 ["cmd.exe", "/c", str(root / "bin" / "jgnash.bat"), "--version"], "version"),
+                ("bin/jgnash.bat --help",
+                 ["cmd.exe", "/c", str(root / "bin" / "jgnash.bat"), "--help"], "help"),
+            ]
         else:
-            launcher = [[str(root / "jGnash"), "--version"], [str(root / "jGnash"), "--help"]]
-        version_result = run(launcher[0], env=environment)
-        if version_result.returncode != 0:
-            fail(
-                f"distribution launcher --version failed with exit code {version_result.returncode}:\n"
-                f"{version_result.stdout}\n{version_result.stderr}"
-            )
+            checks = [
+                ("jGnash --version", [str(root / "jGnash"), "--version"], "version"),
+                ("jGnash --help", [str(root / "jGnash"), "--help"], "help"),
+            ]
         expected_version = f"jGnash {args.version}"
-        if expected_version not in version_result.stdout:
-            fail(
-                f"distribution launcher --version did not report '{expected_version}': "
-                f"{version_result.stdout}"
-            )
-        help_result = run(launcher[1], env=environment)
-        if help_result.returncode != 0 or not help_result.stdout.strip():
-            fail(
-                f"distribution launcher --help failed with exit code {help_result.returncode}:\n"
-                f"{help_result.stdout}\n{help_result.stderr}"
-            )
-        if "--bypassBootloader" in help_result.stdout:
-            fail("distribution launcher --help still advertises the removed --bypassBootloader option")
+        for label, command, kind in checks:
+            result = run(command, env=environment)
+            if result.returncode != 0:
+                fail(
+                    f"distribution launcher {label} failed with exit code {result.returncode}:\n"
+                    f"{result.stdout}\n{result.stderr}"
+                )
+            if kind == "version":
+                if expected_version not in result.stdout:
+                    fail(
+                        f"distribution launcher {label} did not report '{expected_version}': "
+                        f"{result.stdout}"
+                    )
+            else:
+                if not result.stdout.strip():
+                    fail(
+                        f"distribution launcher {label} produced no help output:\n"
+                        f"{result.stdout}\n{result.stderr}"
+                    )
+                if "--bypassBootloader" in result.stdout:
+                    fail(
+                        f"distribution launcher {label} still advertises the removed "
+                        "--bypassBootloader option"
+                    )
+    if args.target.startswith("windows"):
+        return f"jGnash.exe and bin/jgnash.bat reported '{expected_version}' and accepted --help"
     return f"distribution launcher reported '{expected_version}' and accepted --help"
 
 
@@ -402,6 +595,9 @@ def main() -> None:
     parser.add_argument("--fx-classifier", required=True)
     parser.add_argument("--java-home", required=True)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--expected-jars-file", required=True, type=Path)
+    parser.add_argument("--monocle-jar", required=True, type=Path)
+    parser.add_argument("--launcher-source", type=Path)
     args = parser.parse_args()
 
     archive = args.archive.resolve()
@@ -417,7 +613,9 @@ def main() -> None:
             fail(f"distribution ZIP has unexpected top-level entries: {extra}")
 
         layout = verify_layout(root, args)
+        launcher_identity = verify_windows_launcher_identity(root, args)
         offline_probe = verify_offline_probe(root, args, layout["pluginActivator"])
+        first_run = verify_first_run(root, args, layout["pluginActivator"])
         launcher = verify_launchers(root, args)
 
     report = {
@@ -426,14 +624,19 @@ def main() -> None:
         "javafxVersion": args.javafx_version,
         "archive": str(archive),
         "archiveSha256": sha256(archive),
+        "launcherSha256": launcher_identity,
         "layout": layout,
-        "checks": {"offlineProbe": offline_probe, "launcherSmoke": launcher},
+        "checks": {
+            "offlineProbe": offline_probe,
+            "firstRunSmoke": first_run,
+            "launcherSmoke": launcher,
+        },
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(
         f"Verified {args.target} distribution ZIP: {layout['libJars']} lib jars, "
-        f"{offline_probe}; {launcher}."
+        f"{offline_probe}; {first_run}; {launcher}."
     )
 
 

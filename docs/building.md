@@ -162,13 +162,22 @@ current development builds.
 Run `python3 gradle/check-reproducible-build.py` on Linux or macOS, or
 `python gradle/check-reproducible-build.py` on Windows, with Java 21 available.
 The check runs two clean builds with Gradle's build cache disabled and compares
-SHA-256 hashes of the module JARs and the three unsigned per-platform
-distribution ZIPs. It writes the verification ZIPs to temporary directories.
-The regular `assembleDist` and `distPlatformZips` tasks write
-`jgnash-<version>-<target>-bin.zip` for Linux x64, Windows x64, and macOS Apple
-Silicon to the repository root, or to `-Pjgnash.distDir=<directory>`. The
-legacy cross-platform `distZip` and `distTar` tasks are disabled because a
-single archive must not mix JavaFX native classifiers.
+SHA-256 hashes of the module JARs and the per-platform distribution ZIPs built
+on that host: Linux x64 and macOS Apple Silicon ZIPs on Unix hosts, plus the
+Windows x64 ZIP on Windows. It writes the verification ZIPs to temporary
+directories. The regular `assembleDist` and `distPlatformZips` tasks write
+`jgnash-<version>-<target>-bin.zip` to the repository root, or to
+`-Pjgnash.distDir=<directory>`. The legacy cross-platform `distZip` and
+`distTar` tasks are disabled because a single archive must not mix JavaFX native
+classifiers.
+
+No prebuilt Windows launcher binary is tracked in the repository. On Windows,
+the build compiles `rust-launcher` with the locked Cargo graph
+(`cargo build --locked --release`) and packages that fresh `jGnash.exe` into the
+Windows ZIP. Building the Windows ZIP on a non-Windows host requires an
+explicit fresh launcher path with
+`-Pjgnash.windowsLauncher=<path to freshly built jGnash.exe>`; the staging task
+fails with guidance when the launcher is missing.
 
 CI runs the comparison independently on each target. Compare builds of the same
 revision with the same target and toolchain. Signing and notarization happen
@@ -206,20 +215,24 @@ and the application never downloads executable JARs at startup.
 `verifyNativeImage` requires Python 3.9+ (`python3` on Linux/macOS, `python`
 on Windows), runs the verifier unit tests, then checks the image layout
 and JVM release metadata for the selected platform, rejects foreign JavaFX
-classifiers, confirms the host JavaFX native library is present, and parses the
-generated launcher configuration. Every application JAR must appear in the
-launcher's effective classpath using the host's native path separators, with
-the expected main class and version property and no default launcher arguments
-or bootloader classes/resources in application JARs. The shipped plugin must
-declare the loader-compatible `Plugin-Version` and a non-empty
-`Plugin-Activator` class. A copied image is then exercised through its packaged
-launcher and bundled Java 21 runtime to confirm the effective classpath loads
-jGnash, JavaFX, AWT, Glass, and the plugin with network access denied from an
-isolated temporary home and JavaFX cache, before the original launcher is
-checked with `--version` and `--help`. The task also tracks the selected Java
-21 `jpackage`/`jlink` tools, runtime metadata, and JDK `jmods` contents so
-switching toolchains or changing runtime module inputs rebuilds the image. It
-writes a verification report with image sizes and JAR SHA-256 hashes to
+classifiers and unexpected JavaFX JAR names or versions, confirms the host
+JavaFX native library is present, and parses the generated launcher
+configuration. Every application JAR must appear in the launcher's effective
+classpath using the host's native path separators, with the expected main class
+and version property and no default launcher arguments or bootloader
+classes/resources in application JARs. The shipped plugin must declare the
+loader-compatible `Plugin-Version` and a non-empty `Plugin-Activator` class. A
+copied image is then exercised through its packaged launcher and bundled Java
+21 runtime to confirm the effective classpath loads jGnash, JavaFX, AWT, Glass,
+and the plugin with network access denied from an isolated temporary home and
+JavaFX cache. A second copied-image run uses the same packaged launcher to
+start `jgnash.app.jGnash` on the headless Monocle JavaFX platform with network
+access denied and confirms the first-run window, menu bar, tab view, status
+bar, and bundled plugin become active before exiting cleanly; the original
+launcher is then checked with `--version` and `--help`. The task also tracks the
+selected Java 21 `jpackage`/`jlink` tools, runtime metadata, and JDK `jmods`
+contents so switching toolchains or changing runtime module inputs rebuilds the
+image. It writes a verification report with image sizes and JAR SHA-256 hashes to
 `jgnash-fx/build/reports/native-image/<target>.json`.
 
 The first images use the complete `jpackage` default runtime rather than a
@@ -251,7 +264,9 @@ lists each bundled JAR explicitly; the Windows script uses the
 `%APP_HOME%\lib\*` wildcard because `cmd.exe` rejects the expanded explicit
 classpath when the extraction path is long, and the archive verifier checks
 that `lib` contains exactly the expected JAR set. No archive contains JavaFX
-classifiers for another platform.
+classifiers for another platform. `distPlatformZips` builds the Linux and macOS
+ZIPs on Unix hosts and all three ZIPs on Windows; on any host the Windows ZIP
+packages a freshly built `jGnash.exe` as described above.
 
 ```shell
 ./gradlew :jgnash-fx:distPlatformZips --warning-mode fail
@@ -259,13 +274,24 @@ classifiers for another platform.
 ```
 
 `verifyPlatformDistribution` builds the host platform's ZIP, runs the verifier
-unit tests, and validates the archive layout, JavaFX classifier set, absence of
-bootloader content, bundled documents, scripts, plugin, launcher, and
-executable permissions. It extracts the ZIP into a temporary directory and
-runs an isolated Java 21 probe with network access denied to confirm jGnash,
-JavaFX, Glass, and the bundled plugin load offline, then checks the extracted
-launcher with `--version` and `--help` while rejecting the removed
-`--bypassBootloader` option. The report is written to
+unit tests, and validates the archive with host-aware path checks before
+extracting anything: backslash separators, drive prefixes, absolute paths, dot
+segments, and case-insensitive duplicates are rejected. The layout validator
+compares the ZIP against the exact runtime JAR list produced by the Gradle
+build, enforcing exact `lib/` and `plugins/` relative paths, the exact seven
+versioned JavaFX JARs for the target platform, no misplaced, extra, or
+case-variant JARs, no runtime bootloader content, bundled documents, scripts,
+plugin, launcher, and executable permissions. It extracts the ZIP into a
+temporary directory and runs an isolated Java 21 probe with network access
+denied to confirm jGnash, JavaFX, Glass, and the bundled plugin load offline.
+A second isolated run starts the packaged application entry point
+(`jgnash.app.jGnash`) on the headless Monocle JavaFX platform with network
+access denied and confirms the first-run window, menu bar, tab view, status
+bar, and bundled plugin appear before a clean exit. On Windows the packaged
+`jGnash.exe` hash is matched to the freshly built Rust launcher, and both
+`jGnash.exe` and `bin/jgnash.bat` are exercised with `--version` and `--help`;
+Unix launchers run the extracted `jGnash` script. All launchers reject the
+removed `--bypassBootloader` option. The report is written to
 `jgnash-fx/build/reports/native-image/<target>-distribution.json` alongside the
 native-image report uploaded by CI.
 

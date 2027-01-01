@@ -1,5 +1,7 @@
 """Write CycloneDX inventories and checksums for the platform distribution ZIPs."""
 
+from __future__ import annotations
+
 import hashlib
 import io
 import json
@@ -9,7 +11,15 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 from zipfile import ZipFile
 
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "gradle"))
+from archive_paths import ArchivePathError, ArchivePathTracker
+
 JAVAFX_MODULES = frozenset({"base", "controls", "fxml", "graphics", "media", "swing", "web"})
+JAVAFX_CLASSIFIERS = frozenset({"linux", "win", "mac-aarch64"})
+JAVAFX_JAR_PATTERN = re.compile(
+    r"^javafx-(?P<module>[a-z]+)-(?P<version>[^-]+)-(?P<classifier>[A-Za-z0-9-]+)\.jar$"
+)
 TARGETS = (
     {"id": "linux-x64", "classifier": "linux", "windows": False},
     {"id": "windows-x64", "classifier": "win", "windows": True},
@@ -17,7 +27,7 @@ TARGETS = (
 )
 REQUIRED_ROOT_DOCUMENTS = ("Manual.pdf", "changelog.adoc", "README.adoc", "README.html")
 REQUIRED_SCRIPTS = ("bin/jgnash", "bin/jgnash.bat")
-NATIVE_SUFFIXES = {".exe", ".dll", ".so", ".dylib"}
+NATIVE_SUFFIXES = (".exe", ".dll", ".so", ".dylib")
 
 
 def read_json(path: Path) -> dict:
@@ -25,12 +35,29 @@ def read_json(path: Path) -> dict:
 
 
 def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def digest_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def write_text_ascii(path: Path, text: str, encoding: str = "ascii") -> None:
+    with path.open("w", encoding=encoding, newline="\n") as stream:
+        stream.write(text)
+
+
+def repository_javafx_version() -> str:
+    versions = REPO_ROOT / "gradle" / "libs.versions.toml"
+    text = versions.read_text(encoding="utf-8")
+    match = re.search(r'(?m)^javafx\s*=\s*"([^"]+)"\s*$', text)
+    if match is None:
+        raise ValueError(f"Unable to read the pinned JavaFX version from {versions}")
+    return match.group(1)
 
 
 def purl(ecosystem: str, name: str, version: str, group: str = "") -> str:
@@ -84,18 +111,33 @@ def index_jars(gradle: dict) -> dict[str, dict]:
     return jars
 
 
-def target_jars(jars: dict[str, dict], classifier: str) -> tuple[set[str], set[str]]:
+def target_jars(
+    jars: dict[str, dict], classifier: str, javafx_version: str | None = None
+) -> tuple[set[str], set[str]]:
+    if javafx_version is None:
+        javafx_version = repository_javafx_version()
     non_javafx = {name for name in jars if not name.startswith("javafx-")}
     javafx: dict[str, str] = {}
     for name, item in jars.items():
         if not name.startswith("javafx-"):
             continue
-        suffix = f"-{item['version']}-{classifier}.jar"
-        if not name.endswith(suffix):
-            continue
-        module = name[len("javafx-"):-len(suffix)]
+        match = JAVAFX_JAR_PATTERN.fullmatch(name)
+        if match is None:
+            raise ValueError(f"Unexpected JavaFX artifact name in inventory: {name}")
+        module = match.group("module")
         if module not in JAVAFX_MODULES:
             raise ValueError(f"Unexpected JavaFX module in inventory: {name}")
+        if match.group("classifier") not in JAVAFX_CLASSIFIERS:
+            raise ValueError(f"Unexpected JavaFX classifier in inventory: {name}")
+        if match.group("version") != javafx_version or item["version"] != javafx_version:
+            raise ValueError(
+                f"JavaFX artifact version mismatch for {name}: expected {javafx_version}, "
+                f"found {item['version']}"
+            )
+        if item["name"] != f"javafx-{module}" or item["group"] != "org.openjfx":
+            raise ValueError(f"Unexpected JavaFX artifact identity in inventory: {name}")
+        if match.group("classifier") != classifier:
+            continue
         if module in javafx:
             raise ValueError(f"Duplicate JavaFX module for {classifier}: {module}")
         javafx[module] = name
@@ -151,39 +193,60 @@ def inventory_zip(
     jars: dict[str, dict],
     cargo: dict,
     launcher: Path,
+    javafx_version: str | None = None,
 ) -> dict:
     root_ref = archive.name
     root_directory = f"jGnash-{version}-{target['id']}"
-    non_javafx, target_javafx = target_jars(jars, target["classifier"])
-    expected_jars = non_javafx | target_javafx
+    non_javafx, target_javafx = target_jars(jars, target["classifier"], javafx_version)
+    plugin_name = f"mt940-{version}.jar"
+    app_jar_name = f"jgnash-fx-{version}.jar"
+    if plugin_name not in non_javafx:
+        raise ValueError(f"Gradle inventory is missing the shipped plugin {plugin_name}")
+    if app_jar_name not in non_javafx:
+        raise ValueError(f"Gradle inventory is missing the application JAR {app_jar_name}")
+    plugin_item = jars[plugin_name]
+    if plugin_item["name"] != "mt940":
+        raise ValueError(f"Unexpected plugin artifact identity: {plugin_item['name']}")
+    expected_lib_jars = (non_javafx - {plugin_name}) | target_javafx
+    expected_jar_paths = {f"lib/{name}": jars[name] for name in expected_lib_jars}
+    plugin_path = f"plugins/{plugin_name}"
+    expected_jar_paths[plugin_path] = plugin_item
+    expected_jar_digests = {
+        relative: sha256(Path(item["file"])) for relative, item in expected_jar_paths.items()
+    }
 
     launcher_component, cargo_components, cargo_dependencies = cargo_runtime(cargo)
     components: list[dict] = list(cargo_components) if target["windows"] else []
     dependencies: list[dict] = list(cargo_dependencies) if target["windows"] else []
 
-    paths: set[PurePosixPath] = set()
+    tracker = ArchivePathTracker()
     relative_paths: set[str] = set()
     bundled_refs: list[str] = []
-    seen_jars: set[str] = set()
+    seen_jar_paths: set[str] = set()
     entry_modes: dict[str, int] = {}
     script_texts: dict[str, str] = {}
     with ZipFile(archive) as bundle:
-        for entry in bundle.infolist():
-            if entry.is_dir():
+        infos = bundle.infolist()
+        for info in infos:
+            try:
+                parts = tracker.add(info.filename, directory=info.is_dir())
+            except ArchivePathError as error:
+                raise ValueError(str(error)) from error
+            if parts[0] != root_directory:
+                raise ValueError(f"Unexpected ZIP top-level entry: {info.filename}")
+            if info.is_dir():
                 continue
-            path = PurePosixPath(entry.filename)
-            if path.parts[0] != root_directory or path in paths or ".." in path.parts:
-                raise ValueError(f"Unexpected or duplicate ZIP entry: {entry.filename}")
-            relative = PurePosixPath(*path.parts[1:])
+            if len(parts) < 2:
+                raise ValueError(f"Unexpected ZIP entry: {info.filename}")
+            relative = PurePosixPath(*parts[1:])
             relative_text = relative.as_posix()
             if "bootloader" in relative_text.lower():
-                raise ValueError(f"Unexpected bootloader content in ZIP: {path}")
+                raise ValueError(f"Unexpected bootloader content in ZIP: {info.filename}")
             if relative_text in relative_paths:
                 raise ValueError(f"Duplicate relative ZIP entry: {relative_text}")
-            paths.add(path)
             relative_paths.add(relative_text)
-            entry_modes[relative_text] = (entry.external_attr >> 16) & 0o777
-            with bundle.open(entry) as stream:
+            entry_modes[relative_text] = (info.external_attr >> 16) & 0o777
+            with bundle.open(info) as stream:
                 data = stream.read()
             if relative_text in REQUIRED_SCRIPTS:
                 script_texts[relative_text] = data.decode("utf-8")
@@ -191,39 +254,54 @@ def inventory_zip(
             component = {
                 "type": "file",
                 "name": relative_text,
-                "bom-ref": entry.filename,
+                "bom-ref": info.filename,
             }
-            if relative.suffix == ".jar":
-                item = jars.get(relative.name)
-                if item is None or sha256(Path(item["file"])) != digest:
-                    raise ValueError(f"ZIP JAR does not match a resolved Gradle artifact: {relative}")
+            relative_lower = relative_text.lower()
+            if relative_lower.endswith(".jar"):
+                item = expected_jar_paths.get(relative_text)
+                if item is None:
+                    raise ValueError(
+                        f"{target['id']} ZIP contains a JAR at an unexpected path: {relative_text}"
+                    )
+                if relative_text in seen_jar_paths:
+                    raise ValueError(f"Duplicate JAR path in ZIP: {relative_text}")
+                if expected_jar_digests[relative_text] != digest:
+                    raise ValueError(
+                        f"ZIP JAR does not match a resolved Gradle artifact: {relative_text}"
+                    )
                 component.update(
                     type="library", group=item["group"], name=item["name"], version=item["version"],
                     purl=purl("maven", item["name"], item["version"], item["group"]),
                 )
-                if relative.name in seen_jars:
-                    raise ValueError(f"Duplicate JAR basename in ZIP: {relative.name}")
-                seen_jars.add(relative.name)
-                if relative.name == f"jgnash-fx-{version}.jar":
-                    verify_app_jar_has_no_downloader(data, relative.name)
-            elif relative.name == "jGnash.exe":
+                seen_jar_paths.add(relative_text)
+                if relative_text == f"lib/{app_jar_name}":
+                    verify_app_jar_has_no_downloader(data, relative_text)
+            elif relative_text.startswith("lib/") or relative_text.startswith("plugins/"):
+                raise ValueError(
+                    f"{target['id']} ZIP contains a non-JAR entry in a runtime directory: "
+                    f"{relative_text}"
+                )
+            elif relative_text == "jGnash.exe":
                 if not target["windows"]:
-                    raise ValueError(f"Windows launcher found in {target['id']} ZIP: {relative}")
+                    raise ValueError(f"Windows launcher found in {target['id']} ZIP: {relative_text}")
                 if sha256(launcher) != digest:
                     raise ValueError("ZIP launcher does not match the Cargo build output")
                 component.update(launcher_component, type="application", name="jGnash.exe")
-            elif relative.suffix.lower() in NATIVE_SUFFIXES:
-                raise ValueError(f"Unrecognized native component in ZIP: {relative}")
+            elif relative_text == "jGnash":
+                if target["windows"]:
+                    raise ValueError("Windows ZIP must not contain the Unix launcher script")
+            elif relative_lower.endswith(NATIVE_SUFFIXES):
+                raise ValueError(f"Unrecognized native component in ZIP: {relative_text}")
             component["hashes"] = [{"alg": "SHA-256", "content": digest}]
             components.append(component)
             bundled_refs.append(component["bom-ref"])
 
-    if seen_jars != expected_jars:
-        missing = sorted(expected_jars - seen_jars)
-        extra = sorted(seen_jars - expected_jars)
-        raise ValueError(f"{target['id']} ZIP JAR set mismatch; missing={missing} extra={extra}")
-    if len(seen_jars) != len(non_javafx) + len(target_javafx):
-        raise ValueError(f"{target['id']} ZIP contains duplicate JAR entries")
+    missing_jars = sorted(set(expected_jar_paths) - seen_jar_paths)
+    extra_jars = sorted(seen_jar_paths - set(expected_jar_paths))
+    if missing_jars or extra_jars:
+        raise ValueError(
+            f"{target['id']} ZIP JAR path set mismatch; missing={missing_jars} extra={extra_jars}"
+        )
 
     for document in REQUIRED_ROOT_DOCUMENTS:
         if document not in relative_paths:
@@ -231,36 +309,25 @@ def inventory_zip(
     for script in REQUIRED_SCRIPTS:
         if script not in relative_paths:
             raise ValueError(f"{target['id']} ZIP is missing required start script {script}")
-    if f"plugins/mt940-{version}.jar" not in relative_paths:
+    if plugin_path not in relative_paths:
         raise ValueError(f"{target['id']} ZIP is missing the shipped mt940 plugin")
     if target["windows"]:
         if "jGnash.exe" not in relative_paths:
             raise ValueError("Windows ZIP is missing jGnash.exe")
-        if "jGnash" in relative_paths:
-            raise ValueError("Windows ZIP must not contain the Unix launcher script")
     else:
         if "jGnash" not in relative_paths:
             raise ValueError(f"{target['id']} ZIP is missing the Unix launcher script")
-        if "jGnash.exe" in relative_paths:
-            raise ValueError(f"{target['id']} ZIP must not contain the Windows launcher")
         if not entry_modes["jGnash"] & 0o111 or not entry_modes["bin/jgnash"] & 0o111:
             raise ValueError(f"{target['id']} ZIP launcher scripts are not executable")
 
-    lib_jar_names = {
-        PurePosixPath(relative).name
-        for relative in relative_paths
-        if relative.startswith("lib/") and relative.endswith(".jar")
-    }
     verify_start_script_text(
-        "bin/jgnash", script_texts["bin/jgnash"], lib_jar_names, r"^CLASSPATH=(.+)$", ":"
+        "bin/jgnash", script_texts["bin/jgnash"], expected_lib_jars, r"^CLASSPATH=(.+)$", ":"
     )
     verify_start_script_text(
-        "bin/jgnash.bat", script_texts["bin/jgnash.bat"], lib_jar_names,
+        "bin/jgnash.bat", script_texts["bin/jgnash.bat"], expected_lib_jars,
         r"^set CLASSPATH=(.+)$", ";", allow_wildcard=True
     )
 
-    if not seen_jars:
-        raise ValueError("Expected JVM libraries in the ZIP")
     return {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"component": {
@@ -279,6 +346,7 @@ def main() -> None:
     output, gradle_inventory, cargo_metadata, launcher = map(Path, sys.argv[1:])
     gradle = read_json(gradle_inventory)
     version = gradle["version"]
+    javafx_version = repository_javafx_version()
     jars = index_jars(gradle)
     cargo = read_json(cargo_metadata)
     expected_archives = {
@@ -291,13 +359,13 @@ def main() -> None:
         )
     for archive_name, target in expected_archives.items():
         archive = output / archive_name
-        bom = inventory_zip(archive, target, version, jars, cargo, launcher)
-        digest = bom["metadata"]["component"]["hashes"][0]["content"]
-        archive.with_suffix(".zip.sha256").write_text(
-            f"{digest}  {archive.name}\n", encoding="ascii", newline="\n"
+        bom = inventory_zip(
+            archive, target, version, jars, cargo, launcher, javafx_version=javafx_version
         )
-        archive.with_suffix(".cdx.json").write_text(
-            json.dumps(bom, indent=2) + "\n", encoding="utf-8"
+        digest = bom["metadata"]["component"]["hashes"][0]["content"]
+        write_text_ascii(archive.with_suffix(".zip.sha256"), f"{digest}  {archive.name}\n")
+        write_text_ascii(
+            archive.with_suffix(".cdx.json"), json.dumps(bom, indent=2) + "\n", "utf-8"
         )
         print(f"Verified {len(bom['components'])} SBOM components against {archive.name}")
 

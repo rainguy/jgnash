@@ -125,7 +125,7 @@ Note
 
 ### 2. OpenJFX
 
-jGnash uses OpenJFX 21 for the user interface. Each distribution artifact bundles the matching platform's JavaFX modules and native libraries, and native application images bundle the Java 21 runtime as well. No JavaFX components or executable JARs are downloaded at first launch.
+jGnash uses OpenJFX 21 for the user interface. Each distribution artifact bundles the matching platform's JavaFX modules and native libraries, and native application images bundle the Java 21 runtime as well. No JavaFX components or executable JARs are downloaded at first launch; JavaFX extracts its bundled native libraries into the per-user JavaFX cache during startup.
 
 ### 3. Supported Operating Systems and Architectures
 
@@ -166,7 +166,7 @@ Download the release matching your operating system from the [GitHub releases pa
 
 ### Windows Installation:
 
-Unzip the Windows archive and double-click `jGnash.exe` in the extracted `jGnash-<version>-windows-x64` directory. The archive contains only the Windows JavaFX libraries and launchers; no files are downloaded or unpacked at first launch.
+Unzip the Windows archive and double-click `jGnash.exe` in the extracted `jGnash-<version>-windows-x64` directory. The archive contains only the Windows JavaFX libraries and launchers. No JavaFX components or executable JARs are downloaded, and no restart is required; JavaFX extracts its bundled native libraries (for example, Glass) into the per-user JavaFX cache on first launch.
 
 ### Mac OS X Installation:
 
@@ -174,7 +174,7 @@ Unzip the macOS archive and run `./jGnash` from the extracted `jGnash-<version>-
 
 ## To Run:
 
-Executable files are provided for Windows and UN\*X users at the root of the installation directory. (These are `.exe` and `bash shell` files, respectively). Platform archives also contain `bin/jgnash` and `bin/jgnash.bat` start scripts. No restart is required after the first launch.
+Executable files are provided for Windows and UN\*X users at the root of the installation directory. (These are `.exe` and `bash shell` files, respectively). Platform archives also contain `bin/jgnash` and `bin/jgnash.bat` start scripts. No restart is required after the first launch; the bundled JavaFX native libraries are extracted into the JavaFX cache during startup.
 
 -   Windows: Simply double-click on the jGnash.exe file.
 
@@ -241,6 +241,6 @@ gradlew clean :jgnash-fx:distPlatformZips
 ./gradlew clean :jgnash-fx:distPlatformZips
 ```
 
-This produces `jgnash-<version>-linux-x64-bin.zip`, `jgnash-<version>-windows-x64-bin.zip`, and `jgnash-<version>-macos-aarch64-bin.zip` at the repository root. Each ZIP contains only its target platform's JavaFX libraries. Use `./gradlew :jgnash-fx:verifyPlatformDistribution` to verify the host archive starts offline, and see [the build guide](docs/building.md) for native application image tasks.
+On Windows this produces `jgnash-<version>-linux-x64-bin.zip`, `jgnash-<version>-windows-x64-bin.zip`, and `jgnash-<version>-macos-aarch64-bin.zip` at the repository root using a freshly built Rust launcher. On Linux or macOS it produces the Linux and macOS ZIPs; to include the Windows ZIP on a non-Windows host, supply a freshly built launcher with `-Pjgnash.windowsLauncher=<path to jGnash.exe>`. Each ZIP contains only its target platform's JavaFX libraries and starts offline. Use `./gradlew :jgnash-fx:verifyPlatformDistribution` to verify the host archive starts offline, including the first-run application smoke, and see [the build guide](docs/building.md) for native application image tasks.
 
 Last updated 2026-12-31

@@ -136,6 +136,23 @@ class LauncherConfigTests(unittest.TestCase):
                 if crlf:
                     self.assertIn("\r\n", copied)
 
+    def test_copied_launcher_config_can_target_first_run_probe(self) -> None:
+        text = launcher_config("/", ["jgnash-fx-3.7.6.jar"])
+        config = verifier.parse_launcher_config(text)
+
+        copied = verifier.rewrite_cfg_for_probe(
+            text,
+            text.encode("utf-8"),
+            config,
+            main_class="FirstRunProbe",
+            classpath_entries=("first-run-probe.jar", "openjfx-monocle-21.0.2.jar"),
+        ).decode("utf-8")
+
+        self.assertIn("app.mainclass=FirstRunProbe", copied)
+        self.assertIn("app.classpath=$APPDIR/first-run-probe.jar", copied)
+        self.assertIn("app.classpath=$APPDIR/openjfx-monocle-21.0.2.jar", copied)
+        self.assertNotIn("NativeImageProbe", copied)
+
 
 class BootloaderRemovalTests(unittest.TestCase):
     def test_rejects_bootloader_classes_and_resources_in_application_jars(self) -> None:

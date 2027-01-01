@@ -45,7 +45,7 @@ Other Linux distributions and Linux architectures may work under community suppo
 - installer/uninstaller behavior is documented;
 - native JavaFX dependencies are included rather than downloaded at runtime.
 
-The current legacy distribution predates this matrix. The matrix describes the release gate, not a claim that today's artifacts already satisfy it.
+Per-platform transitional ZIPs include only the matching platform's JavaFX 21 classifier JARs and native libraries, and native application images bundle the Java 21 runtime, so no JavaFX binary is downloaded at runtime. Native images remain unsigned previews until `PKG-03`; formal installer and uninstaller behavior remains a later release gate. The matrix describes the release gate, not a claim that every artifact already satisfies it.
 
 ## Data-format support
 
@@ -92,7 +92,7 @@ Parser permissiveness, decimal precision, locale behavior, date handling, and ex
 
 ## Remote multi-user mode
 
-The modernization line's 3.7.7 candidate implements secure remote multi-user mode ([ADR 0009](adr/0009-secure-remote-mode.md)). Every remote channel — database gateway, message bus, distributed locks, attachment transfer, and remote shutdown — requires TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy. Legacy password-derived transport and plaintext database paths are removed and there is no downgrade or plaintext fallback. This candidate becomes the published remote-mode posture only after its release is merged and verified.
+Published release 3.7.7 implements secure remote multi-user mode ([ADR 0009](adr/0009-secure-remote-mode.md)). Every remote channel — database gateway, message bus, distributed locks, attachment transfer, and remote shutdown — requires TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy. Legacy password-derived transport and plaintext database paths are removed and there is no downgrade or plaintext fallback.
 
 Operating requirements for the modernization line:
 

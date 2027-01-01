@@ -46,7 +46,9 @@ These are best-effort targets for a volunteer-maintained project, not a service-
 
 ## Current remote-mode posture
 
-The modernization line's 3.7.7 candidate implements secure remote multi-user mode described in [`docs/security/remote-mode.md`](docs/security/remote-mode.md) and [ADR 0009](docs/adr/0009-secure-remote-mode.md), pending review, hosted validation, merge, and release verification. All remote channels require TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy, with fail-closed configuration and no plaintext or downgrade fallback. Published releases before 3.7.7 do not include this implementation.
+Published release 3.7.7 implements secure remote multi-user mode described in [`docs/security/remote-mode.md`](docs/security/remote-mode.md) and [ADR 0009](docs/adr/0009-secure-remote-mode.md). All remote channels require TLS 1.3 mutual authentication, explicit certificate trust, and an explicit fingerprint authorization policy, with fail-closed configuration and no plaintext or downgrade fallback. Published releases before 3.7.7 do not include this implementation.
+
+The 3.7.8 modernization candidate removes the runtime JavaFX download and MD5 verification path. Distribution archives bundle the matching platform's JavaFX 21 classifier JARs and native libraries, native images bundle the Java 21 runtime, and no executable JAR is downloaded at application startup. Startup offline verification passes with network access denied.
 
 - Grant the `DATA` capability only to fully trusted clients: it permits database SQL/DDL under the server process identity. Run servers under a dedicated low-privilege OS account.
 - Run remote clients only on trusted single-user hosts or isolate them: the local loopback JDBC tunnel does not enforce OS user identity.

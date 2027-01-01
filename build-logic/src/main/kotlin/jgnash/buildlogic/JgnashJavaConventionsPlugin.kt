@@ -25,7 +25,7 @@ class JgnashJavaConventionsPlugin : Plugin<Project> {
             pluginManager.apply("jacoco")
 
             group = "jgnash"
-            version = "3.7.7"
+            version = "3.7.8"
 
             val javaVersion = JavaLanguageVersion.of(21)
             extensions.getByType(JavaPluginExtension::class.java).toolchain.languageVersion.set(javaVersion)

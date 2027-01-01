@@ -9,11 +9,23 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from first_run_probe import (
+    FIRST_RUN_PROBE_CLASS,
+    FIRST_RUN_PROBE_JAR,
+    FIRST_RUN_PROBE_SOURCE,
+    PreferenceSentinelError,
+    parse_first_run_smoke,
+    seed_preference_sentinel,
+    verify_preference_sentinel,
+)
 
 DOCS = ("COPYING", "README.adoc", "README.html", "changelog.adoc", "Manual.pdf")
 JAVAFX_MODULES = ("base", "controls", "fxml", "graphics", "media", "swing", "web")
@@ -26,15 +38,48 @@ REQUIRED_APP_JARS = ("core", "convert", "plugin", "report-core", "resources", "b
 FOREIGN_CLASSIFIERS = ("linux", "win", "mac", "mac-aarch64", "linux-aarch64", "win-x86")
 PLUGIN_INTERFACE_VERSION = Decimal("2.25")
 EXPECTED_MAIN_CLASS = "jgnash.app.jGnash"
-EXPECTED_MAIN_ARGUMENT = "--bypassBootloader"
 PROBE_CLASS = "NativeImageProbe"
 PROBE_JAR = "native-image-probe.jar"
 PROBE_SOURCE = """import java.lang.reflect.Method;
+import java.security.Permission;
 import java.util.List;
 import java.util.function.Predicate;
 
 public class NativeImageProbe {
+    private static void requireAbsent(String className) throws Exception {
+        try {
+            Class.forName(className);
+            throw new IllegalStateException("Runtime downloader class is still present: " + className);
+        } catch (ClassNotFoundException expected) {
+            // Expected after SEC-01 removal.
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        System.setSecurityManager(new SecurityManager() {
+            @Override
+            public void checkPermission(Permission permission) {
+            }
+
+            @Override
+            public void checkPermission(Permission permission, Object context) {
+            }
+
+            @Override
+            public void checkConnect(String host, int port) {
+                throw new SecurityException("Offline probe denied network connection: " + host + ":" + port);
+            }
+
+            @Override
+            public void checkConnect(String host, int port, Object context) {
+                throw new SecurityException("Offline probe denied network connection: " + host + ":" + port);
+            }
+
+            @Override
+            public void checkListen(int port) {
+                throw new SecurityException("Offline probe denied network listen on port " + port);
+            }
+        });
         System.out.println("PROBE_JAVA_VERSION=" + Runtime.version().feature());
         System.out.println("PROBE_JAVA_HOME=" + System.getProperty("java.home"));
         System.out.println("PROBE_USER_HOME=" + System.getProperty("user.home"));
@@ -44,6 +89,8 @@ public class NativeImageProbe {
         }
         Class.forName("jgnash.app.jGnash");
         Class.forName("jgnash.app.jGnashFx");
+        requireAbsent("jgnash.bootloader.BootLoader");
+        requireAbsent("jgnash.bootloader.BootLoaderDialog");
         Class.forName("jgnash.engine.EngineFactory");
         Class.forName("javafx.application.Application");
         Class.forName("javafx.scene.Scene");
@@ -188,8 +235,8 @@ def validate_launcher_config(config: LauncherConfig, app_directory: Path, versio
     arguments: list[str] = []
     for value in config.sections.get("ArgOptions", {}).get("arguments", []):
         arguments.extend(value.split())
-    if EXPECTED_MAIN_ARGUMENT not in arguments:
-        fail(f"launcher configuration is missing argument '{EXPECTED_MAIN_ARGUMENT}'")
+    if arguments:
+        fail(f"launcher configuration must not declare default arguments: {arguments}")
     return resolve_launcher_classpath(config, app_directory)
 
 
@@ -278,6 +325,18 @@ def verify_plugin_jar(plugin_jar: Path) -> dict[str, str]:
     return {"pluginVersion": str(version), "pluginActivator": activator}
 
 
+def verify_no_bootloader_content(app_jars: dict[str, Path]) -> None:
+    for jar_name, jar in sorted(app_jars.items()):
+        try:
+            with zipfile.ZipFile(jar) as archive:
+                entries = archive.namelist()
+        except zipfile.BadZipFile as error:
+            fail(f"unable to read application JAR {jar_name}: {error}")
+        for entry in entries:
+            if entry.startswith("jgnash/bootloader/") or entry.endswith("bootloader.properties"):
+                fail(f"runtime JavaFX downloader content remains in {jar_name}: {entry}")
+
+
 def verify_structure(args: argparse.Namespace, image: Path) -> dict:
     launcher = image / args.launcher
     if not launcher.is_file():
@@ -303,19 +362,23 @@ def verify_structure(args: argparse.Namespace, image: Path) -> dict:
             fail(f"missing application jar {jar_name}")
     if f"mt940-{args.version}.jar" in app_jars:
         fail("the mt940 plugin must not be bundled on the application classpath")
+    verify_no_bootloader_content(app_jars)
 
-    for module in JAVAFX_MODULES:
-        expected = f"javafx-{module}-{args.javafx_version}-{args.fx_classifier}.jar"
-        if expected not in app_jars:
-            fail(f"missing host JavaFX jar {expected}")
+    expected_fx = {
+        f"javafx-{module}-{args.javafx_version}-{args.fx_classifier}.jar"
+        for module in JAVAFX_MODULES
+    }
+    missing_fx = sorted(expected_fx - set(app_jars))
+    if missing_fx:
+        fail(f"missing host JavaFX jars in image: {missing_fx}")
     for jar_name in app_jars:
-        if not jar_name.startswith("javafx-"):
+        if jar_name.startswith("javafx-") and jar_name not in expected_fx:
+            fail(f"unexpected JavaFX jar in image: {jar_name}")
+    for item in app_directory.iterdir():
+        if not item.is_file():
             continue
-        if not jar_name.endswith(f"-{args.fx_classifier}.jar"):
-            fail(f"foreign JavaFX classifier in image: {jar_name}")
-        for classifier in FOREIGN_CLASSIFIERS:
-            if classifier != args.fx_classifier and jar_name.endswith(f"-{classifier}.jar"):
-                fail(f"foreign JavaFX classifier {classifier} in image: {jar_name}")
+        if item.name.lower().endswith(".jar") and not item.name.endswith(".jar"):
+            fail(f"case-variant JAR entry in image: {item.name}")
 
     graphics_jar = app_jars[f"javafx-graphics-{args.javafx_version}-{args.fx_classifier}.jar"]
     with zipfile.ZipFile(graphics_jar) as archive:
@@ -372,6 +435,17 @@ def jvm_property(name: str, value: Path | str) -> str:
     return f"-D{name}={text}"
 
 
+def agent_tool_options(probe_jar: Path, monocle: Path) -> list[str]:
+    text = str(probe_jar)
+    if '"' in text:
+        fail(f"path contains an unsupported quote character: {text}")
+    if any(character.isspace() for character in text):
+        agent_option = f'-javaagent:"{text}"'
+    else:
+        agent_option = f"-javaagent:{text}"
+    return [agent_option, jvm_property("firstRunProbe.monocle", monocle)]
+
+
 def isolated_environment(home: Path) -> dict[str, str]:
     home = home.resolve()
     home.mkdir(parents=True, exist_ok=True)
@@ -395,7 +469,12 @@ def isolated_environment(home: Path) -> dict[str, str]:
         jvm_property("user.home", home),
         jvm_property("javafx.cachedir", cache),
         jvm_property("java.io.tmpdir", temporary),
+        jvm_property(
+            "java.util.prefs.PreferencesFactory",
+            "jgnash.util.prefs.MapPreferencesFactory",
+        ),
         "-Djava.awt.headless=true",
+        "-Djava.security.manager=allow",
     ])
     return environment
 
@@ -415,14 +494,17 @@ def rewrite_cfg_for_probe(
     cfg_text: str,
     cfg_bytes: bytes,
     config: LauncherConfig,
+    *,
+    main_class: str = PROBE_CLASS,
+    classpath_entries: tuple[str, ...] = (PROBE_JAR,),
 ) -> bytes:
     application = config.sections.get("Application")
     if application is None:
         fail("launcher configuration is missing the [Application] section")
-    classpath_entries = application.get("app.classpath", [])
-    if not classpath_entries:
+    configured_entries = application.get("app.classpath", [])
+    if not configured_entries:
         fail("launcher configuration has no app.classpath entries")
-    first_entry = classpath_entries[0]
+    first_entry = configured_entries[0]
     if first_entry.startswith("$APPDIR\\"):
         separator = "\\"
     elif first_entry.startswith("$APPDIR/"):
@@ -436,8 +518,9 @@ def rewrite_cfg_for_probe(
         if line.strip().startswith("app.mainclass="):
             if replaced_main_class:
                 fail("launcher configuration has more than one app.mainclass entry")
-            rewritten.append(f"app.mainclass={PROBE_CLASS}")
-            rewritten.append(f"app.classpath=$APPDIR{separator}{PROBE_JAR}")
+            rewritten.append(f"app.mainclass={main_class}")
+            for entry in classpath_entries:
+                rewritten.append(f"app.classpath=$APPDIR{separator}{entry}")
             replaced_main_class = True
         else:
             rewritten.append(line)
@@ -537,6 +620,88 @@ def verify_payload_smoke(args: argparse.Namespace, image: Path, structure: dict)
     return "native payload smoke passed through the bundled launcher and runtime"
 
 
+def verify_first_run(args: argparse.Namespace, image: Path, structure: dict) -> str:
+    javac = Path(args.java_home) / "bin" / ("javac.exe" if args.target.startswith("windows") else "javac")
+    if not javac.is_file():
+        fail(f"Java 21 compiler is unavailable under {args.java_home}")
+    monocle_value = getattr(args, "monocle_jar", None)
+    if monocle_value is None:
+        fail("first-run smoke requires --monocle-jar")
+    monocle = Path(monocle_value)
+    if not monocle.is_file():
+        fail(f"Monocle headless JavaFX jar does not exist: {monocle}")
+
+    with tempfile.TemporaryDirectory(prefix="jgnash-native-first-run-") as directory:
+        root = Path(directory)
+        probe_home = root / "home"
+        environment = isolated_environment(probe_home)
+        sentinel = seed_preference_sentinel(Path(args.java_home), root, probe_home)
+        smoke_image = root / "image"
+        try:
+            shutil.copytree(image, smoke_image)
+        except OSError as error:
+            fail(f"unable to copy the packaged image for the first-run probe: {error}")
+
+        source = root / f"{FIRST_RUN_PROBE_CLASS}.java"
+        source.write_text(FIRST_RUN_PROBE_SOURCE, encoding="utf-8")
+        classes = root / "classes"
+        classes.mkdir()
+        compile_result = run([str(javac), "-d", str(classes), str(source)])
+        if compile_result.returncode != 0:
+            fail(
+                f"first-run probe failed to compile:\n"
+                f"{compile_result.stdout}\n{compile_result.stderr}"
+            )
+        probe_jar = root / FIRST_RUN_PROBE_JAR
+        with zipfile.ZipFile(probe_jar, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "META-INF/MANIFEST.MF",
+                f"Manifest-Version: 1.0\nPremain-Class: {FIRST_RUN_PROBE_CLASS}\n\n",
+            )
+            for class_file in sorted(classes.rglob("*.class")):
+                archive.write(class_file, class_file.relative_to(classes).as_posix())
+        environment["JAVA_TOOL_OPTIONS"] = " ".join(
+            [environment["JAVA_TOOL_OPTIONS"], *agent_tool_options(probe_jar, monocle)]
+        )
+
+        copied_launcher = smoke_image / args.launcher
+        result = run([str(copied_launcher)], env=environment)
+        if result.returncode != 0:
+            fail(
+                f"offline first-run smoke failed with exit code {result.returncode}:\n"
+                f"{result.stdout}\n{result.stderr}"
+            )
+        try:
+            detail = parse_first_run_smoke(result.stdout)
+        except ValueError as error:
+            fail(f"{error}:\n{result.stdout}\n{result.stderr}")
+        if not detail.startswith("PASS"):
+            fail(f"offline first-run smoke did not report PASS: {detail}")
+        fields = dict(item.split("=", 1) for item in detail.split() if "=" in item)
+        for required in ("stageShowing", "scene", "menuBar", "tabViewPane", "statusBar"):
+            if fields.get(required) != "true":
+                fail(f"offline first-run smoke did not confirm {required}: {detail}")
+        if fields.get("prefsIsolated") != "true":
+            fail(f"offline first-run smoke did not isolate preferences: {detail}")
+        if fields.get("prefsSentinel") != "none":
+            fail(f"offline first-run smoke read host preference sentinel: {detail}")
+        preferences = verify_preference_sentinel(sentinel)
+        plugins = [entry for entry in fields.get("plugins", "").split(",") if entry]
+        expected_plugins = [structure["pluginActivator"]]
+        if plugins != expected_plugins:
+            fail(f"offline first-run smoke loaded plugins {plugins}, expected {expected_plugins}")
+        cache_files = [
+            path.name for path in (probe_home / "javafx-cache").rglob("*") if path.is_file()
+        ]
+        if not cache_files:
+            fail("offline first-run smoke did not populate the isolated JavaFX cache")
+        network = fields.get("networkDenied", "unknown")
+    return (
+        f"offline first-run smoke showed the application window with plugin "
+        f"{structure['pluginActivator']} (networkDenied={network}; {preferences})"
+    )
+
+
 def verify_launcher(args: argparse.Namespace, image: Path) -> str:
     launcher = image / args.launcher
     with tempfile.TemporaryDirectory(prefix="jgnash-native-launcher-") as directory:
@@ -554,11 +719,13 @@ def verify_launcher(args: argparse.Namespace, image: Path) -> str:
                 f"{version_result.stdout}"
             )
         help_result = run([str(launcher), "--help"], env=environment)
-        if help_result.returncode != 0 or "--bypassBootloader" not in help_result.stdout:
+        if help_result.returncode != 0 or not help_result.stdout.strip():
             fail(
                 f"launcher --help failed with exit code {help_result.returncode}:\n"
                 f"{help_result.stdout}\n{help_result.stderr}"
             )
+        if "--bypassBootloader" in help_result.stdout:
+            fail("launcher --help still advertises the removed --bypassBootloader option")
     return f"launcher reported '{expected_version}' and accepted --help"
 
 
@@ -578,6 +745,7 @@ def main() -> None:
     parser.add_argument("--fx-classifier", required=True)
     parser.add_argument("--glass-entry", required=True)
     parser.add_argument("--java-home", required=True)
+    parser.add_argument("--monocle-jar", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
 
@@ -588,6 +756,7 @@ def main() -> None:
     structure = verify_structure(args, image)
     sizes = verify_stats(args, image)
     payload_smoke = verify_payload_smoke(args, image, structure)
+    first_run = verify_first_run(args, image, structure)
     launcher_smoke = verify_launcher(args, image)
 
     jar_hashes = {
@@ -601,7 +770,11 @@ def main() -> None:
         "image": str(image),
         "structure": structure,
         "sizes": sizes,
-        "checks": {"payloadSmoke": payload_smoke, "launcherSmoke": launcher_smoke},
+        "checks": {
+            "payloadSmoke": payload_smoke,
+            "firstRunSmoke": first_run,
+            "launcherSmoke": launcher_smoke,
+        },
         "jars": jar_hashes,
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -614,14 +787,14 @@ def main() -> None:
         f"Verified {args.target} native image: total={total_mb:.1f} MiB, "
         f"runtime={runtime_mb:.1f} MiB ({structure['runtimeModules']} modules), "
         f"appJars={app_mb:.1f} MiB ({structure['applicationJars']} jars); "
-        f"{payload_smoke}; {launcher_smoke}."
+        f"{payload_smoke}; {first_run}; {launcher_smoke}."
     )
 
 
 if __name__ == "__main__":
     try:
         main()
-    except VerificationError as error:
+    except (VerificationError, PreferenceSentinelError) as error:
         raise SystemExit(f"Native image verification failed: {error}")
     except subprocess.TimeoutExpired as exception:
         raise SystemExit(f"Native image verification failed: timed out running {exception.cmd}")

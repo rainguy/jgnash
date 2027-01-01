@@ -15,7 +15,7 @@ gradle.projectsEvaluated {
     def output = rootProject.layout.buildDirectory.file('release-inventory.json')
 
     app.tasks.register('releaseInventory') {
-        dependsOn(app.tasks.named('distZip'))
+        dependsOn(app.tasks.named('distPlatformZips'))
         inputs.files(runtime, appJar, pluginJar)
         outputs.file(output)
         notCompatibleWithConfigurationCache('Reads runtime artifact identities')
@@ -38,6 +38,7 @@ gradle.projectsEvaluated {
             }
             artifacts << projectJar(app, appJar.get().archiveFile.get().asFile)
             artifacts << projectJar(plugin, pluginJar.get().archiveFile.get().asFile)
+            artifacts = artifacts.unique { it.file }
             def inventory = [version: app.version.toString(), jars: artifacts]
             output.get().asFile.text = JsonOutput.toJson(inventory)
         }

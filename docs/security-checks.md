@@ -59,15 +59,34 @@ recheck the fix and remove the exception.
 
 ## Release inventory
 
-Run **Security checks** manually on the candidate commit to obtain
-**legacy-release-with-sbom**. The job builds the Windows launcher from the
-locked Cargo graph, packages it with the Gradle distribution, and inventories
-that ZIP. Tagged 3.x releases run the same job. Publish the matching ZIP,
-`.zip.sha256`, and `.cdx.json` together. The SBOM metadata contains the ZIP
-SHA-256. Each bundled JAR is matched by byte hash to its Gradle artifact.
-The SBOM also lists the rebuilt launcher, its resolved Windows runtime crates,
-and the files bundled alongside these components. JavaFX binaries downloaded
-by the legacy launcher and the host's Java runtime are outside this ZIP.
+Run **Security checks** manually on the candidate commit to obtain the
+release inventory artifact (**legacy-release-with-sbom**). The job builds a
+fresh Windows launcher from the locked Cargo graph (no prebuilt launcher binary
+is tracked), builds the three per-platform distribution ZIPs with the Gradle
+distribution tasks, and verifies each archive. Tagged 3.x releases run the same
+job. Publish each matching `jgnash-<version>-<target>-bin.zip` with its
+`.zip.sha256` and `.cdx.json` together for Linux x64, Windows x64, and macOS
+Apple Silicon. Each SBOM metadata component contains the archive SHA-256. Every
+bundled JAR is matched by exact relative path and byte hash to its Gradle
+artifact: `lib/<name>.jar` entries must equal the expected runtime JAR set,
+`plugins/mt940-<version>.jar` must be the only plugin entry, and each archive
+must contain exactly its target platform's seven versioned JavaFX 21 classifier
+JARs with no foreign, misplaced, extra, or case-variant JARs. Archive paths are
+validated with Windows-aware rules (backslashes, drive prefixes, absolute
+paths and dot segments are rejected). Both consumers detect duplicate paths and
+file/descendant conflicts using case-folded, Unicode-normalized components
+before any extraction, while preserving the stored names for diagnostics and
+inventory. The verifiers also reject runtime bootloader content, mismatched
+start-script classpaths, missing documents, plugins, launchers, non-executable
+Unix launchers, and a Windows launcher whose hash differs from the fresh Cargo
+build. Both packaged formats perform an offline first-run smoke through the
+packaged application entry point and launcher with network access denied,
+confirming the actual application window, menu bar, tab view, status bar, and
+bundled plugin start. The Windows SBOM also lists the rebuilt launcher and its
+resolved Windows runtime crates. The transitional ZIPs require a host Java 21
+runtime; the packaged native images bundle their runtime and remain unsigned
+previews until `PKG-03`. No JavaFX binaries or other executable JARs are
+downloaded at runtime.
 
 References for [Gradle dependency submission](https://github.com/gradle/actions/blob/v6/docs/dependency-submission.md),
 [GitHub dependency review](https://github.com/actions/dependency-review-action),

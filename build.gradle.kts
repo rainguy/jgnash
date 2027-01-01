@@ -19,7 +19,7 @@ val pythonCommand = if (System.getProperty("os.name").startsWith("Windows", igno
 
 val checkNativeImagePython = tasks.register("checkNativeImagePython") {
     group = "verification"
-    description = "Checks that Python 3.9+ is available for native image verification"
+    description = "Checks that Python 3.9+ is available for packaged distribution verification"
     doLast {
         val process = try {
             ProcessBuilder(
@@ -30,7 +30,7 @@ val checkNativeImagePython = tasks.register("checkNativeImagePython") {
             ).redirectErrorStream(true).start()
         } catch (error: java.io.IOException) {
             throw GradleException(
-                "Native image verification requires Python 3.9 or newer, but '$pythonCommand' " +
+                "Packaged distribution verification requires Python 3.9 or newer, but '$pythonCommand' " +
                     "was not found or could not be started. Install Python 3.9+ and ensure " +
                     "'$pythonCommand' is on PATH (python3 on Linux/macOS, python on Windows).",
                 error,
@@ -40,7 +40,7 @@ val checkNativeImagePython = tasks.register("checkNativeImagePython") {
         val exitCode = process.waitFor()
         if (exitCode != 0) {
             throw GradleException(
-                "Native image verification requires Python 3.9 or newer, but '$pythonCommand' " +
+                "Packaged distribution verification requires Python 3.9 or newer, but '$pythonCommand' " +
                     "reported '$output' (exit code $exitCode). Install Python 3.9+ and ensure " +
                     "'$pythonCommand' is on PATH.",
             )
@@ -50,7 +50,7 @@ val checkNativeImagePython = tasks.register("checkNativeImagePython") {
 
 val testNativeImageVerifier = tasks.register<Exec>("testNativeImageVerifier") {
     group = "verification"
-    description = "Runs unit tests for the native image verifier"
+    description = "Runs unit tests for the distribution and native image verifiers"
     dependsOn(checkNativeImagePython)
     environment("PYTHONDONTWRITEBYTECODE", "1")
     commandLine(pythonCommand, "-m", "unittest", "discover", "-s", "gradle/tests", "-v")

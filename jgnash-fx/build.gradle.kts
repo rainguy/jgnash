@@ -1,16 +1,16 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
 import jgnash.buildlogic.JpackageToolchain
 import jgnash.buildlogic.NativePlatform
+import jgnash.buildlogic.registerPlatformDistributions
 import org.gradle.api.attributes.Attribute
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.bundling.Zip
 import org.gradle.api.tasks.testing.Test
 import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.jvm.toolchain.JavaToolchainService
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 description = "jGnash"
 
@@ -109,13 +109,6 @@ javafx {
             "javafx.graphics", "javafx.media")
 }
 
-tasks.processResources {
-    val javaFxVersion = libs.versions.javafx.get()
-    inputs.property("javaFxVersion", javaFxVersion)
-    filesMatching("jgnash/bootloader/bootloader.properties") {
-        expand("javaFxVersion" to javaFxVersion)
-    }
-}
 
 jgnashTestLanes {
     uiTest("jgnash.uifx.control.autocomplete.AutoCompleteModelTest")
@@ -125,6 +118,15 @@ jgnashTestLanes {
 // jpackage can only build for the host that runs it, so build and verify these tasks
 // natively on Linux x64, Windows x64, and macOS Apple Silicon.
 val nativePlatform = NativePlatform.detect(System.getProperty("os.name"), System.getProperty("os.arch"))
+
+fun monocleJar(): File {
+    val jar = configurations.getByName("testRuntimeClasspath").files
+        .firstOrNull { it.name.startsWith("openjfx-monocle-") && it.name.endsWith(".jar") }
+    if (jar == null) {
+        throw GradleException("TestFX Monocle JAR is unavailable; run the dependency resolution tasks")
+    }
+    return jar
+}
 
 if (nativePlatform == null) {
     val unsupportedMessage = NativePlatform.unsupportedMessage(
@@ -211,9 +213,6 @@ if (nativePlatform == null) {
                     "--main-class", "jgnash.app.jGnash",
                     "--dest", nativeImageOutput.absolutePath,
                     "--icon", iconFile.absolutePath,
-                    // The packaged image already bundles host JavaFX. SEC-01 removes
-                    // the legacy bootloader download path and this transition argument.
-                    "--arguments", "--bypassBootloader",
                 )
             }
             val result = jpackageOutput.result.get()
@@ -286,6 +285,7 @@ if (nativePlatform == null) {
                 "--fx-classifier", nativePlatform.fxClassifier,
                 "--glass-entry", nativePlatform.glassLibraryEntry,
                 "--java-home", java21Home.get().absolutePath,
+                "--monocle-jar", monocleJar().absolutePath,
                 "--report", nativeImageReport.absolutePath,
             )
         }
@@ -296,56 +296,11 @@ tasks.withType<Test>().configureEach {
     systemProperty("jgnash.test.javafx.version", libs.versions.javafx.get())
 }
 
-tasks.startScripts {
-    applicationName = "bootloader"
-}
-
-tasks.distZip {
-    val distributionDirectory = providers.gradleProperty("jgnash.distDir")
-        .map { rootProject.file(it) }
-        .orElse(rootDir)
-    destinationDirectory.fileProvider(distributionDirectory)
-
-    // build the mt940 plugin prior to creating the zip file without creating a circular loop
-    dependsOn(":mt940:jar")
-
-    // add the mt940 plugin
-    into("jGnash-${archiveVersion.get()}") {
-        from("../mt940/build/libs")
-        include("*")
-        into("jGnash-${archiveVersion.get()}/plugins")
-    }
-
-    into("jGnash-${archiveVersion.get()}") {
-        from(".")
-        include("scripts/*")
-    }
-
-    // Gradle uses the ZIP's original basename for its top-level directory.
-    val releaseZip = destinationDirectory.file("jgnash-${archiveVersion.get()}-bin.zip")
-    outputs.file(releaseZip).withPropertyName("releaseZip")
-    doLast {
-        Files.move(archiveFile.get().asFile.toPath(), releaseZip.get().asFile.toPath(), REPLACE_EXISTING)
-    }
-}
-
-distributions {
-    main {
-        distributionBaseName.set("jGnash")
-
-        contents {
-            from("../jgnash-manual/src/Manual.pdf")
-            from("../changelog.adoc")
-            from("../rust-launcher/target/release/jGnash.exe")
-            from("../README.html")
-            from("../README.adoc")
-            from("../jGnash")
-            exclude("**/*-linux*")  // excludes linux specific JavaFx modules from cross platform zip
-            exclude("**/*-win*")    // excludes windows specific JavaFx modules from cross platform zip
-            exclude("**/*-mac*")    // excludes mac specific JavaFx modules from cross platform zip
-        }
-    }
-}
+// Transitional per-platform distributions include only the target's JavaFX
+// classifier JARs. The native applications remain the long-term format.
+val platformDistributions = registerPlatformDistributions(
+    nativePlatform, jGnashVersion, configurations.runtimeClasspath.get(),
+)
 
 // Keep this compatibility graph visible to locking even when packaging is not
 // requested. macAppBundle reads the removed Java plugin "runtime" configuration.
@@ -373,28 +328,12 @@ if (legacyMacPackagingRequested) {
     }
 }
 
-/**
- * Returns a proper Class-Path entry for the manifest file
- * @return classpath relative to the installation root point to the jars in the lib directory
- */
-fun generateManifestClassPath(): String {
-    val path = StringBuilder()
-
-    configurations.runtimeClasspath.get().files.forEach {
-        path.append("lib/")
-        path.append(it.name)
-        path.append(" ")
-    }
-
-    return path.toString()
-}
-
 tasks.jar {
     // Keep jar clean:
     exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/*.MF")
 
     manifest {
-        attributes(mapOf("Main-Class" to "jGnash", "Class-Path" to generateManifestClassPath()))
+        attributes(mapOf("Main-Class" to "jgnash.app.jGnash"))
     }
 }
 
@@ -439,4 +378,63 @@ tasks.register<Zip>("macDistZip") {
     from("../README.html") {
         into("jGnash-$jGnashVersion.app/Contents/SharedSupport")
     }
+}
+
+if (nativePlatform == null) {
+    tasks.register("verifyPlatformDistribution") {
+        group = "verification"
+        description = "Verifies the packaged distribution ZIP for the current host"
+        doLast {
+            throw GradleException(
+                NativePlatform.unsupportedMessage(
+                    System.getProperty("os.name"),
+                    System.getProperty("os.arch"),
+                ),
+            )
+        }
+    }
+} else {
+    val distributionVerifier = rootProject.file("gradle/verify-distribution.py")
+    val platformZip = platformDistributions.archives.getValue(nativePlatform.id)
+    val distributionReport = layout.buildDirectory.file(
+        "reports/native-image/${nativePlatform.id}-distribution.json",
+    ).get().asFile
+    val expectedJars = checkNotNull(platformDistributions.expectedJars)
+    val builtWindowsLauncher = platformDistributions.windowsLauncher
+    val java21Home = extensions.getByType(JavaToolchainService::class.java).launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+    tasks.register<Exec>("verifyPlatformDistribution") {
+        group = "verification"
+        description = "Verifies the ${nativePlatform.id} distribution ZIP starts offline"
+        dependsOn(platformZip, expectedJars.task, rootProject.tasks.named("testNativeImageVerifier"))
+        val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
+        inputs.file(distributionVerifier)
+        inputs.file(expectedJars.file)
+        builtWindowsLauncher?.let { inputs.file(it) }
+        doFirst {
+            val command = mutableListOf(
+                pythonCommand,
+                distributionVerifier.absolutePath,
+                "--archive", platformZip.get().archiveFile.get().asFile.absolutePath,
+                "--target", nativePlatform.id,
+                "--version", jGnashVersion,
+                "--javafx-version", libs.versions.javafx.get(),
+                "--fx-classifier", nativePlatform.fxClassifier,
+                "--java-home", java21Home.get().metadata.installationPath.asFile.absolutePath,
+                "--expected-jars-file", expectedJars.file.absolutePath,
+                "--monocle-jar", monocleJar().absolutePath,
+                "--report", distributionReport.absolutePath,
+            )
+            builtWindowsLauncher?.let { command += listOf("--launcher-source", it.absolutePath) }
+            commandLine(command)
+        }
+    }
+}
+
+// The hosted native-image matrix runs `:jgnash-fx:verifyNativeImage` on every
+// supported host. Keep the per-platform distribution offline check coupled to
+// that entry point so both packaged formats are verified on all three targets.
+tasks.named("verifyNativeImage") {
+    finalizedBy("verifyPlatformDistribution")
 }

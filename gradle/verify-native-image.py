@@ -22,6 +22,7 @@ from first_run_probe import (
     FIRST_RUN_PROBE_JAR,
     FIRST_RUN_PROBE_SOURCE,
     parse_first_run_smoke,
+    write_preference_sentinel,
 )
 
 DOCS = ("COPYING", "README.adoc", "README.html", "changelog.adoc", "Manual.pdf")
@@ -466,6 +467,10 @@ def isolated_environment(home: Path) -> dict[str, str]:
         jvm_property("user.home", home),
         jvm_property("javafx.cachedir", cache),
         jvm_property("java.io.tmpdir", temporary),
+        jvm_property(
+            "java.util.prefs.PreferencesFactory",
+            "jgnash.util.prefs.MapPreferencesFactory",
+        ),
         "-Djava.awt.headless=true",
         "-Djava.security.manager=allow",
     ])
@@ -544,6 +549,7 @@ def verify_payload_smoke(args: argparse.Namespace, image: Path, structure: dict)
         root = Path(directory)
         probe_home = root / "home"
         environment = isolated_environment(probe_home)
+        sentinel_path, sentinel_bytes = write_preference_sentinel(probe_home)
         smoke_image = root / "image"
         try:
             shutil.copytree(image, smoke_image)
@@ -585,6 +591,8 @@ def verify_payload_smoke(args: argparse.Namespace, image: Path, structure: dict)
             )
         if "NATIVE_IMAGE_PROBE: PASS" not in result.stdout:
             fail(f"payload probe produced unexpected output:\n{result.stdout}\n{result.stderr}")
+        if not sentinel_path.is_file() or sentinel_path.read_bytes() != sentinel_bytes:
+            fail("payload probe modified the host preference sentinel")
 
         values, plugins = parse_probe_output(result.stdout)
         if values.get("PROBE_JAVA_VERSION") != "21":
@@ -628,6 +636,7 @@ def verify_first_run(args: argparse.Namespace, image: Path, structure: dict) -> 
         root = Path(directory)
         probe_home = root / "home"
         environment = isolated_environment(probe_home)
+        sentinel_path, sentinel_bytes = write_preference_sentinel(probe_home)
         smoke_image = root / "image"
         try:
             shutil.copytree(image, smoke_image)
@@ -673,6 +682,12 @@ def verify_first_run(args: argparse.Namespace, image: Path, structure: dict) -> 
         for required in ("stageShowing", "scene", "menuBar", "tabViewPane", "statusBar"):
             if fields.get(required) != "true":
                 fail(f"offline first-run smoke did not confirm {required}: {detail}")
+        if fields.get("prefsIsolated") != "true":
+            fail(f"offline first-run smoke did not isolate preferences: {detail}")
+        if fields.get("prefsSentinel") != "none":
+            fail(f"offline first-run smoke read host preference sentinel: {detail}")
+        if not sentinel_path.is_file() or sentinel_path.read_bytes() != sentinel_bytes:
+            fail("offline first-run smoke modified the host preference sentinel")
         plugins = [entry for entry in fields.get("plugins", "").split(",") if entry]
         expected_plugins = [structure["pluginActivator"]]
         if plugins != expected_plugins:

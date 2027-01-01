@@ -255,6 +255,16 @@ def inventory_zip(
             entry_modes[relative_text] = (info.external_attr >> 16) & 0o777
             with bundle.open(info) as stream:
                 data = stream.read()
+            if not target["windows"] and relative_text in ("jGnash", "bin/jgnash"):
+                if b"\r" in data:
+                    raise ValueError(
+                        f"{target['id']} ZIP Unix entry point {relative_text} contains "
+                        "CR characters; LF line endings are required"
+                    )
+                if not data.startswith(b"#!"):
+                    raise ValueError(
+                        f"{target['id']} ZIP Unix entry point {relative_text} is missing a shebang"
+                    )
             if relative_text in REQUIRED_SCRIPTS:
                 script_texts[relative_text] = data.decode("utf-8")
             digest = digest_bytes(data)

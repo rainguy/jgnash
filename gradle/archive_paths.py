@@ -16,6 +16,13 @@ class ArchivePathError(ValueError):
     """Raised when a ZIP entry name is unsafe or ambiguous."""
 
 
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+})
+
+
 def raw_entry_name(info: zipfile.ZipInfo) -> str:
     """Return the exact stored ZIP entry name.
 
@@ -57,6 +64,14 @@ def parse_entry_name(name: str, *, directory: bool = False) -> tuple[str, ...]:
             raise ArchivePathError(f"empty path component in ZIP entry: {name!r}")
         if part in (".", ".."):
             raise ArchivePathError(f"relative path component in ZIP entry: {name!r}")
+        if part != part.rstrip(". "):
+            raise ArchivePathError(
+                f"trailing dot or space in ZIP entry component: {name!r}"
+            )
+        if part.split(".", 1)[0].upper() in WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ArchivePathError(
+                f"Windows reserved device name in ZIP entry: {name!r}"
+            )
         if ":" in part:
             raise ArchivePathError(f"drive or stream prefix in ZIP entry: {name!r}")
     return parts
@@ -86,6 +101,7 @@ class ArchivePathTracker:
 
     def __init__(self) -> None:
         self._seen: dict[str, str] = {}
+        self._files: dict[str, str] = {}
 
     def add(self, name: str, *, directory: bool = False) -> tuple[str, ...]:
         parts = parse_entry_name(name, directory=directory)
@@ -95,5 +111,22 @@ class ArchivePathTracker:
             raise ArchivePathError(
                 f"duplicate ZIP entry (case-insensitive): {name!r} conflicts with {previous!r}"
             )
+        for index in range(1, len(parts)):
+            ancestor_key = "/".join(parts[:index]).casefold()
+            ancestor = self._files.get(ancestor_key)
+            if ancestor is not None:
+                raise ArchivePathError(
+                    f"ZIP entry is nested under file entry {ancestor!r}: {name!r}"
+                )
+        if not directory:
+            prefix = key + "/"
+            for existing_key, existing_name in self._seen.items():
+                if existing_key.startswith(prefix):
+                    raise ArchivePathError(
+                        f"ZIP file entry conflicts with nested entry "
+                        f"{existing_name!r}: {name!r}"
+                    )
         self._seen[key] = name
+        if not directory:
+            self._files[key] = name
         return parts

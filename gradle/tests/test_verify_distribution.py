@@ -204,6 +204,19 @@ class LayoutTests(unittest.TestCase):
             with self.assertRaises(verifier.VerificationError):
                 verifier.verify_layout(root, namespace())
 
+    def test_rejects_crlf_and_shebang_less_unix_entry_points(self) -> None:
+        for script, data in (
+            ("jGnash", b"#!/usr/bin/env sh\r\nexec \"$0\"\r\n"),
+            ("bin/jgnash", b"#!/bin/sh\r\nCLASSPATH=$APP_HOME/lib/jgnash-core-1.0.jar\r\n"),
+            ("jGnash", b"echo no shebang\n"),
+        ):
+            with self.subTest(script=script, data=data), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / ROOT
+                build_tree(root)
+                (root / script).write_bytes(data)
+                with self.assertRaises(verifier.VerificationError):
+                    verifier.verify_layout(root, namespace())
+
     def test_accepts_windows_distribution_layout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / f"jGnash-{VERSION}-windows-x64"
@@ -346,6 +359,15 @@ class ArchiveTests(unittest.TestCase):
             ["C:/evil.txt"],
             [f"{ROOT}/./evil.txt"],
             [f"{ROOT}//evil.txt"],
+            [f"{ROOT}/README.adoc."],
+            [f"{ROOT}/README.adoc "],
+            [f"{ROOT}/CON"],
+            [f"{ROOT}/con.txt"],
+            [f"{ROOT}/COM1.log"],
+            [f"{ROOT}/LPT9"],
+            [f"{ROOT}/NUL/data"],
+            [f"{ROOT}/lib/evil.jar", f"{ROOT}/lib/evil.jar/nested.jar"],
+            [f"{ROOT}/lib/evil.jar/nested.jar", f"{ROOT}/lib/evil.jar"],
         )
         for entries in cases:
             with self.subTest(entries=entries), tempfile.TemporaryDirectory() as directory:
@@ -355,6 +377,7 @@ class ArchiveTests(unittest.TestCase):
                         add_entry(bundle, entry, b"data")
                 with self.assertRaises(verifier.VerificationError):
                     verifier.extract_archive(archive, Path(directory) / "out")
+                self.assertFalse((Path(directory) / "out").exists())
 
 
     def test_archive_helper_preserves_raw_entry_names(self) -> None:
@@ -381,8 +404,27 @@ class EnvironmentTests(unittest.TestCase):
             self.assertEqual(environment["HOME"], str(home.resolve()))
             self.assertIn("-Djava.security.manager=allow", environment["JAVA_TOOL_OPTIONS"])
             self.assertIn(f"-Duser.home={home.resolve()}", environment["JAVA_TOOL_OPTIONS"])
+            self.assertIn(
+                "-Djava.util.prefs.PreferencesFactory=jgnash.util.prefs.MapPreferencesFactory",
+                environment["JAVA_TOOL_OPTIONS"],
+            )
             self.assertEqual(environment["JAVA_HOME"], str(java_home.resolve()))
             self.assertTrue(environment["PATH"].startswith(str(java_home.resolve() / "bin")))
+
+
+    def test_writes_preference_sentinel_under_isolated_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path, data = verifier.write_preference_sentinel(home)
+            self.assertEqual(path, home / ".java" / ".userPrefs" / "jgnash" / "prefs.xml")
+            self.assertEqual(path.read_bytes(), data)
+            self.assertIn(b'smoke-sentinel', data)
+            self.assertIn(b'host-preference-sentinel', data)
+            self.assertIn(
+                "java.util.prefs.PreferencesFactory",
+                verifier.FIRST_RUN_PROBE_SOURCE,
+            )
+            self.assertIn("prefsIsolated", verifier.FIRST_RUN_PROBE_SOURCE)
 
 
 class MainTests(unittest.TestCase):

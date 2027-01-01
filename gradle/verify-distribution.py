@@ -27,6 +27,7 @@ from first_run_probe import (
     FIRST_RUN_PROBE_JAR,
     FIRST_RUN_PROBE_SOURCE,
     parse_first_run_smoke,
+    write_preference_sentinel,
 )
 
 JAVAFX_MODULES = ("base", "controls", "fxml", "graphics", "media", "swing", "web")
@@ -178,6 +179,10 @@ def isolated_environment(home: Path, java_home: Path | None = None) -> dict[str,
         jvm_property("user.home", home),
         jvm_property("javafx.cachedir", cache),
         jvm_property("java.io.tmpdir", temporary),
+        jvm_property(
+            "java.util.prefs.PreferencesFactory",
+            "jgnash.util.prefs.MapPreferencesFactory",
+        ),
         "-Djava.awt.headless=true",
         "-Djava.security.manager=allow",
     ])
@@ -381,6 +386,15 @@ def verify_layout(root: Path, args: argparse.Namespace) -> dict:
             fail("Unix distribution is missing the jGnash launcher")
         if not os.access(launcher, os.X_OK) or not os.access(root / "bin/jgnash", os.X_OK):
             fail("Unix launcher scripts are not executable")
+        for script in ("jGnash", "bin/jgnash"):
+            data = (root / script).read_bytes()
+            if b"\r" in data:
+                fail(
+                    f"Unix entry point {script} contains CR characters; "
+                    "LF line endings are required"
+                )
+            if not data.startswith(b"#!"):
+                fail(f"Unix entry point {script} is missing a shebang")
         if (root / "jGnash.exe").exists():
             fail("Unix distribution must not contain the Windows launcher")
 
@@ -481,6 +495,7 @@ def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str)
         workspace = Path(directory)
         probe_home = workspace / "home"
         environment = isolated_environment(probe_home, java_home)
+        sentinel_path, sentinel_bytes = write_preference_sentinel(probe_home)
         source = workspace / f"{FIRST_RUN_PROBE_CLASS}.java"
         source.write_text(FIRST_RUN_PROBE_SOURCE, encoding="utf-8")
         classes = workspace / "classes"
@@ -526,6 +541,12 @@ def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str)
         for required in ("stageShowing", "scene", "menuBar", "tabViewPane", "statusBar"):
             if fields.get(required) != "true":
                 fail(f"offline first-run smoke did not confirm {required}: {detail}")
+        if fields.get("prefsIsolated") != "true":
+            fail(f"offline first-run smoke did not isolate preferences: {detail}")
+        if fields.get("prefsSentinel") != "none":
+            fail(f"offline first-run smoke read host preference sentinel: {detail}")
+        if not sentinel_path.is_file() or sentinel_path.read_bytes() != sentinel_bytes:
+            fail("offline first-run smoke modified the host preference sentinel")
         plugins = [entry for entry in fields.get("plugins", "").split(",") if entry]
         if plugins != [expected_plugin]:
             fail(

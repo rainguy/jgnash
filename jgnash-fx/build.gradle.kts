@@ -317,9 +317,9 @@ val buildWindowsLauncher = if (windowsHost) {
         workingDir = rootProject.file("rust-launcher")
         commandLine("cargo", "build", "--locked", "--release")
         inputs.files(
-            rootProject.fileTree("rust-launcher/src"),
-            rootProject.file("rust-launcher/Cargo.toml"),
-            rootProject.file("rust-launcher/Cargo.lock"),
+            rootProject.fileTree("rust-launcher") {
+                exclude("target/**")
+            },
         )
         outputs.file(rootProject.file("rust-launcher/target/release/jGnash.exe"))
         doFirst {
@@ -331,6 +331,22 @@ val buildWindowsLauncher = if (windowsHost) {
     }
 } else {
     null
+}
+val normalizedUnixLauncher = tasks.register("normalizeUnixLauncher") {
+    group = "distribution"
+    description = "Stages the Unix launcher with LF line endings"
+    val source = rootProject.file("jGnash")
+    val output = layout.buildDirectory.file("platform-launchers/jGnash")
+    inputs.file(source)
+    outputs.file(output)
+    doLast {
+        val text = source.readText(Charsets.UTF_8)
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val target = output.get().asFile
+        target.parentFile.mkdirs()
+        target.writeText(text, Charsets.UTF_8)
+    }
 }
 val platformRuntimeFilesByPlatform = mutableMapOf<String, ConfigurableFileCollection>()
 val platformDistributionTasks = NativePlatform.supported.associate { platform ->
@@ -365,6 +381,10 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
                 // extraction path is long. The lib directory is validated to hold
                 // exactly the bundled jars, so use Java's wildcard classpath.
                 script.writeText(pattern.replace(text) { """set CLASSPATH=%APP_HOME%\lib\*""" })
+            } else {
+                val script = startScriptsDirectory.resolve("jgnash")
+                val text = script.readText()
+                script.writeText(text.replace("\r\n", "\n").replace('\r', '\n'))
             }
         }
     }
@@ -419,7 +439,7 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
                     }
                 }
             } else {
-                from(rootProject.file("jGnash"))
+                from(normalizedUnixLauncher)
             }
             from("../mt940/build/libs") {
                 include("mt940-$jGnashVersion.jar")
@@ -572,14 +592,18 @@ if (nativePlatform == null) {
         "platform-distributions/${nativePlatform.id}-expected-jars.txt",
     ).get().asFile
     val hostRuntimeFiles = platformRuntimeFilesByPlatform.getValue(nativePlatform.id)
+    val expectedJarNames = hostRuntimeFiles.elements.map { locations ->
+        locations.map { location -> location.asFile.name }.sorted()
+    }
     val writeExpectedJars = tasks.register("writeExpectedDistributionJars") {
         group = "verification"
         description = "Writes the exact runtime JAR names expected in the ${nativePlatform.id} ZIP"
         dependsOn(applicationJar)
+        inputs.property("jarNames", expectedJarNames)
         outputs.file(expectedJarsFile)
         doLast {
             expectedJarsFile.parentFile.mkdirs()
-            val names = hostRuntimeFiles.files.map { it.name }.sorted()
+            val names = expectedJarNames.get()
             expectedJarsFile.writeText(names.joinToString("\n") + "\n")
         }
     }

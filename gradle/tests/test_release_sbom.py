@@ -135,6 +135,8 @@ class Fixture:
         include_windows_launcher: bool | None = None,
         include_unix_launcher: bool | None = None,
         extra_entries: dict[str, bytes] | None = None,
+        unix_launcher_data: bytes = b"#!/bin/sh\n",
+        unix_start_script_text: str | None = None,
     ) -> Path:
         classifier = CLASSIFIERS[target_id]
         windows = target_id == "windows-x64"
@@ -155,14 +157,17 @@ class Fixture:
             bundle.writestr(f"{root}/plugins/mt940-{VERSION}.jar", b"plugin")
             for document in sbom.REQUIRED_ROOT_DOCUMENTS:
                 bundle.writestr(f"{root}/{document}", b"document")
-            add_entry(bundle, f"{root}/bin/jgnash", start_script(classpath or lib, windows=False).encode("utf-8"), 0o755)
+            unix_script = unix_start_script_text if unix_start_script_text is not None else (
+                "#!/bin/sh\n" + start_script(classpath or lib, windows=False)
+            )
+            add_entry(bundle, f"{root}/bin/jgnash", unix_script.encode("utf-8"), 0o755)
             add_entry(bundle, f"{root}/bin/jgnash.bat", start_script(classpath or lib, windows=True).encode("utf-8"))
             if include_unix_launcher is None:
                 include_unix_launcher = not windows
             if include_windows_launcher is None:
                 include_windows_launcher = windows
             if include_unix_launcher:
-                add_entry(bundle, f"{root}/jGnash", b"#!/bin/sh\n", launcher_mode)
+                add_entry(bundle, f"{root}/jGnash", unix_launcher_data, launcher_mode)
             if include_windows_launcher:
                 data = self.launcher.read_bytes() if launcher_bytes is None else launcher_bytes
                 add_entry(bundle, f"{root}/jGnash.exe", data)
@@ -376,6 +381,45 @@ class InventoryTests(unittest.TestCase):
                 if "\\" in entry:
                     self.assertIn("backslash separator", str(caught.exception))
 
+    def test_rejects_win32_ambiguous_and_nested_entries(self) -> None:
+        cases = (
+            ({"lib/README.": b"x"}, "trailing dot or space"),
+            ({"lib/README ": b"x"}, "trailing dot or space"),
+            ({"lib/CON": b"x"}, "Windows reserved device name"),
+            ({"lib/con.txt": b"x"}, "Windows reserved device name"),
+            ({"lib/COM1.log": b"x"}, "Windows reserved device name"),
+            ({"lib/LPT9": b"x"}, "Windows reserved device name"),
+            ({"lib/NUL/data": b"x"}, "Windows reserved device name"),
+            ({"data/file.txt": b"x", "data/file.txt/nested.txt": b"x"}, "nested under file entry"),
+            ({"data/file.txt/nested.txt": b"x", "data/file.txt": b"x"}, "conflicts with nested entry"),
+        )
+        for extra_entries, message in cases:
+            with self.subTest(extra_entries=extra_entries), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                archive = fixture.create_zip("linux-x64", extra_entries=extra_entries)
+                with self.assertRaises(ValueError) as caught:
+                    sbom.inventory_zip(
+                        archive, fixture.target("linux-x64"), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
+                self.assertIn(message, str(caught.exception))
+
+    def test_rejects_crlf_and_shebang_less_unix_entry_points(self) -> None:
+        cases = (
+            {"unix_launcher_data": b"#!/usr/bin/env sh\r\nexec \"$0\"\r\n"},
+            {"unix_start_script_text": "#!/bin/sh\r\nCLASSPATH=$APP_HOME/lib/x.jar\r\n"},
+            {"unix_launcher_data": b"echo no shebang\n"},
+        )
+        for options in cases:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                archive = fixture.create_zip("linux-x64", **options)
+                with self.assertRaises(ValueError):
+                    sbom.inventory_zip(
+                        archive, fixture.target("linux-x64"), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
+
 
 class ArchivePathTests(unittest.TestCase):
     def test_raw_entry_name_prefers_stored_name_over_sanitized_filename(self) -> None:
@@ -390,9 +434,21 @@ class ArchivePathTests(unittest.TestCase):
         tracker.add("root/lib/file.jar")
         with self.assertRaises(ValueError):
             tracker.add("root/lib/FILE.jar")
-        for bad in ("root\\file", "C:evil", "/root/file", "root/./file", "root//file", ""):
+        for bad in (
+            "root\\file", "C:evil", "/root/file", "root/./file", "root//file", "",
+            "root/README.", "root/README ", "root/CON", "root/con.txt", "root/COM1.log",
+            "root/LPT9", "root/NUL/data",
+        ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sbom.ArchivePathTracker().add(bad)
+        for names in (
+            ("root/lib/evil.jar", "root/lib/evil.jar/nested.jar"),
+            ("root/lib/evil.jar/nested.jar", "root/lib/evil.jar"),
+        ):
+            tracker = sbom.ArchivePathTracker()
+            tracker.add(names[0])
+            with self.assertRaises(ValueError):
+                tracker.add(names[1])
 
 
 class InventoryModelTests(unittest.TestCase):

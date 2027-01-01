@@ -178,9 +178,13 @@ directories. The regular `assembleDist` and `distPlatformZips` tasks write
 classifiers.
 
 No prebuilt Windows launcher binary is tracked in the repository. On Windows,
-the build compiles `rust-launcher` with the locked Cargo graph
-(`cargo build --locked --release`) and packages that fresh `jGnash.exe` into the
-Windows ZIP. Building the Windows ZIP on a non-Windows host requires an
+the build compiles `rust-launcher` with the locked Cargo graph for the explicit
+`x86_64-pc-windows-msvc` target. Gradle passes `--target-dir` for the crate's
+`target` directory, so inherited settings such as `CARGO_TARGET_DIR` and
+`CARGO_BUILD_TARGET` cannot redirect the packaged binary. Staging and smoke
+verification use `rust-launcher/target/x86_64-pc-windows-msvc/release/jGnash.exe`;
+a missing executable fails the build instead of producing a ZIP without it.
+Building the Windows ZIP on a non-Windows host requires an
 explicit fresh launcher path with
 `-Pjgnash.windowsLauncher=<path to freshly built jGnash.exe>`; the staging task
 fails with guidance when the launcher is missing.
@@ -283,8 +287,10 @@ packages a freshly built `jGnash.exe` as described above.
 unit tests, and validates every stored path before extracting anything. The
 ZIP verifier and release SBOM both reject Windows-forbidden characters and
 device aliases in every component, as well as absolute paths, dot segments,
-trailing dots and spaces, case-insensitive duplicates, and entries nested under
-files. The layout validator compares the ZIP against the exact runtime JAR list produced by the Gradle
+and trailing dots and spaces. Both use Unicode-normalized, case-folded path
+keys to reject duplicates and entries nested under files, including composed and
+decomposed filename spellings that alias on macOS. The layout validator compares
+the ZIP against the exact runtime JAR list produced by the Gradle
 build, enforcing exact `lib/` and `plugins/` relative paths, the exact seven
 versioned JavaFX JARs for the target platform, no misplaced, extra, or
 case-variant JARs, no runtime bootloader content, bundled documents, scripts,

@@ -73,8 +73,10 @@ artifact: `lib/<name>.jar` entries must equal the expected runtime JAR set,
 must contain exactly its target platform's seven versioned JavaFX 21 classifier
 JARs with no foreign, misplaced, extra, or case-variant JARs. Archive paths are
 validated with Windows-aware rules (backslashes, drive prefixes, absolute
-paths, dot segments, and case-insensitive duplicates are rejected) before
-extraction. The verifiers also reject runtime bootloader content, mismatched
+paths and dot segments are rejected). Both consumers detect duplicate paths and
+file/descendant conflicts using case-folded, Unicode-normalized components
+before any extraction, while preserving the stored names for diagnostics and
+inventory. The verifiers also reject runtime bootloader content, mismatched
 start-script classpaths, missing documents, plugins, launchers, non-executable
 Unix launchers, and a Windows launcher whose hash differs from the fresh Cargo
 build. Both packaged formats perform an offline first-run smoke through the

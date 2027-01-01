@@ -2,13 +2,14 @@
 
 The validators reject paths that are unsafe or ambiguous on any supported host,
 including Windows separators, drive prefixes, dot segments, and entries that
-collide when compared case-insensitively.
+collide under case folding and Unicode canonical normalization.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Iterable
+from unicodedata import normalize
 import zipfile
 
 
@@ -43,7 +44,7 @@ def raw_entry_is_dir(info: zipfile.ZipInfo) -> bool:
 
 
 def parse_entry_name(name: str, *, directory: bool = False) -> tuple[str, ...]:
-    """Return the normalized path components for a ZIP entry name."""
+    """Validate a ZIP entry name and return its original path components."""
     if not name:
         raise ArchivePathError("empty ZIP entry name")
     if "\x00" in name:
@@ -99,8 +100,14 @@ def safe_extraction_target(destination: Path, parts: Iterable[str]) -> Path:
     return target
 
 
+def portable_component_key(part: str) -> str:
+    """Match canonically equivalent spellings on normalization-insensitive APFS."""
+    # Unicode canonical caseless matching normalizes on both sides of casefold.
+    return normalize("NFD", normalize("NFD", part).casefold())
+
+
 class ArchivePathTracker:
-    """Tracks entry names while rejecting duplicates across host case rules."""
+    """Rejects duplicate and conflicting entries across host filename rules."""
 
     def __init__(self) -> None:
         self._seen: dict[str, str] = {}
@@ -108,14 +115,18 @@ class ArchivePathTracker:
 
     def add(self, name: str, *, directory: bool = False) -> tuple[str, ...]:
         parts = parse_entry_name(name, directory=directory)
-        key = "/".join(parts).casefold()
+        # The canonical keys are only for comparison; keep raw names for
+        # diagnostics, inventory and extraction.
+        key_parts = tuple(map(portable_component_key, parts))
+        key = "/".join(key_parts)
         previous = self._seen.get(key)
         if previous is not None:
             raise ArchivePathError(
-                f"duplicate ZIP entry (case-insensitive): {name!r} conflicts with {previous!r}"
+                f"duplicate ZIP entry (case-insensitive, Unicode-normalized): "
+                f"{name!r} conflicts with {previous!r}"
             )
         for index in range(1, len(parts)):
-            ancestor_key = "/".join(parts[:index]).casefold()
+            ancestor_key = "/".join(key_parts[:index])
             ancestor = self._files.get(ancestor_key)
             if ancestor is not None:
                 raise ArchivePathError(

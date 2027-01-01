@@ -13,24 +13,26 @@ import org.gradle.api.tasks.bundling.Zip
 import org.gradle.jvm.application.tasks.CreateStartScripts
 import org.gradle.kotlin.dsl.register
 import java.io.File
+import java.nio.file.Files
 
 class PlatformDistributions(
     val archives: Map<String, TaskProvider<Zip>>,
     val expectedJars: ExpectedDistributionJars?,
+    val windowsLauncher: File?,
 )
 
 class ExpectedDistributionJars(val task: TaskProvider<Task>, val file: File)
 
 /**
  * Registers the production ZIP graph, including the manifest consumed by the
- * host smoke check. The native output path is an explicit input so TestKit can
- * use the same staging and Cargo tasks with a dependency-free host crate.
+ * host smoke check. TestKit can select its host Cargo target to exercise the
+ * same staging and Cargo tasks with a dependency-free fixture crate.
  */
 fun Project.registerPlatformDistributions(
     host: NativePlatform?,
     version: String,
     runtimeClasspathFiles: FileCollection,
-    windowsBinary: File = rootProject.file("rust-launcher/target/release/jGnash.exe"),
+    windowsCargoTarget: String = "x86_64-pc-windows-msvc",
 ): PlatformDistributions {
     val distributionDirectory = providers.gradleProperty("jgnash.distDir")
         .map { rootProject.file(it) }
@@ -39,21 +41,30 @@ fun Project.registerPlatformDistributions(
     val windowsHost = host?.isWindows == true
     val windowsLauncherOverride = providers.gradleProperty("jgnash.windowsLauncher")
         .map { rootProject.file(it) }
+    val rustLauncherDirectory = rootProject.file("rust-launcher")
+    val cargoTargetDirectory = rustLauncherDirectory.resolve("target")
+    val executableName = if ("-windows-" in windowsCargoTarget) "jGnash.exe" else "jGnash"
+    val windowsLauncher = cargoTargetDirectory.resolve("$windowsCargoTarget/release/$executableName")
     val buildWindowsLauncher = if (windowsHost) {
         tasks.register<Exec>("buildWindowsLauncher") {
             group = "distribution"
             description = "Builds the Windows Rust launcher with the locked Cargo graph"
-            workingDir = rootProject.file("rust-launcher")
-            commandLine("cargo", "build", "--locked", "--release")
-            inputs.files(
-                rootProject.fileTree("rust-launcher") {
-                    exclude("target/**")
-                },
+            workingDir = rustLauncherDirectory
+            // Command-line options take precedence over Cargo's environment and config.
+            commandLine(
+                "cargo", "build", "--locked", "--release",
+                "--target", windowsCargoTarget,
+                "--target-dir", cargoTargetDirectory.absolutePath,
             )
-            outputs.file(windowsBinary)
+            inputs.property("cargoTarget", windowsCargoTarget)
+            inputs.files(rootProject.fileTree(rustLauncherDirectory) { exclude("target/**") })
+            outputs.file(windowsLauncher)
             doFirst {
-                if (windowsBinary.exists()) {
-                    windowsBinary.delete()
+                Files.deleteIfExists(windowsLauncher.toPath())
+            }
+            doLast {
+                if (!windowsLauncher.isFile) {
+                    throw GradleException("Cargo did not produce the expected launcher: $windowsLauncher")
                 }
             }
         }
@@ -142,7 +153,12 @@ fun Project.registerPlatformDistributions(
                 if (platform.isWindows) {
                     if (windowsHost) {
                         dependsOn(buildWindowsLauncher!!)
-                        from(windowsBinary) {
+                        doFirst {
+                            if (!windowsLauncher.isFile) {
+                                throw GradleException("Cannot stage the missing Cargo launcher: $windowsLauncher")
+                            }
+                        }
+                        from(windowsLauncher) {
                             rename { "jGnash.exe" }
                         }
                     } else if (windowsLauncherOverride.isPresent) {
@@ -241,5 +257,5 @@ fun Project.registerPlatformDistributions(
         }
         ExpectedDistributionJars(writeExpectedJars, expectedJarsFile)
     }
-    return PlatformDistributions(platformDistributionTasks, manifest)
+    return PlatformDistributions(platformDistributionTasks, manifest, windowsLauncher.takeIf { windowsHost })
 }

@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from unicode_archive_cases import UNICODE_COLLISIONS
 from win32_archive_cases import WIN32_UNEXTRACTABLE_PATHS
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent.parent / ".github" / "security" / "release-sbom.py"
@@ -412,6 +413,18 @@ class InventoryTests(unittest.TestCase):
                 fixture = Fixture(Path(directory))
                 target = "windows-x64"
                 archive = fixture.create_zip(target, extra_entries={entry: b"data"})
+                with self.assertRaisesRegex(ValueError, message):
+                    sbom.inventory_zip(
+                        archive, fixture.target(target), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
+
+    def test_rejects_unicode_normalization_collisions(self) -> None:
+        for first, second, message in UNICODE_COLLISIONS:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                target = "macos-aarch64"
+                archive = fixture.create_zip(target, extra_entries={first: b"one", second: b"two"})
                 with self.assertRaisesRegex(ValueError, message):
                     sbom.inventory_zip(
                         archive, fixture.target(target), VERSION,

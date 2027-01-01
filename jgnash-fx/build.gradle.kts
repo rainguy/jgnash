@@ -400,6 +400,7 @@ if (nativePlatform == null) {
         "reports/native-image/${nativePlatform.id}-distribution.json",
     ).get().asFile
     val expectedJars = checkNotNull(platformDistributions.expectedJars)
+    val builtWindowsLauncher = platformDistributions.windowsLauncher
     val java21Home = extensions.getByType(JavaToolchainService::class.java).launcherFor {
         languageVersion.set(JavaLanguageVersion.of(21))
     }
@@ -410,6 +411,7 @@ if (nativePlatform == null) {
         val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
         inputs.file(distributionVerifier)
         inputs.file(expectedJars.file)
+        builtWindowsLauncher?.let { inputs.file(it) }
         doFirst {
             val command = mutableListOf(
                 pythonCommand,
@@ -424,12 +426,7 @@ if (nativePlatform == null) {
                 "--monocle-jar", monocleJar().absolutePath,
                 "--report", distributionReport.absolutePath,
             )
-            if (nativePlatform.isWindows) {
-                command += listOf(
-                    "--launcher-source",
-                    rootProject.file("rust-launcher/target/release/jGnash.exe").absolutePath,
-                )
-            }
+            builtWindowsLauncher?.let { command += listOf("--launcher-source", it.absolutePath) }
             commandLine(command)
         }
     }

@@ -21,8 +21,15 @@ class PackagingIncrementalityFunctionalTest {
     private val target = "windows-x64"
     private val version = "1.0"
     private val zipRoot = "jGnash-$version-$target"
-    private val cargoBinary = if (System.getProperty("os.name").startsWith("Windows")) "jGnash.exe" else "jGnash"
-    private val launcherPath = "rust-launcher/target/release/$cargoBinary"
+    private val cargoTarget by lazy {
+        val rustc = ProcessBuilder("rustc", "-vV").redirectErrorStream(true).start()
+        val version = rustc.inputStream.bufferedReader().use { it.readText() }
+        check(rustc.waitFor() == 0) { version }
+        version.lineSequence().single { it.startsWith("host: ") }.removePrefix("host: ").trim()
+    }
+    private val executableSuffix get() = if ("-windows-" in cargoTarget) ".exe" else ""
+    private val launcherPath get() = "rust-launcher/target/$cargoTarget/release/jGnash$executableSuffix"
+    private val redirectedTarget get() = projectDirectory.resolve("redirected cargo target")
 
     @Test
     fun `production ZIP graph restages renamed dependencies and rebuilt Cargo launcher without clean`() {
@@ -37,6 +44,7 @@ class PackagingIncrementalityFunctionalTest {
         assertEquals(TaskOutcome.SUCCESS, initial.task(":app:buildWindowsLauncher")?.outcome)
         assertRuntimeJars("lib-a-1.jar")
         val firstLauncher = assertPackagedLauncher("fixture-icon-version-one")
+        assertFalse(Files.exists(redirectedTarget), "Cargo must ignore the inherited target directory")
 
         // A basename change must invalidate the manifest even when the jar bytes are identical.
         Files.move(projectDirectory.resolve("app/jars/lib-a-1.jar"), projectDirectory.resolve("app/jars/lib-a-2.jar"))
@@ -67,7 +75,22 @@ class PackagingIncrementalityFunctionalTest {
         assertArrayEquals(rebuiltLauncher, assertPackagedLauncher("fixture-icon-version-two"))
     }
 
-    private fun writeFixture() {
+    @Test
+    fun `production ZIP graph fails when Cargo succeeds without the expected launcher`() {
+        writeFixture(binaryName = "unexpected-launcher")
+        writeText("rust-launcher/gnome-money.ico", "fixture-icon")
+
+        val failure = runner().buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, failure.task(":app:buildWindowsLauncher")?.outcome)
+        assertTrue(failure.output.contains("Cargo did not produce the expected launcher"))
+        assertTrue(Files.isRegularFile(projectDirectory.resolve(
+            "rust-launcher/target/$cargoTarget/release/unexpected-launcher$executableSuffix",
+        )), "Cargo compiled the fixture successfully")
+        assertFalse(Files.exists(projectDirectory.resolve("dist/jgnash-$version-$target-bin.zip")))
+    }
+
+    private fun writeFixture(binaryName: String = "jGnash") {
         writeText("settings.gradle.kts", """
             rootProject.name = "packaging-incrementality-fixture"
             include(":app", ":mt940")
@@ -84,7 +107,7 @@ class PackagingIncrementalityFunctionalTest {
             dependencies { runtimeOnly(fileTree("jars") { include("*.jar") }) }
             registerPlatformDistributions(
                 NativePlatform.windowsX64, version.toString(), configurations.runtimeClasspath.get(),
-                windowsBinary = rootProject.file("$launcherPath"),
+                windowsCargoTarget = "$cargoTarget",
             )
         """.trimIndent())
         writeText("mt940/build.gradle.kts", "plugins { java }; version = \"$version\"\n")
@@ -95,7 +118,7 @@ class PackagingIncrementalityFunctionalTest {
             edition = "2021"
 
             [[bin]]
-            name = "jGnash"
+            name = "$binaryName"
             path = "src/main.rs"
         """.trimIndent())
         writeText("rust-launcher/Cargo.lock", """
@@ -164,9 +187,9 @@ class PackagingIncrementalityFunctionalTest {
         .withProjectDir(projectDirectory.toFile())
         .withPluginClasspath()
         .withEnvironment(System.getenv().toMutableMap().apply {
-            remove("CARGO_BUILD_TARGET")
+            put("CARGO_BUILD_TARGET", "invalid-inherited-target")
             put("CARGO_NET_OFFLINE", "true")
-            put("CARGO_TARGET_DIR", projectDirectory.resolve("rust-launcher/target").toString())
+            put("CARGO_TARGET_DIR", redirectedTarget.toString())
         })
         .withArguments(
             ":app:writeExpectedDistributionJars", ":app:distZipWindowsX64", "-Pjgnash.distDir=dist",

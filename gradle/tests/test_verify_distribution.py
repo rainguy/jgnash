@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from unicode_archive_cases import UNICODE_COLLISIONS
 from win32_archive_cases import WIN32_UNEXTRACTABLE_PATHS
 
 VERIFIER_PATH = Path(__file__).resolve().parent.parent / "verify-distribution.py"
@@ -388,6 +389,19 @@ class ArchiveTests(unittest.TestCase):
                 with zipfile.ZipFile(archive, "w") as bundle:
                     add_entry(bundle, f"{ROOT}/README.adoc", b"valid entry first")
                     add_entry(bundle, f"{ROOT}/{entry}", b"data")
+                destination = Path(directory) / "out"
+                with self.assertRaisesRegex(verifier.VerificationError, message):
+                    verifier.extract_archive(archive, destination)
+                self.assertFalse(destination.exists())
+
+    def test_rejects_unicode_normalization_collisions_before_any_writes(self) -> None:
+        for first, second, message in UNICODE_COLLISIONS:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as directory:
+                archive = Path(directory) / "distribution.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    add_entry(bundle, f"{ROOT}/README.adoc", b"valid entry first")
+                    add_entry(bundle, f"{ROOT}/{first}", b"one")
+                    add_entry(bundle, f"{ROOT}/{second}", b"two")
                 destination = Path(directory) / "out"
                 with self.assertRaisesRegex(verifier.VerificationError, message):
                     verifier.extract_archive(archive, destination)

@@ -842,8 +842,10 @@ with locked Cargo and does not download any Rust crates.</p>
 <p>On Windows this produces <code>jgnash-&lt;version&gt;-linux-x64-bin.zip</code>,
 <code>jgnash-&lt;version&gt;-windows-x64-bin.zip</code>, and
 <code>jgnash-&lt;version&gt;-macos-aarch64-bin.zip</code> at the repository root using a freshly
-built Rust launcher. On Linux or macOS it produces the Linux and macOS ZIPs; to
-include the Windows ZIP on a non-Windows host, supply a freshly built launcher
+built Rust launcher. The Windows build targets x64 explicitly and fails if
+Cargo does not produce the launcher. On Linux or macOS it produces the Linux
+and macOS ZIPs. To include the Windows ZIP on a non-Windows host, supply a
+freshly built launcher
 with <code>-Pjgnash.windowsLauncher=&lt;path to jGnash.exe&gt;</code>. Each ZIP contains only its
 target platform&#8217;s JavaFX libraries and starts offline. Use
 <code>./gradlew :jgnash-fx:verifyPlatformDistribution</code> to verify the host archive

@@ -93,10 +93,11 @@ def build_tree(
         (root / document).write_text("document", encoding="utf-8")
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    (root / "jGnash").write_text("#!/usr/bin/env sh\nexec \"$0\"\n", encoding="utf-8")
-    (bin_dir / "jgnash").write_text(
-        "#!/usr/bin/env sh\n" + start_script_text(classpath_jars or jars, windows=False),
-        encoding="utf-8",
+    (root / "jGnash").write_bytes(b"#!/usr/bin/env sh\nexec \"$0\"\n")
+    (bin_dir / "jgnash").write_bytes(
+        ("#!/usr/bin/env sh\n" + start_script_text(classpath_jars or jars, windows=False)).encode(
+            "utf-8"
+        )
     )
     (bin_dir / "jgnash.bat").write_text(
         start_script_text(classpath_jars or jars, windows=True),
@@ -176,9 +177,8 @@ class LayoutTests(unittest.TestCase):
             root = Path(directory) / ROOT
             jars = build_tree(root)
             wrong = sorted(jars - {f"jgnash-fx-{VERSION}.jar"})
-            (root / "bin" / "jgnash").write_text(
-                "#!/usr/bin/env sh\n" + start_script_text(wrong, windows=False),
-                encoding="utf-8",
+            (root / "bin" / "jgnash").write_bytes(
+                ("#!/usr/bin/env sh\n" + start_script_text(wrong, windows=False)).encode("utf-8")
             )
             with self.assertRaises(verifier.VerificationError) as raised:
                 verifier.verify_layout(root, namespace())
@@ -244,9 +244,8 @@ class LayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ROOT
             build_tree(root)
-            (root / "bin" / "jgnash").write_text(
-                "#!/usr/bin/env sh\nCLASSPATH=$APP_HOME/lib/*\n",
-                encoding="utf-8",
+            (root / "bin" / "jgnash").write_bytes(
+                b"#!/usr/bin/env sh\nCLASSPATH=$APP_HOME/lib/*\n"
             )
             with self.assertRaises(verifier.VerificationError):
                 verifier.verify_layout(root, namespace())
@@ -286,14 +285,14 @@ class ExactLayoutTests(unittest.TestCase):
             root = workspace / ROOT
             jars = build_tree(root)
             expected_file = workspace / "expected.txt"
-            expected_file.write_text("\n".join(sorted(jars)) + "\n", encoding="utf-8")
+            expected_file.write_bytes(("\n".join(sorted(jars)) + "\n").encode("utf-8"))
             args = namespace()
             del args._expected_lib_jars
             args.expected_jars_file = expected_file
             layout = verifier.verify_layout(root, args)
             self.assertEqual(layout["libJars"], len(jars))
 
-            expected_file.write_text("lib/evil.jar\n", encoding="utf-8")
+            expected_file.write_bytes(b"lib/evil.jar\n")
             invalid = namespace()
             del invalid._expected_lib_jars
             invalid.expected_jars_file = expected_file

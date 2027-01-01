@@ -117,7 +117,7 @@ You will need to install a Java 21 OpenJDK distribution for jGnash to operate co
 == Download jGnash
 
 Download the release matching your operating system from the
-https://github.com/rainguy/jgnash/releases[GitHub releases page]. Each release
+https://github.com/rainguy/jgnash/releases[GitHub releases page]. Starting with https://github.com/rainguy/jgnash/releases/tag/3.7.8[3.7.8], each release
 publishes separate `jgnash-<version>-linux-x64-bin.zip`,
 `jgnash-<version>-windows-x64-bin.zip`, and
 `jgnash-<version>-macos-aarch64-bin.zip` archives with `.zip.sha256` checksums

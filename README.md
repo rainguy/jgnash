@@ -154,7 +154,7 @@ Note
 
 ## Download jGnash
 
-Download the release matching your operating system from the [GitHub releases page](https://github.com/rainguy/jgnash/releases). Each release publishes separate `jgnash-<version>-linux-x64-bin.zip`, `jgnash-<version>-windows-x64-bin.zip`, and `jgnash-<version>-macos-aarch64-bin.zip` archives with `.zip.sha256` checksums and CycloneDX SBOMs. Historic releases are available from the [jGnash Download Page](https://sourceforge.net/projects/jgnash/files/Active%20Stable%202.x/). <span class="image"><a href="https://sourceforge.net/projects/jgnash/files/latest/download" class="image"><img src="https://img.shields.io/sourceforge/dt/jgnash.svg" alt="Download button" /></a></span>
+Download the release matching your operating system from the [GitHub releases page](https://github.com/rainguy/jgnash/releases). Starting with [3.7.8](https://github.com/rainguy/jgnash/releases/tag/3.7.8), each release publishes separate `jgnash-<version>-linux-x64-bin.zip`, `jgnash-<version>-windows-x64-bin.zip`, and `jgnash-<version>-macos-aarch64-bin.zip` archives with `.zip.sha256` checksums and CycloneDX SBOMs. Historic releases are available from the [jGnash Download Page](https://sourceforge.net/projects/jgnash/files/Active%20Stable%202.x/). <span class="image"><a href="https://sourceforge.net/projects/jgnash/files/latest/download" class="image"><img src="https://img.shields.io/sourceforge/dt/jgnash.svg" alt="Download button" /></a></span>
 
 ## To Install jGnash
 

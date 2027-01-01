@@ -208,11 +208,23 @@ def plugin_activator(plugin_jar: Path) -> str:
     return ""
 
 
-def verify_start_script(name: str, text: str, expected_lib_jars: set[str], pattern: str, separator: str) -> None:
+def verify_start_script(
+    name: str,
+    text: str,
+    expected_lib_jars: set[str],
+    pattern: str,
+    separator: str,
+    *,
+    allow_wildcard: bool = False,
+) -> None:
     match = re.search(pattern, text, re.MULTILINE)
     if match is None:
         fail(f"start script has no classpath definition: {name}")
-    entries = [part.strip() for part in match.group(1).split(separator) if part.strip()]
+    raw = match.group(1).strip()
+    normalized = raw.replace("\\", "/").replace("%APP_HOME%", "$APP_HOME")
+    if allow_wildcard and normalized.strip('"') == "$APP_HOME/lib/*":
+        return
+    entries = [part.strip() for part in raw.split(separator) if part.strip()]
     expected = {f"$APP_HOME/lib/{jar}" for jar in expected_lib_jars}
     actual = {entry.replace("\\", "/").replace("%APP_HOME%", "$APP_HOME") for entry in entries}
     if actual != expected:
@@ -260,7 +272,9 @@ def verify_layout(root: Path, args: argparse.Namespace) -> dict:
         if script == "bin/jgnash":
             verify_start_script(script, text, jars, r"^CLASSPATH=(.+)$", ":")
         else:
-            verify_start_script(script, text, jars, r"^set CLASSPATH=(.+)$", ";")
+            verify_start_script(
+                script, text, jars, r"^set CLASSPATH=(.+)$", ";", allow_wildcard=True
+            )
 
     plugin_jar = root / "plugins" / f"mt940-{args.version}.jar"
     if not plugin_jar.is_file():

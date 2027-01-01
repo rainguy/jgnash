@@ -202,6 +202,29 @@ class LayoutTests(unittest.TestCase):
 
             self.assertEqual(layout["pluginActivator"], "net.bzzt.swift.mt940.Mt940Plugin")
 
+    def test_accepts_windows_wildcard_start_script_and_rejects_unix_wildcard(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / f"jGnash-{VERSION}-windows-x64"
+            jars = build_tree(root, classifier="win")
+            (root / "jGnash").unlink()
+            (root / "jGnash.exe").write_bytes(b"launcher")
+            (root / "bin" / "jgnash.bat").write_bytes(
+                b"set CLASSPATH=%APP_HOME%\\lib\\*\r\n"
+            )
+
+            verifier.verify_layout(root, namespace("windows-x64"))
+
+            self.assertIn(f"javafx-base-{JAVAFX_VERSION}-win.jar", jars)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ROOT
+            build_tree(root)
+            (root / "bin" / "jgnash").write_text(
+                "#!/usr/bin/env sh\nCLASSPATH=$APP_HOME/lib/*\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(verifier.VerificationError):
+                verifier.verify_layout(root, namespace())
+
 
 class ArchiveTests(unittest.TestCase):
     def test_extracts_entries_and_preserves_execute_bits(self) -> None:

@@ -116,11 +116,23 @@ def verify_app_jar_has_no_downloader(data: bytes, jail_name: str) -> None:
             raise ValueError(f"Runtime JavaFX downloader content remains in {jail_name}: {name}")
 
 
-def verify_start_script_text(name: str, text: str, expected_lib_jars: set[str], pattern: str, separator: str) -> None:
+def verify_start_script_text(
+    name: str,
+    text: str,
+    expected_lib_jars: set[str],
+    pattern: str,
+    separator: str,
+    *,
+    allow_wildcard: bool = False,
+) -> None:
     match = re.search(pattern, text, re.MULTILINE)
     if match is None:
         raise ValueError(f"Start script has no classpath definition: {name}")
-    entries = [part.strip() for part in match.group(1).split(separator) if part.strip()]
+    raw = match.group(1).strip()
+    normalized = raw.replace("\\", "/").replace("%APP_HOME%", "$APP_HOME")
+    if allow_wildcard and normalized.strip('"') == "$APP_HOME/lib/*":
+        return
+    entries = [part.strip() for part in raw.split(separator) if part.strip()]
     expected = {f"$APP_HOME/lib/{jar_name}" for jar_name in expected_lib_jars}
     actual = {
         entry.replace("\\", "/").replace("%APP_HOME%", "$APP_HOME")
@@ -244,7 +256,7 @@ def inventory_zip(
     )
     verify_start_script_text(
         "bin/jgnash.bat", script_texts["bin/jgnash.bat"], lib_jar_names,
-        r"^set CLASSPATH=(.+)$", ";"
+        r"^set CLASSPATH=(.+)$", ";", allow_wildcard=True
     )
 
     if not seen_jars:

@@ -307,6 +307,25 @@ class InventoryTests(unittest.TestCase):
                     jars, cargo_metadata(), fixture.launcher,
                 )
 
+    def test_windows_start_script_accepts_wildcard_only(self) -> None:
+        jars = {"jgnash-fx-3.7.8.jar", "jgnash-core-1.0.jar"}
+        sbom.verify_start_script_text(
+            "bin/jgnash.bat",
+            "set CLASSPATH=%APP_HOME%\\lib\\*\r\n",
+            jars,
+            r"^set CLASSPATH=(.+)$",
+            ";",
+            allow_wildcard=True,
+        )
+        with self.assertRaises(ValueError):
+            sbom.verify_start_script_text(
+                "bin/jgnash.bat",
+                "set CLASSPATH=%APP_HOME%\\lib\\*\r\n",
+                jars,
+                r"^set CLASSPATH=(.+)$",
+                ";",
+            )
+
     def test_rejects_non_executable_unix_launcher(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(Path(directory))

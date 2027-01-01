@@ -246,8 +246,12 @@ non-JavaFX dependency JARs, exactly that platform's seven JavaFX 21 classifier
 JARs and native libraries, the shipped `mt940` plugin, the manual, changelog
 and README documents, the platform launcher (`jGnash` for Unix targets,
 `jGnash.exe` for Windows), and generated `bin/jgnash` and `bin/jgnash.bat`
-start scripts whose classpath is limited to the bundled JARs. No archive
-contains JavaFX classifiers for another platform.
+start scripts whose classpath is limited to the bundled JARs. The Unix script
+lists each bundled JAR explicitly; the Windows script uses the
+`%APP_HOME%\lib\*` wildcard because `cmd.exe` rejects the expanded explicit
+classpath when the extraction path is long, and the archive verifier checks
+that `lib` contains exactly the expected JAR set. No archive contains JavaFX
+classifiers for another platform.
 
 ```shell
 ./gradlew :jgnash-fx:distPlatformZips --warning-mode fail

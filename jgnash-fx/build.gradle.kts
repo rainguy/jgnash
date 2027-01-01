@@ -306,13 +306,29 @@ val platformDistributionTasks = NativePlatform.supported.associate { platform ->
         applicationJar,
     )
 
+    val startScriptsDirectory = layout.buildDirectory
+        .dir("platform-scripts/${platform.id}").get().asFile
     val platformStartScripts = tasks.register<CreateStartScripts>("startScripts$platformName") {
         group = "distribution"
         description = "Generates start scripts for the ${platform.id} distribution"
         applicationName = "jgnash"
         mainClass.set("jgnash.app.jGnash")
         classpath = platformRuntimeFiles
-        outputDir = layout.buildDirectory.dir("platform-scripts/${platform.id}").get().asFile
+        outputDir = startScriptsDirectory
+        doLast {
+            if (platform.isWindows) {
+                val script = startScriptsDirectory.resolve("jgnash.bat")
+                val text = script.readText()
+                val pattern = Regex("""(?m)^set CLASSPATH=.*$""")
+                check(pattern.containsMatchIn(text)) {
+                    "jgnash.bat does not contain a CLASSPATH setting"
+                }
+                // cmd.exe rejects the fully expanded explicit classpath once the
+                // extraction path is long. The lib directory is validated to hold
+                // exactly the bundled jars, so use Java's wildcard classpath.
+                script.writeText(pattern.replace(text) { """set CLASSPATH=%APP_HOME%\lib\*""" })
+            }
+        }
     }
 
     val stageDirectory = layout.buildDirectory.dir("platform-distributions/${platform.id}")

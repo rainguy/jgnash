@@ -167,7 +167,7 @@ class Fixture:
                 data = self.launcher.read_bytes() if launcher_bytes is None else launcher_bytes
                 add_entry(bundle, f"{root}/jGnash.exe", data)
             for name, data in (extra_entries or {}).items():
-                bundle.writestr(f"{root}/{name}", data)
+                add_entry(bundle, f"{root}/{name}", data)
         return archive
 
     def target(self, target_id: str) -> dict:
@@ -368,14 +368,23 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
                 fixture = Fixture(Path(directory))
                 archive = fixture.create_zip("linux-x64", extra_entries={entry: b"x"})
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as caught:
                     sbom.inventory_zip(
                         archive, fixture.target("linux-x64"), VERSION,
                         fixture.jars(), cargo_metadata(), fixture.launcher,
                     )
+                if "\\" in entry:
+                    self.assertIn("backslash separator", str(caught.exception))
 
 
 class ArchivePathTests(unittest.TestCase):
+    def test_raw_entry_name_prefers_stored_name_over_sanitized_filename(self) -> None:
+        info = zipfile.ZipInfo("root/README.adoc")
+        info.orig_filename = "root\\README.adoc"
+        info.filename = "root/README.adoc"
+        self.assertEqual(sbom.raw_entry_name(info), "root\\README.adoc")
+        self.assertFalse(sbom.raw_entry_is_dir(info))
+
     def test_rejects_ambiguous_paths_and_case_collisions(self) -> None:
         tracker = sbom.ArchivePathTracker()
         tracker.add("root/lib/file.jar")

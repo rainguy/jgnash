@@ -15,7 +15,13 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from archive_paths import ArchivePathError, ArchivePathTracker, safe_extraction_target
+from archive_paths import (
+    ArchivePathError,
+    ArchivePathTracker,
+    raw_entry_is_dir,
+    raw_entry_name,
+    safe_extraction_target,
+)
 from first_run_probe import (
     FIRST_RUN_PROBE_CLASS,
     FIRST_RUN_PROBE_JAR,
@@ -198,11 +204,13 @@ def extract_archive(archive: Path, destination: Path) -> Path:
     entries: list[tuple[zipfile.ZipInfo, Path]] = []
     with zipfile.ZipFile(archive) as bundle:
         for info in bundle.infolist():
+            name = raw_entry_name(info)
+            is_dir = raw_entry_is_dir(info)
             try:
-                parts = tracker.add(info.filename, directory=info.is_dir())
+                parts = tracker.add(name, directory=is_dir)
             except ArchivePathError as error:
                 fail(str(error))
-            if info.is_dir():
+            if is_dir:
                 continue
             try:
                 target = safe_extraction_target(destination, parts)

@@ -357,6 +357,19 @@ class ArchiveTests(unittest.TestCase):
                     verifier.extract_archive(archive, Path(directory) / "out")
 
 
+    def test_archive_helper_preserves_raw_entry_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "distribution.zip"
+            raw = f"{ROOT}\\README.adoc"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                add_entry(bundle, raw, b"data")
+            with zipfile.ZipFile(archive) as bundle:
+                infos = bundle.infolist()
+            self.assertEqual([info.orig_filename for info in infos], [raw])
+            self.assertEqual(verifier.raw_entry_name(infos[0]), raw)
+            self.assertFalse(verifier.raw_entry_is_dir(infos[0]))
+
+
 class EnvironmentTests(unittest.TestCase):
     def test_isolated_environment_isolates_home_cache_and_java_home(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

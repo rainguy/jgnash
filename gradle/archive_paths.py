@@ -9,10 +9,28 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Iterable
+import zipfile
 
 
 class ArchivePathError(ValueError):
     """Raised when a ZIP entry name is unsafe or ambiguous."""
+
+
+def raw_entry_name(info: zipfile.ZipInfo) -> str:
+    """Return the exact stored ZIP entry name.
+
+    Python's :mod:`zipfile` rewrites ``os.sep`` to ``/`` in
+    :attr:`ZipInfo.filename` on hosts where the separator is a backslash.  The
+    unmodified archive name is preserved in ``orig_filename``, so validation
+    must inspect that field to reject unsafe separators on every host.
+    """
+    original = getattr(info, "orig_filename", None)
+    return info.filename if original is None else original
+
+
+def raw_entry_is_dir(info: zipfile.ZipInfo) -> bool:
+    """Return whether the raw stored entry name represents a directory."""
+    return raw_entry_name(info).endswith("/")
 
 
 def parse_entry_name(name: str, *, directory: bool = False) -> tuple[str, ...]:

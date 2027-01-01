@@ -13,7 +13,12 @@ from zipfile import ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "gradle"))
-from archive_paths import ArchivePathError, ArchivePathTracker
+from archive_paths import (
+    ArchivePathError,
+    ArchivePathTracker,
+    raw_entry_is_dir,
+    raw_entry_name,
+)
 
 JAVAFX_MODULES = frozenset({"base", "controls", "fxml", "graphics", "media", "swing", "web"})
 JAVAFX_CLASSIFIERS = frozenset({"linux", "win", "mac-aarch64"})
@@ -228,20 +233,22 @@ def inventory_zip(
     with ZipFile(archive) as bundle:
         infos = bundle.infolist()
         for info in infos:
+            name = raw_entry_name(info)
+            is_dir = raw_entry_is_dir(info)
             try:
-                parts = tracker.add(info.filename, directory=info.is_dir())
+                parts = tracker.add(name, directory=is_dir)
             except ArchivePathError as error:
                 raise ValueError(str(error)) from error
             if parts[0] != root_directory:
-                raise ValueError(f"Unexpected ZIP top-level entry: {info.filename}")
-            if info.is_dir():
+                raise ValueError(f"Unexpected ZIP top-level entry: {name}")
+            if is_dir:
                 continue
             if len(parts) < 2:
-                raise ValueError(f"Unexpected ZIP entry: {info.filename}")
+                raise ValueError(f"Unexpected ZIP entry: {name}")
             relative = PurePosixPath(*parts[1:])
             relative_text = relative.as_posix()
             if "bootloader" in relative_text.lower():
-                raise ValueError(f"Unexpected bootloader content in ZIP: {info.filename}")
+                raise ValueError(f"Unexpected bootloader content in ZIP: {name}")
             if relative_text in relative_paths:
                 raise ValueError(f"Duplicate relative ZIP entry: {relative_text}")
             relative_paths.add(relative_text)
@@ -254,7 +261,7 @@ def inventory_zip(
             component = {
                 "type": "file",
                 "name": relative_text,
-                "bom-ref": info.filename,
+                "bom-ref": name,
             }
             relative_lower = relative_text.lower()
             if relative_lower.endswith(".jar"):

@@ -175,8 +175,15 @@ class LayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ROOT
             build_tree(root, executable=False)
-            with self.assertRaises(verifier.VerificationError):
-                verifier.verify_layout(root, namespace())
+            if os.name == "nt":
+                # Windows os.access always reports existing files as executable;
+                # simulate the POSIX permission result for this layout check.
+                with mock.patch.object(verifier.os, "access", return_value=False):
+                    with self.assertRaises(verifier.VerificationError):
+                        verifier.verify_layout(root, namespace())
+            else:
+                with self.assertRaises(verifier.VerificationError):
+                    verifier.verify_layout(root, namespace())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ROOT
             build_tree(root)

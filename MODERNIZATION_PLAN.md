@@ -743,6 +743,8 @@ The 3.7.5 baseline merged each module’s own lanes with `jgnash-tests` executio
 
 Status: **In review** — implementation removes the runtime downloader and restart contract, builds per-platform transitional ZIPs alongside native application images, builds the Windows launcher freshly on Windows instead of tracking a prebuilt binary, enforces exact archive and JAR layouts with Windows-safe path validation, and verifies an actual offline first-run application window through the packaged entry points on every supported target; independent review, merge, and 3.7.8 release verification are pending.
 
+[PR #43](https://github.com/rainguy/jgnash/pull/43) tracks the current verification and review evidence. The round-3 follow-up rejects Windows-forbidden ZIP path components in both archive consumers before extraction, covers temporary paths with spaces, verifies a readable file-backed Java Preferences sentinel on Linux without seeding Windows or macOS preferences, and tests incremental manifest/ZIP/launcher updates through the production Gradle task registrations with locked Cargo. The fixes await independent round-4 review; no merge or release is recorded.
+
 - Replace first-run dependency download with platform-specific packaged images.
 - Remove `BootLoader` download and MD5 verification behavior.
 - Remove the restart-on-first-launch contract.

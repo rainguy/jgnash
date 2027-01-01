@@ -815,8 +815,9 @@ communication and unit tests are performed to prevent regressions.
 for discovery and troubleshooting.</p>
 </div>
 <div class="paragraph">
-<p><em>If you are building with a recent 64bit Linux system, you may need to enable Multilib/32 Bit support capabilities.
-Otherwise, the Gradle build may fail when building the windows executables.</em></p>
+<p>The full Gradle <code>check</code> gate also requires Rust and Cargo on <code>PATH</code> for the
+packaging regression test. The test builds a small dependency-free fixture
+with locked Cargo and does not download any Rust crates.</p>
 </div>
 <div class="paragraph">
 <p>To create the per-platform distribution ZIPs, start at the main directory and run the Gradle packaging task:</p>

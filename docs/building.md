@@ -9,6 +9,12 @@ native-image verifier unit tests run by `check`, `verifyNativeImage`, and
 and `python` on Windows on `PATH`; `checkNativeImagePython` emits installation
 guidance if the interpreter is missing or too old.
 
+Rust and Cargo must be on `PATH` for `build-logic:test` (also run by `check`).
+The packaging regression uses the same Gradle task registrations as the
+release build. It uses a dependency-free Rust fixture and locked, offline Cargo
+on every host, then verifies the generated manifest, staged launcher, and ZIP
+after a runtime JAR rename and a resource change without running `clean`.
+
 ## Java toolchain behavior
 
 The root build declares a Java 21 toolchain for every Java project. This means:
@@ -274,10 +280,11 @@ packages a freshly built `jGnash.exe` as described above.
 ```
 
 `verifyPlatformDistribution` builds the host platform's ZIP, runs the verifier
-unit tests, and validates the archive with host-aware path checks before
-extracting anything: backslash separators, drive prefixes, absolute paths, dot
-segments, and case-insensitive duplicates are rejected. The layout validator
-compares the ZIP against the exact runtime JAR list produced by the Gradle
+unit tests, and validates every stored path before extracting anything. The
+ZIP verifier and release SBOM both reject Windows-forbidden characters and
+device aliases in every component, as well as absolute paths, dot segments,
+trailing dots and spaces, case-insensitive duplicates, and entries nested under
+files. The layout validator compares the ZIP against the exact runtime JAR list produced by the Gradle
 build, enforcing exact `lib/` and `plugins/` relative paths, the exact seven
 versioned JavaFX JARs for the target platform, no misplaced, extra, or
 case-variant JARs, no runtime bootloader content, bundled documents, scripts,
@@ -287,8 +294,14 @@ denied to confirm jGnash, JavaFX, Glass, and the bundled plugin load offline.
 A second isolated run starts the packaged application entry point
 (`jgnash.app.jGnash`) on the headless Monocle JavaFX platform with network
 access denied and confirms the first-run window, menu bar, tab view, status
-bar, and bundled plugin appear before a clean exit. On Windows the packaged
-`jGnash.exe` hash is matched to the freshly built Rust launcher, and both
+bar, and bundled plugin appear before a clean exit. Both this check and the
+native-image first-run check require the actual in-memory preference backend.
+On Linux the verifier first seeds a sentinel through Java Preferences and
+checks that a fresh JVM with the default backend can read it from the temporary
+home. The smoke must not read or modify that sentinel. On Windows and macOS the
+verifier does not seed the OS-native preference store; the in-memory backend
+assertion still applies. The packaged `jGnash.exe` hash is matched to the freshly
+built Rust launcher, and both
 `jGnash.exe` and `bin/jgnash.bat` are exercised with `--version` and `--help`;
 Unix launchers run the extracted `jGnash` script. All launchers reject the
 removed `--bypassBootloader` option. The report is written to

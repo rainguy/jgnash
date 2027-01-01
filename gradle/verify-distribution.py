@@ -26,8 +26,10 @@ from first_run_probe import (
     FIRST_RUN_PROBE_CLASS,
     FIRST_RUN_PROBE_JAR,
     FIRST_RUN_PROBE_SOURCE,
+    PreferenceSentinelError,
     parse_first_run_smoke,
-    write_preference_sentinel,
+    seed_preference_sentinel,
+    verify_preference_sentinel,
 )
 
 JAVAFX_MODULES = ("base", "controls", "fxml", "graphics", "media", "swing", "web")
@@ -495,7 +497,7 @@ def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str)
         workspace = Path(directory)
         probe_home = workspace / "home"
         environment = isolated_environment(probe_home, java_home)
-        sentinel_path, sentinel_bytes = write_preference_sentinel(probe_home)
+        sentinel = seed_preference_sentinel(java_home, workspace, probe_home)
         source = workspace / f"{FIRST_RUN_PROBE_CLASS}.java"
         source.write_text(FIRST_RUN_PROBE_SOURCE, encoding="utf-8")
         classes = workspace / "classes"
@@ -545,8 +547,7 @@ def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str)
             fail(f"offline first-run smoke did not isolate preferences: {detail}")
         if fields.get("prefsSentinel") != "none":
             fail(f"offline first-run smoke read host preference sentinel: {detail}")
-        if not sentinel_path.is_file() or sentinel_path.read_bytes() != sentinel_bytes:
-            fail("offline first-run smoke modified the host preference sentinel")
+        preferences = verify_preference_sentinel(sentinel)
         plugins = [entry for entry in fields.get("plugins", "").split(",") if entry]
         if plugins != [expected_plugin]:
             fail(
@@ -561,7 +562,7 @@ def verify_first_run(root: Path, args: argparse.Namespace, expected_plugin: str)
         network = fields.get("networkDenied", "unknown")
     return (
         f"offline first-run smoke showed the application window with plugin "
-        f"{expected_plugin} (networkDenied={network})"
+        f"{expected_plugin} (networkDenied={network}; {preferences})"
     )
 
 
@@ -672,7 +673,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except VerificationError as error:
+    except (VerificationError, PreferenceSentinelError) as error:
         raise SystemExit(f"Distribution verification failed: {error}")
     except subprocess.TimeoutExpired as exception:
         raise SystemExit(f"Distribution verification failed: timed out running {exception.cmd}")

@@ -14,6 +14,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from win32_archive_cases import WIN32_UNEXTRACTABLE_PATHS
+
 SCRIPT_PATH = Path(__file__).resolve().parent.parent.parent / ".github" / "security" / "release-sbom.py"
 SPEC = importlib.util.spec_from_file_location("release_sbom", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
@@ -403,6 +405,18 @@ class InventoryTests(unittest.TestCase):
                         fixture.jars(), cargo_metadata(), fixture.launcher,
                     )
                 self.assertIn(message, str(caught.exception))
+
+    def test_rejects_win32_unextractable_entries(self) -> None:
+        for entry, message in WIN32_UNEXTRACTABLE_PATHS:
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                target = "windows-x64"
+                archive = fixture.create_zip(target, extra_entries={entry: b"data"})
+                with self.assertRaisesRegex(ValueError, message):
+                    sbom.inventory_zip(
+                        archive, fixture.target(target), VERSION,
+                        fixture.jars(), cargo_metadata(), fixture.launcher,
+                    )
 
     def test_rejects_crlf_and_shebang_less_unix_entry_points(self) -> None:
         cases = (

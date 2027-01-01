@@ -14,6 +14,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from win32_archive_cases import WIN32_UNEXTRACTABLE_PATHS
+
 VERIFIER_PATH = Path(__file__).resolve().parent.parent / "verify-distribution.py"
 SPEC = importlib.util.spec_from_file_location("verify_distribution", VERIFIER_PATH)
 assert SPEC is not None and SPEC.loader is not None
@@ -379,6 +381,18 @@ class ArchiveTests(unittest.TestCase):
                 self.assertFalse((Path(directory) / "out").exists())
 
 
+    def test_rejects_win32_unextractable_entries_before_any_writes(self) -> None:
+        for entry, message in WIN32_UNEXTRACTABLE_PATHS:
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                archive = Path(directory) / "distribution.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    add_entry(bundle, f"{ROOT}/README.adoc", b"valid entry first")
+                    add_entry(bundle, f"{ROOT}/{entry}", b"data")
+                destination = Path(directory) / "out"
+                with self.assertRaisesRegex(verifier.VerificationError, message):
+                    verifier.extract_archive(archive, destination)
+                self.assertFalse(destination.exists())
+
     def test_archive_helper_preserves_raw_entry_names(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "distribution.zip"
@@ -395,35 +409,30 @@ class ArchiveTests(unittest.TestCase):
 class EnvironmentTests(unittest.TestCase):
     def test_isolated_environment_isolates_home_cache_and_java_home(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "home"
-            java_home = Path(directory) / "jdk"
+            for name in ("home", "home with spaces"):
+                with self.subTest(name=name):
+                    home = (Path(directory) / name).resolve()
+                    java_home = (Path(directory) / "jdk").resolve()
+                    environment = verifier.isolated_environment(home, java_home)
+                    options = environment["JAVA_TOOL_OPTIONS"]
+                    expected = f'"{home}"' if any(c.isspace() for c in str(home)) else str(home)
 
-            environment = verifier.isolated_environment(home, java_home)
+                    self.assertEqual(environment["HOME"], str(home))
+                    self.assertIn("-Djava.security.manager=allow", options)
+                    self.assertIn(f"-Duser.home={expected} ", options)
+                    self.assertIn(
+                        "-Djava.util.prefs.PreferencesFactory=jgnash.util.prefs.MapPreferencesFactory",
+                        options,
+                    )
+                    self.assertEqual(environment["JAVA_HOME"], str(java_home))
+                    self.assertTrue(environment["PATH"].startswith(str(java_home / "bin")))
 
-            self.assertEqual(environment["HOME"], str(home.resolve()))
-            self.assertIn("-Djava.security.manager=allow", environment["JAVA_TOOL_OPTIONS"])
-            self.assertIn(f"-Duser.home={home.resolve()}", environment["JAVA_TOOL_OPTIONS"])
-            self.assertIn(
-                "-Djava.util.prefs.PreferencesFactory=jgnash.util.prefs.MapPreferencesFactory",
-                environment["JAVA_TOOL_OPTIONS"],
-            )
-            self.assertEqual(environment["JAVA_HOME"], str(java_home.resolve()))
-            self.assertTrue(environment["PATH"].startswith(str(java_home.resolve() / "bin")))
-
-
-    def test_writes_preference_sentinel_under_isolated_home(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            path, data = verifier.write_preference_sentinel(home)
-            self.assertEqual(path, home / ".java" / ".userPrefs" / "jgnash" / "prefs.xml")
-            self.assertEqual(path.read_bytes(), data)
-            self.assertIn(b'smoke-sentinel', data)
-            self.assertIn(b'host-preference-sentinel', data)
-            self.assertIn(
-                "java.util.prefs.PreferencesFactory",
-                verifier.FIRST_RUN_PROBE_SOURCE,
-            )
-            self.assertIn("prefsIsolated", verifier.FIRST_RUN_PROBE_SOURCE)
+    def test_jvm_property_quotes_only_when_needed(self) -> None:
+        self.assertEqual(verifier.jvm_property("user.home", Path("home")), "-Duser.home=home")
+        self.assertEqual(
+            verifier.jvm_property("user.home", Path("home with spaces")),
+            '-Duser.home="home with spaces"',
+        )
 
 
 class MainTests(unittest.TestCase):

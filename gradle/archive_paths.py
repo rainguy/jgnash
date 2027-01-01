@@ -16,10 +16,12 @@ class ArchivePathError(ValueError):
     """Raised when a ZIP entry name is unsafe or ambiguous."""
 
 
+# Separators are handled before checking components. A colon also covers drive
+# prefixes and alternate data streams.
+WINDOWS_FORBIDDEN_CHARACTERS = frozenset('<>:"|?*')
 WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
+    *(f"{device}{index}" for device in ("COM", "LPT") for index in "0123456789¹²³"),
 })
 
 
@@ -68,12 +70,13 @@ def parse_entry_name(name: str, *, directory: bool = False) -> tuple[str, ...]:
             raise ArchivePathError(
                 f"trailing dot or space in ZIP entry component: {name!r}"
             )
-        if part.split(".", 1)[0].upper() in WINDOWS_RESERVED_DEVICE_NAMES:
-            raise ArchivePathError(
-                f"Windows reserved device name in ZIP entry: {name!r}"
-            )
-        if ":" in part:
-            raise ArchivePathError(f"drive or stream prefix in ZIP entry: {name!r}")
+        if any(character in WINDOWS_FORBIDDEN_CHARACTERS or ord(character) < 32
+               or character == "\x7f" for character in part):
+            raise ArchivePathError(f"Win32-forbidden character in ZIP entry: {name!r}")
+        # Win32 recognizes a device alias even with an extension and spaces
+        # between the device basename and its first dot (for example NUL .txt).
+        if part.partition(".")[0].rstrip(" ").upper() in WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ArchivePathError(f"Windows reserved device name in ZIP entry: {name!r}")
     return parts
 
 

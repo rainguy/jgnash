@@ -1,15 +1,14 @@
 import edu.sc.seis.macAppBundle.MacAppBundlePluginExtension
 import jgnash.buildlogic.JpackageToolchain
 import jgnash.buildlogic.NativePlatform
+import jgnash.buildlogic.registerPlatformDistributions
 import org.gradle.api.attributes.Attribute
-import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.bundling.Zip
 import org.gradle.api.tasks.testing.Test
-import org.gradle.jvm.application.tasks.CreateStartScripts
 import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.jvm.toolchain.JavaToolchainService
 
@@ -297,199 +296,11 @@ tasks.withType<Test>().configureEach {
     systemProperty("jgnash.test.javafx.version", libs.versions.javafx.get())
 }
 
-// Transitional per-platform distributions. Each ZIP bundles the supported
-// platform's JavaFX classifier JARs so the application never downloads
-// executable dependencies at runtime. Native application images remain the
-// long-term packaged target; these platform ZIPs are the transitional format
-// until the packaged-runtime cutover is complete.
-val distributionDirectory = providers.gradleProperty("jgnash.distDir")
-    .map { rootProject.file(it) }
-    .orElse(rootDir)
-val applicationJar = tasks.named("jar")
-val runtimeClasspathFiles = configurations.runtimeClasspath.get()
-val windowsHost = nativePlatform?.isWindows == true
-val windowsLauncherOverride = providers.gradleProperty("jgnash.windowsLauncher")
-    .map { rootProject.file(it) }
-val buildWindowsLauncher = if (windowsHost) {
-    tasks.register<Exec>("buildWindowsLauncher") {
-        group = "distribution"
-        description = "Builds the Windows Rust launcher with the locked Cargo graph"
-        workingDir = rootProject.file("rust-launcher")
-        commandLine("cargo", "build", "--locked", "--release")
-        inputs.files(
-            rootProject.fileTree("rust-launcher") {
-                exclude("target/**")
-            },
-        )
-        outputs.file(rootProject.file("rust-launcher/target/release/jGnash.exe"))
-        doFirst {
-            val binary = rootProject.file("rust-launcher/target/release/jGnash.exe")
-            if (binary.exists()) {
-                binary.delete()
-            }
-        }
-    }
-} else {
-    null
-}
-val normalizedUnixLauncher = tasks.register("normalizeUnixLauncher") {
-    group = "distribution"
-    description = "Stages the Unix launcher with LF line endings"
-    val source = rootProject.file("jGnash")
-    val output = layout.buildDirectory.file("platform-launchers/jGnash")
-    inputs.file(source)
-    outputs.file(output)
-    doLast {
-        val text = source.readText(Charsets.UTF_8)
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-        val target = output.get().asFile
-        target.parentFile.mkdirs()
-        target.writeText(text, Charsets.UTF_8)
-    }
-}
-val platformRuntimeFilesByPlatform = mutableMapOf<String, ConfigurableFileCollection>()
-val platformDistributionTasks = NativePlatform.supported.associate { platform ->
-    val platformName = platform.id.split("-").joinToString("") { part ->
-        part.replaceFirstChar { it.uppercase() }
-    }
-    val distributionRoot = "jGnash-$jGnashVersion-${platform.id}"
-    val platformRuntimeFiles = files(
-        runtimeClasspathFiles.filter { !platform.isForeignJavaFxJar(it.name) },
-        applicationJar,
-    )
-    platformRuntimeFilesByPlatform[platform.id] = platformRuntimeFiles
-
-    val startScriptsDirectory = layout.buildDirectory
-        .dir("platform-scripts/${platform.id}").get().asFile
-    val platformStartScripts = tasks.register<CreateStartScripts>("startScripts$platformName") {
-        group = "distribution"
-        description = "Generates start scripts for the ${platform.id} distribution"
-        applicationName = "jgnash"
-        mainClass.set("jgnash.app.jGnash")
-        classpath = platformRuntimeFiles
-        outputDir = startScriptsDirectory
-        doLast {
-            if (platform.isWindows) {
-                val script = startScriptsDirectory.resolve("jgnash.bat")
-                val text = script.readText()
-                val pattern = Regex("""(?m)^set CLASSPATH=.*$""")
-                check(pattern.containsMatchIn(text)) {
-                    "jgnash.bat does not contain a CLASSPATH setting"
-                }
-                // cmd.exe rejects the fully expanded explicit classpath once the
-                // extraction path is long. The lib directory is validated to hold
-                // exactly the bundled jars, so use Java's wildcard classpath.
-                script.writeText(pattern.replace(text) { """set CLASSPATH=%APP_HOME%\lib\*""" })
-            } else {
-                val script = startScriptsDirectory.resolve("jgnash")
-                val text = script.readText()
-                script.writeText(text.replace("\r\n", "\n").replace('\r', '\n'))
-            }
-        }
-    }
-
-    val stageDirectory = layout.buildDirectory.dir("platform-distributions/${platform.id}")
-    val stageDistribution = tasks.register<Sync>("stageDistribution$platformName") {
-        group = "distribution"
-        description = "Stages the ${platform.id} distribution"
-        dependsOn(platformStartScripts, ":mt940:jar")
-        into(stageDirectory)
-        duplicatesStrategy = DuplicatesStrategy.FAIL
-
-        into(distributionRoot) {
-            from(platformRuntimeFiles) {
-                into("lib")
-            }
-            from(platformStartScripts) {
-                into("bin")
-            }
-            from(rootProject.file("jgnash-manual/src/Manual.pdf"))
-            from("../changelog.adoc")
-            from("../README.html")
-            from("../README.adoc")
-            from("scripts") {
-                into("scripts")
-            }
-            if (platform.isWindows) {
-                if (windowsHost) {
-                    dependsOn(buildWindowsLauncher!!)
-                    from(rootProject.file("rust-launcher/target/release/jGnash.exe")) {
-                        rename { "jGnash.exe" }
-                    }
-                } else if (windowsLauncherOverride.isPresent) {
-                    val sourceLauncher = windowsLauncherOverride.get()
-                    doFirst {
-                        if (!sourceLauncher.isFile) {
-                            throw GradleException(
-                                "The supplied -Pjgnash.windowsLauncher does not exist: $sourceLauncher",
-                            )
-                        }
-                    }
-                    from(sourceLauncher) {
-                        rename { "jGnash.exe" }
-                    }
-                } else {
-                    doFirst {
-                        throw GradleException(
-                            "The Windows distribution requires a freshly built Rust launcher. " +
-                                "Build it on Windows or pass " +
-                                "-Pjgnash.windowsLauncher=<path to a freshly built jGnash.exe>.",
-                        )
-                    }
-                }
-            } else {
-                from(normalizedUnixLauncher)
-            }
-            from("../mt940/build/libs") {
-                include("mt940-$jGnashVersion.jar")
-                into("plugins")
-            }
-        }
-    }
-
-    platform.id to tasks.register<Zip>("distZip$platformName") {
-        group = "distribution"
-        description = "Builds the ${platform.id} distribution ZIP"
-        dependsOn(stageDistribution)
-        from(stageDirectory)
-        archiveFileName.set("jgnash-$jGnashVersion-${platform.id}-bin.zip")
-        destinationDirectory.fileProvider(distributionDirectory)
-        eachFile {
-            if (relativePath.pathString in setOf(
-                    "$distributionRoot/jGnash",
-                    "$distributionRoot/bin/jgnash",
-                    "$distributionRoot/bin/jgnash.bat",
-                )) {
-                permissions {
-                    unix("rwxr-xr-x")
-                }
-            }
-        }
-    }
-}
-
-val distPlatformZips = tasks.register("distPlatformZips") {
-    group = "distribution"
-    description = "Builds the supported per-platform distribution ZIPs"
-    platformDistributionTasks.forEach { (platformId, task) ->
-        if (platformId != "windows-x64" || windowsHost || windowsLauncherOverride.isPresent) {
-            dependsOn(task)
-        }
-    }
-}
-
-// The single cross-platform distribution is replaced by platform ZIPs so no
-// archive contains foreign JavaFX classifiers.
-tasks.named("distZip") {
-    enabled = false
-}
-tasks.named("distTar") {
-    enabled = false
-}
-tasks.named("assembleDist") {
-    dependsOn(distPlatformZips)
-}
+// Transitional per-platform distributions include only the target's JavaFX
+// classifier JARs. The native applications remain the long-term format.
+val platformDistributions = registerPlatformDistributions(
+    nativePlatform, jGnashVersion, configurations.runtimeClasspath.get(),
+)
 
 // Keep this compatibility graph visible to locking even when packaging is not
 // requested. macAppBundle reads the removed Java plugin "runtime" configuration.
@@ -584,39 +395,21 @@ if (nativePlatform == null) {
     }
 } else {
     val distributionVerifier = rootProject.file("gradle/verify-distribution.py")
-    val platformZip = platformDistributionTasks.getValue(nativePlatform.id)
+    val platformZip = platformDistributions.archives.getValue(nativePlatform.id)
     val distributionReport = layout.buildDirectory.file(
         "reports/native-image/${nativePlatform.id}-distribution.json",
     ).get().asFile
-    val expectedJarsFile = layout.buildDirectory.file(
-        "platform-distributions/${nativePlatform.id}-expected-jars.txt",
-    ).get().asFile
-    val hostRuntimeFiles = platformRuntimeFilesByPlatform.getValue(nativePlatform.id)
-    val expectedJarNames = hostRuntimeFiles.elements.map { locations ->
-        locations.map { location -> location.asFile.name }.sorted()
-    }
-    val writeExpectedJars = tasks.register("writeExpectedDistributionJars") {
-        group = "verification"
-        description = "Writes the exact runtime JAR names expected in the ${nativePlatform.id} ZIP"
-        dependsOn(applicationJar)
-        inputs.property("jarNames", expectedJarNames)
-        outputs.file(expectedJarsFile)
-        doLast {
-            expectedJarsFile.parentFile.mkdirs()
-            val names = expectedJarNames.get()
-            expectedJarsFile.writeText(names.joinToString("\n") + "\n")
-        }
-    }
+    val expectedJars = checkNotNull(platformDistributions.expectedJars)
     val java21Home = extensions.getByType(JavaToolchainService::class.java).launcherFor {
         languageVersion.set(JavaLanguageVersion.of(21))
     }
     tasks.register<Exec>("verifyPlatformDistribution") {
         group = "verification"
         description = "Verifies the ${nativePlatform.id} distribution ZIP starts offline"
-        dependsOn(platformZip, writeExpectedJars, rootProject.tasks.named("testNativeImageVerifier"))
+        dependsOn(platformZip, expectedJars.task, rootProject.tasks.named("testNativeImageVerifier"))
         val pythonCommand = if (nativePlatform.isWindows) "python" else "python3"
         inputs.file(distributionVerifier)
-        inputs.file(expectedJarsFile)
+        inputs.file(expectedJars.file)
         doFirst {
             val command = mutableListOf(
                 pythonCommand,
@@ -627,7 +420,7 @@ if (nativePlatform == null) {
                 "--javafx-version", libs.versions.javafx.get(),
                 "--fx-classifier", nativePlatform.fxClassifier,
                 "--java-home", java21Home.get().metadata.installationPath.asFile.absolutePath,
-                "--expected-jars-file", expectedJarsFile.absolutePath,
+                "--expected-jars-file", expectedJars.file.absolutePath,
                 "--monocle-jar", monocleJar().absolutePath,
                 "--report", distributionReport.absolutePath,
             )

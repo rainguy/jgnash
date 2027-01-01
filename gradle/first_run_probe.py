@@ -8,6 +8,9 @@ JavaFX thread and records the observed UI state and loaded plugins.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 FIRST_RUN_PROBE_CLASS = "FirstRunProbe"
@@ -17,26 +20,71 @@ PREFERENCE_SENTINEL_KEY = "smoke-sentinel"
 PREFERENCE_SENTINEL_VALUE = "host-preference-sentinel"
 
 
-def write_preference_sentinel(home: Path) -> tuple[Path, bytes]:
-    """Create a host-like preference sentinel the smoke launch must not consume."""
+class PreferenceSentinelError(ValueError):
+    """The file-backed preferences control failed."""
+
+
+PREFERENCE_SENTINEL_SOURCE = """import java.util.prefs.Preferences;
+
+class PreferenceSentinel {
+    public static void main(String[] args) throws Exception {
+        Preferences root = Preferences.userRoot();
+        if (!root.getClass().getName().equals("java.util.prefs.FileSystemPreferences")) {
+            throw new IllegalStateException("Expected the file-backed Java Preferences backend");
+        }
+        Preferences node = root.node("jgnash");
+        if (args[0].equals("seed")) {
+            node.put(args[1], args[2]);
+            node.flush();
+        } else if (!args[2].equals(node.get(args[1], null))) {
+            throw new IllegalStateException("The default backend could not read the sentinel");
+        }
+    }
+}
+"""
+
+
+def seed_preference_sentinel(
+    java_home: Path, workspace: Path, home: Path,
+) -> tuple[Path, bytes] | None:
+    """Seed and reopen a file-backed preference using separate, isolated JVMs."""
+    if sys.platform != "linux":
+        # Windows and macOS use OS-native preferences, not the Linux .java
+        # directory. Never seed the registry or macOS preference domains.
+        return None
+
+    home = home.resolve()
+    source = workspace / "PreferenceSentinel.java"
+    source.write_text(PREFERENCE_SENTINEL_SOURCE, encoding="utf-8")
+    environment = os.environ.copy()
+    for key in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"):
+        environment.pop(key, None)
+    environment["HOME"] = str(home)
+    command = [str(java_home / "bin" / "java"), f"-Duser.home={home}", str(source)]
+    for action in ("seed", "read"):
+        result = subprocess.run(
+            [*command, action, PREFERENCE_SENTINEL_KEY, PREFERENCE_SENTINEL_VALUE],
+            env=environment, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if result.returncode != 0:
+            raise PreferenceSentinelError(
+                f"Java Preferences could not {action} the sentinel:\n{result.stdout}\n{result.stderr}"
+            )
     path = home / ".java" / ".userPrefs" / "jgnash" / "prefs.xml"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
-        '<!DOCTYPE preferences SYSTEM "http://java.sun.com/dtd/preferences.dtd">\n'
-        '<preferences EXTERNAL_XML_VERSION="1.0">\n'
-        '  <root type="user">\n'
-        '    <map />\n'
-        '    <node name="jgnash">\n'
-        '      <map>\n'
-        f'        <entry key="{PREFERENCE_SENTINEL_KEY}" value="{PREFERENCE_SENTINEL_VALUE}" />\n'
-        '      </map>\n'
-        '    </node>\n'
-        '  </root>\n'
-        '</preferences>\n'
-    ).encode("utf-8")
-    path.write_bytes(data)
-    return path, data
+    if not path.is_file():
+        raise PreferenceSentinelError("Java Preferences did not create the sentinel file")
+    return path, path.read_bytes()
+
+
+def verify_preference_sentinel(sentinel: tuple[Path, bytes] | None) -> str:
+    """Check the file-backed control was not touched by the packaged smoke."""
+    if sentinel is None:
+        return "in-memory preferences; OS-native preference store not seeded"
+    path, original = sentinel
+    if not path.is_file() or path.read_bytes() != original:
+        raise PreferenceSentinelError("offline first-run smoke modified the host preference sentinel")
+    return "in-memory preferences; file-backed sentinel readable by default backend and unchanged"
+
 
 FIRST_RUN_PROBE_SOURCE = r"""import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;

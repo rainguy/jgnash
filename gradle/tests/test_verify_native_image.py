@@ -310,15 +310,6 @@ class IsolationTests(unittest.TestCase):
                 environment["JAVA_TOOL_OPTIONS"],
             )
 
-    def test_preference_sentinel_helper_and_probe_source_expect_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            path, data = verifier.write_preference_sentinel(home)
-            self.assertEqual(path.read_bytes(), data)
-            self.assertIn(b"smoke-sentinel", data)
-            self.assertIn("prefsIsolated", verifier.FIRST_RUN_PROBE_SOURCE)
-            self.assertIn("java.util.prefs.PreferencesFactory", verifier.FIRST_RUN_PROBE_SOURCE)
-
     def test_rejects_wrong_java_version(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime_home = Path(directory)

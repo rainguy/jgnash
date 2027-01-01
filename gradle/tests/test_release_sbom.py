@@ -37,6 +37,10 @@ def zip_bytes(entries: dict[str, bytes]) -> bytes:
 
 def add_entry(archive: zipfile.ZipFile, name: str, data: bytes, mode: int = 0o644) -> None:
     info = zipfile.ZipInfo(name)
+    # ZipInfo sanitizes os.sep to "/" on Windows; keep the exact raw entry name
+    # so backend separator cases are exercised on every host.
+    info.filename = name
+    info.orig_filename = name
     info.external_attr = (0o100000 | mode) << 16
     archive.writestr(info, data)
 

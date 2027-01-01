@@ -268,7 +268,6 @@ public class jGnashFx extends Application {
         private static final String PASSWORD_OPTION = "--password";
         private static final String SERVER_OPTION = "--server";
         private static final String SHUTDOWN_OPTION = "--shutdown";
-        private static final String BYPASS_BOOTLOADER = "--bypassBootloader";
         private static final String REMOTE_SECURITY_OPTION = "--remoteSecurity";
 
         @CommandLine.Parameters(index = "0", arity = "0")
@@ -306,9 +305,6 @@ public class jGnashFx extends Application {
 
         @Option(names = {VERBOSE_OPTION_SHORT, VERBOSE_OPTION_LONG}, description = "Enable verbose application messages")
         private boolean verbose = false;
-
-        @CommandLine.Option(names = {BYPASS_BOOTLOADER}, description = "Bypasses the bootloader and requires manual installation of OS specific files")
-        public boolean bypassBootloader = false;
 
         static class  VersionProvider implements IVersionProvider {
             @Override

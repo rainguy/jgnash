@@ -26,15 +26,48 @@ REQUIRED_APP_JARS = ("core", "convert", "plugin", "report-core", "resources", "b
 FOREIGN_CLASSIFIERS = ("linux", "win", "mac", "mac-aarch64", "linux-aarch64", "win-x86")
 PLUGIN_INTERFACE_VERSION = Decimal("2.25")
 EXPECTED_MAIN_CLASS = "jgnash.app.jGnash"
-EXPECTED_MAIN_ARGUMENT = "--bypassBootloader"
 PROBE_CLASS = "NativeImageProbe"
 PROBE_JAR = "native-image-probe.jar"
 PROBE_SOURCE = """import java.lang.reflect.Method;
+import java.security.Permission;
 import java.util.List;
 import java.util.function.Predicate;
 
 public class NativeImageProbe {
+    private static void requireAbsent(String className) throws Exception {
+        try {
+            Class.forName(className);
+            throw new IllegalStateException("Runtime downloader class is still present: " + className);
+        } catch (ClassNotFoundException expected) {
+            // Expected after SEC-01 removal.
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        System.setSecurityManager(new SecurityManager() {
+            @Override
+            public void checkPermission(Permission permission) {
+            }
+
+            @Override
+            public void checkPermission(Permission permission, Object context) {
+            }
+
+            @Override
+            public void checkConnect(String host, int port) {
+                throw new SecurityException("Offline probe denied network connection: " + host + ":" + port);
+            }
+
+            @Override
+            public void checkConnect(String host, int port, Object context) {
+                throw new SecurityException("Offline probe denied network connection: " + host + ":" + port);
+            }
+
+            @Override
+            public void checkListen(int port) {
+                throw new SecurityException("Offline probe denied network listen on port " + port);
+            }
+        });
         System.out.println("PROBE_JAVA_VERSION=" + Runtime.version().feature());
         System.out.println("PROBE_JAVA_HOME=" + System.getProperty("java.home"));
         System.out.println("PROBE_USER_HOME=" + System.getProperty("user.home"));
@@ -44,6 +77,8 @@ public class NativeImageProbe {
         }
         Class.forName("jgnash.app.jGnash");
         Class.forName("jgnash.app.jGnashFx");
+        requireAbsent("jgnash.bootloader.BootLoader");
+        requireAbsent("jgnash.bootloader.BootLoaderDialog");
         Class.forName("jgnash.engine.EngineFactory");
         Class.forName("javafx.application.Application");
         Class.forName("javafx.scene.Scene");
@@ -188,8 +223,8 @@ def validate_launcher_config(config: LauncherConfig, app_directory: Path, versio
     arguments: list[str] = []
     for value in config.sections.get("ArgOptions", {}).get("arguments", []):
         arguments.extend(value.split())
-    if EXPECTED_MAIN_ARGUMENT not in arguments:
-        fail(f"launcher configuration is missing argument '{EXPECTED_MAIN_ARGUMENT}'")
+    if arguments:
+        fail(f"launcher configuration must not declare default arguments: {arguments}")
     return resolve_launcher_classpath(config, app_directory)
 
 
@@ -278,6 +313,18 @@ def verify_plugin_jar(plugin_jar: Path) -> dict[str, str]:
     return {"pluginVersion": str(version), "pluginActivator": activator}
 
 
+def verify_no_bootloader_content(app_jars: dict[str, Path]) -> None:
+    for jar_name, jar in sorted(app_jars.items()):
+        try:
+            with zipfile.ZipFile(jar) as archive:
+                entries = archive.namelist()
+        except zipfile.BadZipFile as error:
+            fail(f"unable to read application JAR {jar_name}: {error}")
+        for entry in entries:
+            if entry.startswith("jgnash/bootloader/") or entry.endswith("bootloader.properties"):
+                fail(f"runtime JavaFX downloader content remains in {jar_name}: {entry}")
+
+
 def verify_structure(args: argparse.Namespace, image: Path) -> dict:
     launcher = image / args.launcher
     if not launcher.is_file():
@@ -303,6 +350,7 @@ def verify_structure(args: argparse.Namespace, image: Path) -> dict:
             fail(f"missing application jar {jar_name}")
     if f"mt940-{args.version}.jar" in app_jars:
         fail("the mt940 plugin must not be bundled on the application classpath")
+    verify_no_bootloader_content(app_jars)
 
     for module in JAVAFX_MODULES:
         expected = f"javafx-{module}-{args.javafx_version}-{args.fx_classifier}.jar"
@@ -396,6 +444,7 @@ def isolated_environment(home: Path) -> dict[str, str]:
         jvm_property("javafx.cachedir", cache),
         jvm_property("java.io.tmpdir", temporary),
         "-Djava.awt.headless=true",
+        "-Djava.security.manager=allow",
     ])
     return environment
 
@@ -554,11 +603,13 @@ def verify_launcher(args: argparse.Namespace, image: Path) -> str:
                 f"{version_result.stdout}"
             )
         help_result = run([str(launcher), "--help"], env=environment)
-        if help_result.returncode != 0 or "--bypassBootloader" not in help_result.stdout:
+        if help_result.returncode != 0 or not help_result.stdout.strip():
             fail(
                 f"launcher --help failed with exit code {help_result.returncode}:\n"
                 f"{help_result.stdout}\n{help_result.stderr}"
             )
+        if "--bypassBootloader" in help_result.stdout:
+            fail("launcher --help still advertises the removed --bypassBootloader option")
     return f"launcher reported '{expected_version}' and accepted --help"
 
 

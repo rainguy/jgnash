@@ -31,9 +31,6 @@ def launcher_config(separator: str, entries: list[str], *, crlf: bool = False) -
         "",
         "[JavaOptions]",
         "java-options=-Djpackage.app-version=3.7.6",
-        "",
-        "[ArgOptions]",
-        "arguments=--bypassBootloader",
     ])
     return newline.join(lines) + newline
 
@@ -100,7 +97,7 @@ class LauncherConfigTests(unittest.TestCase):
                     with self.assertRaises(verifier.VerificationError):
                         verifier.validate_launcher_config(config, app_directory, "3.7.6")
 
-    def test_requires_expected_main_class_and_default_argument(self) -> None:
+    def test_requires_expected_main_class_and_rejects_default_arguments(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             app_directory = Path(directory) / "app"
             app_directory.mkdir()
@@ -113,11 +110,13 @@ class LauncherConfigTests(unittest.TestCase):
             with self.assertRaises(verifier.VerificationError):
                 verifier.validate_launcher_config(wrong_class, app_directory, "3.7.6")
 
-            missing_argument = verifier.parse_launcher_config(
-                text.replace("arguments=--bypassBootloader", "arguments=--other")
-            )
-            with self.assertRaises(verifier.VerificationError):
-                verifier.validate_launcher_config(missing_argument, app_directory, "3.7.6")
+            for arguments in ("--bypassBootloader", "--other"):
+                with self.subTest(arguments=arguments):
+                    with_arguments = verifier.parse_launcher_config(
+                        text + f"\n[ArgOptions]\narguments={arguments}\n"
+                    )
+                    with self.assertRaises(verifier.VerificationError):
+                        verifier.validate_launcher_config(with_arguments, app_directory, "3.7.6")
 
     def test_copied_launcher_config_preserves_native_separator_and_newlines(self) -> None:
         for separator, crlf in (("/", False), ("\\", True)):
@@ -136,6 +135,26 @@ class LauncherConfigTests(unittest.TestCase):
                 )
                 if crlf:
                     self.assertIn("\r\n", copied)
+
+
+class BootloaderRemovalTests(unittest.TestCase):
+    def test_rejects_bootloader_classes_and_resources_in_application_jars(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            clean = Path(directory) / "clean.jar"
+            with zipfile.ZipFile(clean, "w") as archive:
+                archive.writestr("jgnash/app/jGnash.class", b"")
+            verifier.verify_no_bootloader_content({"clean.jar": clean})
+
+            for entry in (
+                "jgnash/bootloader/BootLoader.class",
+                "jgnash/bootloader/bootloader.properties",
+            ):
+                with self.subTest(entry=entry):
+                    dirty = Path(directory) / "dirty.jar"
+                    with zipfile.ZipFile(dirty, "w") as archive:
+                        archive.writestr(entry, b"")
+                    with self.assertRaises(verifier.VerificationError):
+                        verifier.verify_no_bootloader_content({"dirty.jar": dirty})
 
 
 class RuntimeReleaseTests(unittest.TestCase):
@@ -255,6 +274,7 @@ class IsolationTests(unittest.TestCase):
             self.assertIn(f'-Djavafx.cachedir="{resolved_home / "javafx-cache"}"', options)
             self.assertIn(f'-Djava.io.tmpdir="{resolved_home / "tmp"}"', options)
             self.assertIn("-Djava.awt.headless=true", options)
+            self.assertIn("-Djava.security.manager=allow", options)
             self.assertTrue((resolved_home / "javafx-cache").is_dir())
             self.assertTrue((resolved_home / "tmp").is_dir())
 

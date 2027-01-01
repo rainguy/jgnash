@@ -252,14 +252,14 @@ morestring=[b]"
     \newpage
     \bigskip
     If you have multiple versions of Java installed on your computer, The \texttt{JAVA\_HOME} Environment
-    Variable must point to Java 11 or newer and the related Java \directory{bin} directory must be the only version
+    Variable must point to Java 21 and the related Java \directory{bin} directory must be the only version
     in the execution path.
-    Mixing JVM and JDK versions will confuse the boot loader.
+    Mixing JVM and JDK versions can prevent jGnash from starting.
     }
 
     After Java is installed, you are ready to install jGnash.
-    Simply open the zip file and extract the \directory{jGnash} directory and it's complete contents to a directory of
-    your choice, and do not alter the files or locations.
+    Simply open the platform zip file and extract the \directory{jGnash-<version>-<target>} directory and its complete
+    contents to a directory of your choice, and do not alter the files or locations.
     I usually create a directory named \directory{bin} in my home directory and keep
     the \directory{jGnash} directory in it to better organize my computer.
     When upgrading between versions of jGnash, do not unzip to the same location and overwrite the existing files.
@@ -277,18 +277,17 @@ morestring=[b]"
     \end{figure}
    
    \notebox{
-   	If you are a Windows user with restricted write access to the file system, you may encounter a FileNotFound exception with an underlying "Access is denied" error.  
-   	This is caused by jGnash not being able to download and save the necessary JavaFX files for proper operation.
-   	\newpage
-   	\bigskip
-   	The solution is to place jGnash into your \textbf{AppData} folder which should ensure write access.  The AppData folder is typically located within the \textbf{C:\textbackslash Users\textbackslash user} folder which is hidden by default.  You can see the folder if you change the setting to show hidden files within Windows File Explorer.
+        Platform distribution archives bundle the matching platform's JavaFX 21 libraries and native application images
+        bundle the Java 21 runtime. jGnash does not download JavaFX or other executable JAR files at startup, so no
+        restart or write access to the installation directory is required for first launch.
    }
    
    
     %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
     \section{Starting jGnash}\label{sec:starting-jgnash}
 
-    After the \texttt{jGnash} directory has been extracted from the zip file, you should see several files in the directory.
+    After the platform zip file has been extracted, you should see several files in the
+    \texttt{jGnash-<version>-<target>} directory.
     Of interest at this point are the Bash script and \texttt{exe} files.
 
     If you are running on a Windows\texttrademark~ based computer, you can simply double click on the \texttt{jGnash.exe} file to
@@ -1901,8 +1900,6 @@ morestring=[b]"
         \item[-{}-portableFile \textit{filename}]
         If you don't like the location the \texttt{pref.xml} file is stored, or wish to use a different name, use
         this option to change the location and name to suit.
-        \item[-{}-bypassBootloader]
-        Bypasses the boot loader and requires manual installation of any OS specific files.
         \item[-u, -{}-uninstall]
         Removes all registry and configuration settings jGnash has created.
         This will not have any effect if you have been using the \texttt{--portable} option.

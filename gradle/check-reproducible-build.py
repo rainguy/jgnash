@@ -21,16 +21,23 @@ def build_and_hash(zip_dir: Path) -> dict[str, str]:
         check=True,
     )
 
-    zips = list(zip_dir.glob("jgnash-*-bin.zip"))
+    zips = sorted(zip_dir.glob("jgnash-*-bin.zip"))
     tars = list(ROOT.glob("jgnash-fx/build/distributions/*.tar"))
     jars = sorted(archive for archive in ROOT.glob("*/build/libs/*.jar")
                   if archive.relative_to(ROOT).parts[0] != "build-logic")
-    if len(zips) != 1 or len(tars) != 1 or not jars:
-        raise SystemExit(f"Expected one distribution ZIP, one TAR and module JARs. "
+    names = {archive.name for archive in zips}
+    if len(zips) != 3 or tars or not jars:
+        raise SystemExit(f"Expected three platform distribution ZIPs and module JARs. "
                          f"Found {len(zips)} ZIPs, {len(tars)} TARs and {len(jars)} JARs.")
+    if not all(any(name.endswith(f"-{target}-bin.zip") for name in names)
+               for target in ("linux-x64", "windows-x64", "macos-aarch64")):
+        raise SystemExit(f"Missing expected platform distribution ZIPs: {sorted(names)}")
 
-    hashes = {zips[0].name: hashlib.sha256(zips[0].read_bytes()).hexdigest()}
-    for archive in [*tars, *jars]:
+    hashes: dict[str, str] = {
+        archive.name: hashlib.sha256(archive.read_bytes()).hexdigest()
+        for archive in zips
+    }
+    for archive in jars:
         hashes[archive.relative_to(ROOT).as_posix()] = hashlib.sha256(archive.read_bytes()).hexdigest()
     return hashes
 

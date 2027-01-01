@@ -17,76 +17,17 @@
  */
 package jgnash.app;
 
-import jgnash.bootloader.BootLoader;
-import jgnash.bootloader.BootLoaderDialog;
-
-import javax.swing.JOptionPane;
-
-import java.awt.EventQueue;
-
-import picocli.CommandLine;
-
-import static jgnash.util.LogUtil.logSevere;
-
 /**
- * Bootstraps a modular jGnashFx by downloading platform specific OpenJFX libraries and then launching the application
+ * Main entry point for packaged jGnash distributions.
+ * <p>
+ * The JavaFX dependencies are resolved and bundled at build time. Launching
+ * delegates directly to the JavaFX application without any runtime download.
  *
  * @author Craig Cavanaugh
  */
 public class jGnash {
 
     public static void main(final String[] args) {
-
-        boolean bypassBootLoader = false;
-
-        final CommandLine commandLine = new CommandLine(new jGnashFx.CommandLineOptions());
-        commandLine.setToggleBooleanFlags(false);
-        commandLine.setUsageHelpWidth(80);
-
-        try {
-            final CommandLine.ParseResult pr = commandLine.parseArgs(args);
-            final jGnashFx.CommandLineOptions options = commandLine.getCommand();
-
-            if (CommandLine.printHelpIfRequested(pr)) {
-                System.exit(0);
-            }
-
-            bypassBootLoader = options.bypassBootloader;
-        } catch (final CommandLine.UnmatchedArgumentException uae) {
-            commandLine.usage(System.err, CommandLine.Help.Ansi.AUTO);
-            System.exit(1);
-        } catch (final Exception e) {
-            logSevere(jGnash.class, e);
-            System.exit(1);
-        }
-
-        if (BootLoader.getOS() != null) {
-            if (bypassBootLoader || BootLoader.doFilesExist()) {
-                launch(args);
-            } else {
-
-                EventQueue.invokeLater(() -> {
-                    final BootLoaderDialog d = new BootLoaderDialog();
-                    d.setVisible(true);
-
-                    final Thread thread = new Thread(() -> {
-                        if (!BootLoader.downloadFiles(d.getActiveFileConsumer(), d.getPercentCompleteConsumer())) {
-                            System.exit(-1);
-                        }
-                    });
-
-                    thread.start();
-                });
-            }
-
-        } else {
-            JOptionPane.showMessageDialog(null, "Unsupported operating system", "Error",
-                    JOptionPane.ERROR_MESSAGE);
-            System.exit(BootLoader.FAILED_EXIT);
-        }
-    }
-
-    private static void launch(final String[] args) {
         jGnashFx.main(args);
     }
 }

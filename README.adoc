@@ -7,7 +7,7 @@ of the same features as commercially-available software. It was created in order
 easy, but also provides the functionality needed by advanced users. jGnash is cross-platform and will run on
 any operating system that has a current Java Runtime Environment (e.g., Linux, Mac OS X, and Microsoft Windows).
 
-* jGnash requires *Java 11* or newer and is compatible with the open source OpenJDK Platform, and the Oracle JVM as well.
+* The platform distribution ZIPs require *Java 21* or newer and are compatible with the open source OpenJDK Platform, and the Oracle JVM as well. Native application images bundle their own Java 21 runtime.
 
 See the <<Requirements>> section below for more details.
 
@@ -30,7 +30,7 @@ See the <<Requirements>> section below for more details.
 [[Features]]
 === jGnash Features
 
-- Operates on any operating system with Java 11 or newer installed
+- Operates on any operating system with Java 21 or newer installed, or from a native application image with a bundled runtime
 - Double Entry Accounting with reconciliation tools
 - OFX, QFX, mt940, and QIF import capabilities
 - Investment Accounts and automatic import of Stocks, Bond, and Funds price history
@@ -73,115 +73,90 @@ The preferred method of reporting bugs is to use the https://github.com/ccavanau
 [[Reqs-Java]]
 === 1. Java
 
-Java 11 or newer is required to run jGnash.  Unless you have a specific need
-for a newer version, Java 11 is currently recommended.
+Java 21 or newer is required for the platform distribution ZIPs. Native
+application images bundle their own Java 21 runtime and do not require a
+separate Java installation.
 
-Use of a prebuilt installer is recommended.
-
-  - https://www.azul.com/downloads/zulu/[Azul OpenJDK 11] is a branded release that will be easiest to install for most users and is free to use.
-  - https://adoptopenjdk.net/index.html?variant=openjdk11&jvmVariant=hotspot[AdoptOpenJDK] will require manual installation but allows more flexibility and is free to use.
-  - https://jdk.java.net/11/[https://jdk.java.net/11 (OpenJDK)/] will require manual installation and is free to use.
-  - https://www.oracle.com/technetwork/java/javase/downloads/index.html[Oracle Java SE 11] will require manual installation and licensing is required.
+Use of a prebuilt installer is recommended. Any Java 21 OpenJDK distribution
+is supported, for example https://adoptium.net/[Eclipse Temurin 21].
 
 [NOTE]
-When performing a manual installation of Java, The *JAVA_HOME* Environment
+When performing a manual installation of Java, the *JAVA_HOME* Environment
 Variable must be set. Also, the Java bin directory must be added to the execution path.
 
 [NOTE]
-If you have multiple versions of Java installed on your system, The *JAVA_HOME* Environment
-Variable must be set to Java 11 or newer and the related Java bin directory must be the only version
-in the execution path. Mixing JVM and JDK versions will confuse the bootloader.
+If you have multiple versions of Java installed on your system, the *JAVA_HOME* Environment
+Variable must be set to Java 21 and the related Java bin directory must be the only version
+in the execution path. Mixing JVM and JDK versions can prevent jGnash from starting.
 
 *_Use of an OpenJDK package is recommended over use of Oracle JDK due to licensing requirements_*
 
 === 2. OpenJFX
-jGnash uses OpenJFX for the user interface, but will automatically download
-and place the needed components within the lib directly of the jGnash installation.
-Portions of the OpenJFX components are OS specific and cannot be shared between
-different operating systems.
+jGnash uses OpenJFX 21 for the user interface. Each distribution artifact
+bundles the matching platform's JavaFX modules and native libraries, and
+native application images bundle the Java 21 runtime as well. No JavaFX
+components or executable JARs are downloaded at first launch.
 
 
 [[Reqs-OS]]
-=== 3. Supported Operating Systems: Windows, Linux, or Mac OS X.
+=== 3. Supported Operating Systems and Architectures
 
-==== Microsoft Windows
+The supported target matrix is:
 
-*  any Windows release that can run the required version of Java
-
-==== Linux
-
-* any Linux distribution that can run the required version of Java
+* Windows 10 and 11 on x86-64;
+* macOS 13 or newer on Apple Silicon (AArch64);
+* Ubuntu 22.04 and 24.04 on x86-64.
 
 [NOTE]
 jGnash is _not compatible_ with GCJ pre-installed on older Linux distributions.
-You will need to install *OpenJDK 11* for jGnash to operate correctly.
-
-==== Mac OS X
-
-* Mac OS X 10.8.3 or later
-* can run the required version of Java
-
-_Be sure to read <<Install-MacOSX, the section about installing on Mac OS X>> to create the startup script._
+You will need to install a Java 21 OpenJDK distribution for jGnash to operate correctly.
 
 
 [[Download]]
 == Download jGnash
 
-You can download jGnash from the https://sourceforge.net/projects/jgnash/files/Active%20Stable%202.x/[jGnash Download Page].   image:https://img.shields.io/sourceforge/dt/jgnash.svg["Download button", link="https://sourceforge.net/projects/jgnash/files/latest/download"]
+Download the release matching your operating system from the
+https://github.com/rainguy/jgnash/releases[GitHub releases page]. Each release
+publishes separate `jgnash-<version>-linux-x64-bin.zip`,
+`jgnash-<version>-windows-x64-bin.zip`, and
+`jgnash-<version>-macos-aarch64-bin.zip` archives with `.zip.sha256` checksums
+and CycloneDX SBOMs. Historic releases are available from the
+https://sourceforge.net/projects/jgnash/files/Active%20Stable%202.x/[jGnash Download Page].
+image:https://img.shields.io/sourceforge/dt/jgnash.svg["Download button", link="https://sourceforge.net/projects/jgnash/files/latest/download"]
 
 [[Install]]
 == To Install jGnash
 
-. Install the latest version of *Java 11*  if you don't already have it installed.
-_jGnash has been tested and is know to work on Java 12 through 14._
-
-** Developers will want the complete Java Development Kit (see build instructions below.)
+. Download the archive for your operating system or build a native application image.
+. Install *Java 21* if you are using a platform distribution ZIP. Native application
+  images bundle the Java 21 runtime.
 . Unzip all files into a directory of your choice leaving the directory structure unchanged.
 
 [[Install-Windows]]
 === Windows Installation:
 
-Some Windows users with restricted rights may experience write access issues *(Access is denied exception)* with jGnash
-downloading the JavaFX dependencies.
-
-Unzipping and placing jGnash into `%AppData%\jGnash` will ensure the users has proper write access.
+Unzip the Windows archive and double-click `jGnash.exe` in the extracted
+`jGnash-<version>-windows-x64` directory. The archive contains only the Windows
+JavaFX libraries and launchers; no files are downloaded or unpacked at first launch.
 
 [[Install-MacOSX]]
 === Mac OS X Installation:
 
-. Copy the jGnash folder to `/Applications` and remove the version extension so that the final path looks like `/Applications/jGnash`.
-. Create an AppleScript that will run the application:
-.. Open the AppleScript Editor.
-
-.. Create the following script:
-
-
-    try
-        do shell script "/Applications/jGnash/jGnash"
-    end try
-
-
-.. Save it as an Application called `jGnash.app` in `/Applications/jGnash`
-
-. Instead of step 2,
- you can set the `/Applications/jGnash/jGnash` file to _Open with..._ `Terminal.app` (the Terminal application).
+Unzip the macOS archive and run `./jGnash` from the extracted
+`jGnash-<version>-macos-aarch64` directory, or build the native application image
+and copy `jGnash.app` to `/Applications`.
 
 
 [[Running]]
 == To Run:
 
 Executable files are provided for Windows and UN*X users at the root of the installation directory. (These are `.exe`
-and `bash shell` files, respectively). Mac OS X users will have created application launch files per
-the <<Install-MacOSX, Mac installation instructions.>>
-
-[NOTE]
-jGnash will need to be restarted after the first launch of a new version.
-Operating System specific files are download and a restart is required for
-correct operation.
+and `bash shell` files, respectively). Platform archives also contain `bin/jgnash` and
+`bin/jgnash.bat` start scripts. No restart is required after the first launch.
 
 * Windows: Simply double-click on the jGnash.exe file.
 
-* UN*X / MacOS:  Start jGnash with the provided *jGnash* Bash script.  If jGnash fails to launch, check your file
+* UN*X / MacOS: Start jGnash with the provided *jGnash* Bash script. If jGnash fails to launch, check your file
 permissions and make sure they are set to be executable or use an unzip tool that preserves file permissions.
 
 An example for UN*X users is shown below assuming you have changed to the installation directory:
@@ -190,8 +165,6 @@ An example for UN*X users is shown below assuming you have changed to the instal
 ----
 ./jGnash
 ----
-
-*Mac OS X:*  Run the application file you created per the <<Install-MacOSX, Mac installation instructions.>>
 
 
 [[Development]]
@@ -232,22 +205,27 @@ for discovery and troubleshooting.
 _If you are building with a recent 64bit Linux system, you may need to enable Multilib/32 Bit support capabilities.
 Otherwise, the Gradle build may fail when building the windows executables._
 
-To create the distribution zip file, start at the main directory and run the gradle task to clean and create the distribution:
+To create the per-platform distribution ZIPs, start at the main directory and run the Gradle packaging task:
 
 *Building on Windows:*
 
 [source]
 ----
-gradlew clean distZip
+gradlew clean :jgnash-fx:distPlatformZips
 ----
 
 *Building on UN*X or Mac OS X:*
 
 [source]
 ----
-./gradlew clean distZip
+./gradlew clean :jgnash-fx:distPlatformZips
 ----
 
-
-This will run the Gradle tasks necessary to execute core tests and create the distribution file.  The distributable zip
-file will be produced at the root of the build directory called jGnash-_version_-bin.zip.
+This produces `jgnash-<version>-linux-x64-bin.zip`,
+`jgnash-<version>-windows-x64-bin.zip`, and
+`jgnash-<version>-macos-aarch64-bin.zip` at the repository root. Each ZIP
+contains only its target platform's JavaFX libraries. Use
+`./gradlew :jgnash-fx:verifyPlatformDistribution` to verify the host archive
+starts offline, and see
+https://github.com/rainguy/jgnash/blob/master/docs/building.md[the build guide]
+for native application image tasks.

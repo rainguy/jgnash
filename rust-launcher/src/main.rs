@@ -42,9 +42,6 @@ use winreg::RegKey;
 /// The Minimum version of Java required
 const MIN_JAVA_VERSION: f32 = 11.0 - (2.0 * f32::EPSILON);
 
-/// return value when jGnash exits with a reboot request
-const REBOOT_EXIT: i32 = 100;
-
 // lib path
 #[cfg(target_family = "windows")]
 static LIB: &str = "\\lib\\";
@@ -73,11 +70,6 @@ fn main() {
         match JAVA_HOME.as_ref() {
             Some(_) => {
                 let exit_status = launch_jgnash().code().unwrap();
-
-                if exit_status == REBOOT_EXIT {
-                    // relaunch jGnash after fx libs have downloaded
-                    process::exit(launch_jgnash().code().unwrap());
-                }
                 process::exit(exit_status);
             }
             None => msgbox::create(

@@ -34,7 +34,7 @@ class NativePlatformTest {
         assertFalse(linux.isForeignJavaFxJar("javafx-graphics-21.0.12-linux.jar"))
         assertTrue(linux.isForeignJavaFxJar("javafx-graphics-21.0.12-win.jar"))
         assertTrue(linux.isForeignJavaFxJar("javafx-graphics-21.0.12-mac-aarch64.jar"))
-        assertFalse(linux.isForeignJavaFxJar("jgnash-fx-3.7.7.jar"))
+        assertFalse(linux.isForeignJavaFxJar("jgnash-fx-3.7.8.jar"))
 
         val mac = NativePlatform.macosAarch64
         assertFalse(mac.isForeignJavaFxJar("javafx-base-21.0.12-mac-aarch64.jar"))

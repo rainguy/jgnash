@@ -3,10 +3,11 @@
 The current build requires a Java 21 JDK. The Gradle wrapper is pinned
 to Gradle 8.14.3 and verifies the downloaded distribution before use.
 
-Python 3.9 or newer is also required for the native-image verifier unit tests
-run by `check` and `verifyNativeImage`. The build expects `python3` on Linux
-and macOS and `python` on Windows on `PATH`; `checkNativeImagePython` emits
-installation guidance if the interpreter is missing or too old.
+Python 3.9 or newer is also required for the packaged-distribution and
+native-image verifier unit tests run by `check`, `verifyNativeImage`, and
+`verifyPlatformDistribution`. The build expects `python3` on Linux and macOS
+and `python` on Windows on `PATH`; `checkNativeImagePython` emits installation
+guidance if the interpreter is missing or too old.
 
 ## Java toolchain behavior
 
@@ -39,7 +40,8 @@ On Linux or macOS:
 ./gradlew verifyJava21Toolchain
 ./gradlew test --warning-mode fail
 ./gradlew clean check --warning-mode fail
-./gradlew :jgnash-fx:distZip --warning-mode fail
+./gradlew :jgnash-fx:distPlatformZips --warning-mode fail
+./gradlew :jgnash-fx:verifyPlatformDistribution --warning-mode fail
 ```
 
 `test` is the fast unit-test lane. The complete local gate is
@@ -160,9 +162,13 @@ current development builds.
 Run `python3 gradle/check-reproducible-build.py` on Linux or macOS, or
 `python gradle/check-reproducible-build.py` on Windows, with Java 21 available.
 The check runs two clean builds with Gradle's build cache disabled and compares
-SHA-256 hashes of the module JARs and unsigned distribution ZIP and TAR. It
-writes the verification ZIPs to temporary directories. The regular `distZip`
-command writes the release ZIP to the repository root.
+SHA-256 hashes of the module JARs and the three unsigned per-platform
+distribution ZIPs. It writes the verification ZIPs to temporary directories.
+The regular `assembleDist` and `distPlatformZips` tasks write
+`jgnash-<version>-<target>-bin.zip` for Linux x64, Windows x64, and macOS Apple
+Silicon to the repository root, or to `-Pjgnash.distDir=<directory>`. The
+legacy cross-platform `distZip` and `distTar` tasks are disabled because a
+single archive must not mix JavaFX native classifiers.
 
 CI runs the comparison independently on each target. Compare builds of the same
 revision with the same target and toolchain. Signing and notarization happen
@@ -193,12 +199,9 @@ JavaFX classifier JARs and native libraries, the application JARs, the shipped
 `mt940` plugin in the plugin loader's default directory, and `COPYING`,
 `README.adoc`, `README.html`, `changelog.adoc`, and `Manual.pdf` under the
 image's `docs` directory. JavaFX classifiers for other operating systems are
-excluded from the staging directory. The launcher receives
-`--bypassBootloader` as its default argument so the packaged image starts
-without the legacy first-run download; `SEC-01` removes the download path and
-restart contract permanently. The bootloader platform classifier now includes
-Apple Silicon (`mac-aarch64`) so explicit file arguments also resolve the
-bundled JavaFX files.
+excluded from the staging directory. The launcher accepts no default arguments:
+the runtime JavaFX downloader and restart-on-first-launch contract are removed,
+and the application never downloads executable JARs at startup.
 
 `verifyNativeImage` requires Python 3.9+ (`python3` on Linux/macOS, `python`
 on Windows), runs the verifier unit tests, then checks the image layout
@@ -206,30 +209,61 @@ and JVM release metadata for the selected platform, rejects foreign JavaFX
 classifiers, confirms the host JavaFX native library is present, and parses the
 generated launcher configuration. Every application JAR must appear in the
 launcher's effective classpath using the host's native path separators, with
-the expected main class, version property, and `--bypassBootloader` default
-argument. The shipped plugin must declare the loader-compatible
-`Plugin-Version` and a non-empty `Plugin-Activator` class. A copied image is
-then exercised through its packaged launcher and bundled Java 21 runtime to
-confirm the effective classpath loads jGnash, JavaFX, AWT, Glass, and the
-plugin from an isolated temporary home and JavaFX cache, before the original
-launcher is checked with `--version` and `--help`. The task also tracks the
-selected Java 21 `jpackage`/`jlink` tools, runtime metadata, and JDK `jmods`
-contents so switching toolchains or changing runtime module inputs rebuilds the
-image. It writes a verification report with image sizes and JAR
-SHA-256 hashes to `jgnash-fx/build/reports/native-image/<target>.json`.
-Interactive GUI and offline first-launch acceptance remain the `SEC-01` gate.
+the expected main class and version property and no default launcher arguments
+or bootloader classes/resources in application JARs. The shipped plugin must
+declare the loader-compatible `Plugin-Version` and a non-empty
+`Plugin-Activator` class. A copied image is then exercised through its packaged
+launcher and bundled Java 21 runtime to confirm the effective classpath loads
+jGnash, JavaFX, AWT, Glass, and the plugin with network access denied from an
+isolated temporary home and JavaFX cache, before the original launcher is
+checked with `--version` and `--help`. The task also tracks the selected Java
+21 `jpackage`/`jlink` tools, runtime metadata, and JDK `jmods` contents so
+switching toolchains or changing runtime module inputs rebuilds the image. It
+writes a verification report with image sizes and JAR SHA-256 hashes to
+`jgnash-fx/build/reports/native-image/<target>.json`.
 
 The first images use the complete `jpackage` default runtime rather than a
-custom `jlink` module list. On Linux x64 the measured image is 281.2 MiB:
-160.6 MiB for the bundled runtime (63 modules), 114.5 MiB for 76 application
+custom `jlink` module list. On Linux x64 the measured 3.7.8 image is 282.0 MiB:
+160.6 MiB for the bundled runtime (63 modules), 115.3 MiB for 78 application
 JARs, and the remaining launcher, native library, documentation, and plugin
 files. Trimming the runtime with `jlink` remains a later optimization once
 packaged startup and functional coverage can validate the selected modules.
 
-CI runs the build and verification on Ubuntu x64, Windows x64, and macOS Apple
-Silicon in the `Native image` jobs and uploads each verification report as an
-artifact. The images remain unsigned until `PKG-03`; releasing platform assets
-is part of the packaged-runtime cutover after `PKG-01` and `SEC-01`.
+`verifyNativeImage` is finalized by `verifyPlatformDistribution`, so the hosted
+matrix on Ubuntu x64, Windows x64, and macOS Apple Silicon exercises both
+packaged formats on every supported target. The `Native image` jobs upload the
+native-image report and its matching distribution report as the
+`native-image-<os>` artifact. The images remain unsigned until `PKG-03`;
+releasing signed native assets is part of the packaged-runtime cutover.
+
+## Platform distribution ZIPs
+
+The transitional distribution format is a separate ZIP per supported platform
+(`jgnash-<version>-linux-x64-bin.zip`, `jgnash-<version>-windows-x64-bin.zip`,
+and `jgnash-<version>-macos-aarch64-bin.zip`). Each ZIP has a top-level
+`jGnash-<version>-<target>` directory containing the application and
+non-JavaFX dependency JARs, exactly that platform's seven JavaFX 21 classifier
+JARs and native libraries, the shipped `mt940` plugin, the manual, changelog
+and README documents, the platform launcher (`jGnash` for Unix targets,
+`jGnash.exe` for Windows), and generated `bin/jgnash` and `bin/jgnash.bat`
+start scripts whose classpath is limited to the bundled JARs. No archive
+contains JavaFX classifiers for another platform.
+
+```shell
+./gradlew :jgnash-fx:distPlatformZips --warning-mode fail
+./gradlew :jgnash-fx:verifyPlatformDistribution --warning-mode fail
+```
+
+`verifyPlatformDistribution` builds the host platform's ZIP, runs the verifier
+unit tests, and validates the archive layout, JavaFX classifier set, absence of
+bootloader content, bundled documents, scripts, plugin, launcher, and
+executable permissions. It extracts the ZIP into a temporary directory and
+runs an isolated Java 21 probe with network access denied to confirm jGnash,
+JavaFX, Glass, and the bundled plugin load offline, then checks the extracted
+launcher with `--version` and `--help` while rejecting the removed
+`--bypassBootloader` option. The report is written to
+`jgnash-fx/build/reports/native-image/<target>-distribution.json` alongside the
+native-image report uploaded by CI.
 
 ## Dependency repositories
 

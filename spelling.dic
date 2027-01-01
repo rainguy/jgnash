@@ -311,7 +311,6 @@ uninstallation
 INVACCTTO
 nop
 pdfbox
-bootloader
 winres
 javaw
 msgbox

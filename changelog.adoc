@@ -18,6 +18,9 @@
 * Reinstate archive capability
 * Open zipped backups instead of manually unzipping.
 
+== Release 3.7.8
+* 12/31/2026 Removed the runtime JavaFX download and restart-on-first-launch contract (SEC-01). The application no longer downloads executable JavaFX JARs or verifies them with MD5 at startup, and the `--bypassBootloader` option is removed. Distribution artifacts now bundle the matching platform's JavaFX 21 modules and native libraries: separate transitional ZIPs are built for Linux x64, Windows x64, and macOS Apple Silicon, and native application images no longer pass a bootloader option. Release checksums and the CycloneDX SBOM cover every bundled JAR, native library, launcher, script, and document.
+
 == Release 3.7.7
 * 12/30/2026 Replaced legacy remote multi-user transport with secure remote mode: TLS 1.3 mutual authentication and strict certificate validation on the database gateway, message bus, distributed locks, and attachment transfer; explicit fingerprint authorization policy with per-operation capabilities; fail-closed server and client configuration; connection limits, handshake and heartbeat timeouts, frame and attachment bounds, failed-authentication backoff, and database attempt throttling; versioned strict protocol envelopes rejecting replay, downgrade, wrong direction, and malformed or truncated frames; loopback-only internal database backend with a TLS JDBC gateway and loopback client tunnel; path-safe atomic attachment store; and authenticated remote shutdown (SEC-04).
 

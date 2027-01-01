@@ -62,6 +62,10 @@ JavaFX includes platform-native components. A universal archive is larger and en
 - Core create/open/save/backup flows pass on the [supported packaging targets](0008-supported-packaging-targets.md).
 - No runtime code path downloads executable jars.
 
+## Implementation evidence
+
+`PKG-01` introduced unsigned native application images in 3.7.6. `SEC-01` removed the first-launch download/restart path in [Release 3.7.8](https://github.com/rainguy/jgnash/releases/tag/3.7.8) and published one transitional ZIP per supported target. Those ZIPs require Java 21; the native images bundle a Java runtime. The [release verification ledger](../../MODERNIZATION_PLAN.md#sec-01-release-verification) distinguishes exact release ZIP evidence from separate host builds. This does not change the decision to keep signing and notarization separate.
+
 ## Revisit conditions
 
 - A maintained cross-platform Java packaging standard supersedes `jpackage`.

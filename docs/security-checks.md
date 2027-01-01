@@ -88,6 +88,11 @@ runtime; the packaged native images bundle their runtime and remain unsigned
 previews until `PKG-03`. No JavaFX binaries or other executable JARs are
 downloaded at runtime.
 
+For a published release, record the inventory run and hashes of all nine assets
+in the execution ledger; re-download and verify the published assets before closing
+the work item. Distinguish smoke of the exact release ZIP from smoke of a separate
+host build at the same commit. See [3.7.8 release verification](../MODERNIZATION_PLAN.md#sec-01-release-verification).
+
 References for [Gradle dependency submission](https://github.com/gradle/actions/blob/v6/docs/dependency-submission.md),
 [GitHub dependency review](https://github.com/actions/dependency-review-action),
 [CodeQL advanced setup](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/configure-code-scanning/configuring-advanced-setup-for-code-scanning),
